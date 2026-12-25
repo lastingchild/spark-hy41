@@ -1,0 +1,568 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Standalone benchmark reproducing the sparkDash PrefillBench & DecodeBench protocols for Hy4.1-flash.
+
+Adapted for Tencent Hy4.1-flash (`Xylolabs/Hy4.1-flash-NVFP4`):
+  - Uses `chat_template_kwargs={"enable_thinking": False, "reasoning_effort": "no_think"}` for non-thinking
+    and `chat_template_kwargs={"enable_thinking": True, "reasoning_effort": "high"}` for thinking mode.
+  - Supports active SSH GPU/CPU thermal gating (`--cool-nodes spark-f124,spark-ab5b`).
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+from dataclasses import dataclass, field
+import json
+import math
+import statistics
+import subprocess
+import time
+import urllib.request
+from typing import Any
+
+DEFAULT_MODEL = "Hy4.1-flash"
+
+_TEMP_PROBE_CMD = (
+    "gpu=$(nvidia-smi --query-gpu=temperature.gpu --format=csv,noheader,nounits 2>/dev/null "
+    "| head -n1 | tr -d '[:space:]'); "
+    "cpu=$(awk 'BEGIN{m=0} {v=$1/1000.0; if(v>m) m=v} END{if(m>0) printf \"%.1f\", m}' "
+    "/sys/class/thermal/thermal_zone*/temp 2>/dev/null); "
+    "printf \"%s %s\\n\" \"${gpu:-NA}\" \"${cpu:-NA}\""
+)
+
+
+@dataclass
+class CooldownConfig:
+    cooldown_s: float = 15.0
+    phase_cooldown_s: float = 30.0
+    cool_nodes: list[str] = field(default_factory=list)
+    max_gpu_temp: float = 60.0
+    max_cpu_temp: float = 70.0
+    cool_poll_s: float = 3.0
+    cool_timeout_s: float = 180.0
+
+
+def _parse_temp(token: str) -> float | None:
+    if not token or token == "NA":
+        return None
+    try:
+        return float(token)
+    except ValueError:
+        return None
+
+
+def probe_node_temps(node: str) -> tuple[float | None, float | None]:
+    if node in ("local", "localhost", "127.0.0.1"):
+        cmd = ["bash", "-c", _TEMP_PROBE_CMD]
+    else:
+        cmd = [
+            "ssh",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=5",
+            node,
+            _TEMP_PROBE_CMD,
+        ]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=8)
+    except Exception:
+        return None, None
+    if res.returncode != 0:
+        return None, None
+    parts = res.stdout.strip().split()
+    if len(parts) < 2:
+        return None, None
+    return _parse_temp(parts[0]), _parse_temp(parts[1])
+
+
+def _format_temps(readings: dict[str, tuple[float | None, float | None]]) -> str:
+    items = []
+    for node, (g, c) in readings.items():
+        gs = f"{g:.0f}C" if g is not None else "NA"
+        cs = f"{c:.1f}C" if c is not None else "NA"
+        items.append(f"{node}(gpu={gs},cpu={cs})")
+    return ", ".join(items)
+
+
+def _is_cool(
+    readings: dict[str, tuple[float | None, float | None]],
+    max_gpu: float,
+    max_cpu: float,
+) -> bool:
+    return all(
+        (g is None or g <= max_gpu) and (c is None or c <= max_cpu)
+        for g, c in readings.values()
+    )
+
+
+def wait_cooldown(cfg: CooldownConfig | None, label: str, *, is_phase: bool = False) -> None:
+    if cfg is None:
+        return
+    if not cfg.cool_nodes:
+        sec = cfg.phase_cooldown_s if is_phase else cfg.cooldown_s
+        if sec > 0:
+            print(f"[cooldown:{label}] sleeping {sec:.0f}s...", flush=True)
+            time.sleep(sec)
+        return
+
+    readings = {n: probe_node_temps(n) for n in cfg.cool_nodes}
+    if all(g is None and c is None for g, c in readings.values()):
+        sec = cfg.phase_cooldown_s if is_phase else cfg.cooldown_s
+        print(
+            f"[cooldown:{label}] thermal probe unavailable on {','.join(cfg.cool_nodes)}; "
+            f"falling back to {sec:.0f}s sleep",
+            flush=True,
+        )
+        if sec > 0:
+            time.sleep(sec)
+        return
+
+    if _is_cool(readings, cfg.max_gpu_temp, cfg.max_cpu_temp):
+        if is_phase:
+            print(f"[cooldown:{label}] already cool: {_format_temps(readings)}", flush=True)
+        return
+
+    print(
+        f"[cooldown:{label}] waiting for GPU<={cfg.max_gpu_temp:.0f}C CPU<={cfg.max_cpu_temp:.0f}C "
+        f"(now: {_format_temps(readings)})",
+        flush=True,
+    )
+    t0 = time.monotonic()
+    poll_s = max(cfg.cool_poll_s, 0.5)
+    while True:
+        time.sleep(poll_s)
+        readings = {n: probe_node_temps(n) for n in cfg.cool_nodes}
+        elapsed = time.monotonic() - t0
+        if _is_cool(readings, cfg.max_gpu_temp, cfg.max_cpu_temp):
+            print(
+                f"[cooldown:{label}] cooled in {elapsed:.1f}s ({_format_temps(readings)})",
+                flush=True,
+            )
+            return
+        if cfg.cool_timeout_s > 0 and elapsed >= cfg.cool_timeout_s:
+            print(
+                f"[cooldown:{label}] WARN timeout after {elapsed:.1f}s ({_format_temps(readings)}), continuing",
+                flush=True,
+            )
+            return
+
+
+DECODE_PROMPTS = {
+    "structured": "Count from 1 to 200, one number per line, with no extra commentary.",
+    "code": (
+        "Write a clean, self-contained Python implementation of a thread-safe LRU cache "
+        "with TTL expiration, doubly-linked list + dict storage, and unit tests."
+    ),
+    "prose": (
+        "Write a clear, well-structured essay explaining how maritime trade networks "
+        "shaped economic and cultural exchange across East Asia from the 10th to the 18th century."
+    ),
+}
+
+FILLER_UNIT = (
+    "The quick brown fox jumps over the lazy dog near the quiet harbor while "
+    "distant ships unload cargo under clear autumn skies. "
+)
+
+
+def percentile(vals: list[float], q: float) -> float:
+    if not vals:
+        return 0.0
+    s = sorted(vals)
+    if len(s) == 1:
+        return s[0]
+    pos = (len(s) - 1) * q
+    lo = int(pos)
+    hi = min(lo + 1, len(s) - 1)
+    frac = pos - lo
+    return s[lo] * (1.0 - frac) + s[hi] * frac
+
+
+def hy41_thinking_kwargs(thinking: bool | None) -> dict[str, Any]:
+    if thinking is False:
+        return {"enable_thinking": False, "reasoning_effort": "no_think"}
+    if thinking is True:
+        return {"enable_thinking": True, "reasoning_effort": "high"}
+    return {}
+
+
+def stream_chat(
+    base_url: str,
+    model: str,
+    prompt: str,
+    *,
+    max_tokens: int,
+    temperature: float,
+    top_p: float = 0.95,
+    thinking: bool | None = None,
+    timeout: float = 360.0,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+        "max_tokens": max_tokens,
+        "temperature": temperature,
+        "top_p": top_p,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    }
+    if thinking is not None:
+        payload["chat_template_kwargs"] = hy41_thinking_kwargs(thinking)
+
+    req = urllib.request.Request(
+        f"{base_url.rstrip('/')}/v1/chat/completions",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    t0 = time.perf_counter()
+    t_first: float | None = None
+    t_last: float | None = None
+    itl_ms: list[float] = []
+    chunks = 0
+    usage: dict[str, Any] | None = None
+
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        for raw in resp:
+            line = raw.decode("utf-8", errors="ignore").strip()
+            if not line.startswith("data: "):
+                continue
+            data = line[6:]
+            if data == "[DONE]":
+                break
+            obj = json.loads(data)
+            if obj.get("usage"):
+                usage = obj["usage"]
+            choices = obj.get("choices") or []
+            if choices:
+                delta = choices[0].get("delta") or {}
+                txt = (
+                    delta.get("content")
+                    or delta.get("reasoning")
+                    or delta.get("reasoning_content")
+                    or ""
+                )
+                if txt:
+                    now = time.perf_counter()
+                    if t_first is None:
+                        t_first = now
+                    elif t_last is not None:
+                        itl_ms.append((now - t_last) * 1000.0)
+                    t_last = now
+                    chunks += 1
+
+    t_end = time.perf_counter()
+    pt = int(usage["prompt_tokens"]) if usage and "prompt_tokens" in usage else 0
+    ct = (
+        int(usage["completion_tokens"])
+        if usage and "completion_tokens" in usage
+        else chunks
+    )
+    ttft_ms = ((t_first - t0) if t_first is not None else (t_end - t0)) * 1000.0
+    decode_s = max((t_last - t_first) if (t_first and t_last) else 1e-6, 1e-6)
+    decode_tps = (ct - 1) / decode_s if ct > 1 else 0.0
+    return {
+        "prompt_tokens": pt,
+        "completion_tokens": ct,
+        "ttft_ms": ttft_ms,
+        "duration_ms": (t_end - t0) * 1000.0,
+        "decode_tps": decode_tps,
+        "itl_ms": itl_ms,
+        "itl_p50_ms": percentile(itl_ms, 0.50),
+        "itl_p95_ms": percentile(itl_ms, 0.95),
+    }
+
+
+def run_prefill_bench(
+    base_url: str,
+    model: str,
+    sizes: list[int],
+    cooldown: CooldownConfig | None = None,
+) -> list[dict[str, Any]]:
+    print("=== PrefillBench (sparkDash protocol, Hy4.1-flash) ===", flush=True)
+    stream_chat(
+        base_url,
+        model,
+        f"[warmup-{time.time_ns()}] " + FILLER_UNIT * 22 + "\nReply with OK.",
+        max_tokens=8,
+        temperature=0.0,
+        thinking=False,
+    )
+
+    cal_ttfts = []
+    for i in range(3):
+        res = stream_chat(
+            base_url,
+            model,
+            f"[cal-{i}-{time.time_ns()}] Reply with the word OK.",
+            max_tokens=8,
+            temperature=0.0,
+            thinking=False,
+        )
+        cal_ttfts.append(res["ttft_ms"])
+    overhead_ms = statistics.median(cal_ttfts)
+    print(
+        f"Calibrated fixed overhead: {overhead_ms:.2f} ms (samples={[round(x, 1) for x in cal_ttfts]})",
+        flush=True,
+    )
+
+    rows = []
+    for s_idx, target in enumerate(sizes):
+        repeats = 3 if target <= 32768 else (2 if target <= 131072 else 1)
+        reps = max(1, int(target / 24))
+        ttfts, pts, tps_list, raw_tps_list = [], [], [], []
+        for r in range(repeats):
+            prompt = (
+                f"[pf-{target}-{r}-{time.time_ns()}] "
+                + (FILLER_UNIT * reps)
+                + "\nReply with OK."
+            )
+            res = stream_chat(
+                base_url,
+                model,
+                prompt,
+                max_tokens=8,
+                temperature=0.0,
+                thinking=False,
+            )
+            adj_ms = max(res["ttft_ms"] - min(overhead_ms, res["ttft_ms"] * 0.5), 1.0)
+            tps = (res["prompt_tokens"] / adj_ms) * 1000.0
+            raw_tps = (res["prompt_tokens"] / max(res["ttft_ms"], 1.0)) * 1000.0
+            ttfts.append(res["ttft_ms"])
+            pts.append(res["prompt_tokens"])
+            tps_list.append(tps)
+            raw_tps_list.append(raw_tps)
+            if r + 1 < repeats and (target >= 32768 or res["ttft_ms"] >= 10000.0):
+                wait_cooldown(cooldown, f"prefill-{target}-rep{r + 1}")
+        row = {
+            "target_tokens": target,
+            "prompt_tokens": int(statistics.median(pts)),
+            "mean_ttft_ms": round(statistics.mean(ttfts), 2),
+            "median_ttft_ms": round(statistics.median(ttfts), 2),
+            "ttft_p50_ms": round(percentile(ttfts, 0.50), 2),
+            "ttft_p95_ms": round(percentile(ttfts, 0.95), 2),
+            "mean_uncalibrated_tps": round(statistics.mean(raw_tps_list), 2),
+            "uncalibrated_tps": round(statistics.median(raw_tps_list), 2),
+            "mean_tps": round(statistics.mean(tps_list), 2),
+            "median_tps": round(statistics.median(tps_list), 2),
+            "repeats": repeats,
+        }
+        rows.append(row)
+        print(
+            f"  {target:>6d} tok | pt={row['prompt_tokens']:>6d} | "
+            f"ttft avg/med={row['mean_ttft_ms']/1000:6.3f}/{row['median_ttft_ms']/1000:6.3f}s "
+            f"(p95={row['ttft_p95_ms']/1000:6.3f}s) | "
+            f"raw avg/med={row['mean_uncalibrated_tps']:7.1f}/{row['uncalibrated_tps']:7.1f} | "
+            f"cal avg/med={row['mean_tps']:7.1f}/{row['median_tps']:7.1f} tok/s (n={repeats})",
+            flush=True,
+        )
+        if s_idx + 1 < len(sizes):
+            wait_cooldown(cooldown, f"after-prefill-{target}")
+    return rows
+
+
+def run_decode_bench(
+    base_url: str,
+    model: str,
+    thinking_modes: list[bool],
+    max_tokens: int,
+    temperature: float,
+    top_p: float = 0.95,
+    decode_repeats: int = 3,
+    min_decode_samples: int = 10,
+    concurrencies: list[int] | None = None,
+    prompts: list[str] | None = None,
+    cooldown: CooldownConfig | None = None,
+) -> list[dict[str, Any]]:
+    print("\n=== DecodeBench (sparkDash protocol, Hy4.1-flash) ===", flush=True)
+    stream_chat(
+        base_url,
+        model,
+        "Count from 1 to 10.",
+        max_tokens=32,
+        temperature=temperature,
+        top_p=top_p,
+        thinking=False,
+    )
+
+    conc_list = concurrencies or [1, 2, 4, 8]
+    prompt_list = prompts or ["structured", "code", "prose"]
+    blocks = [
+        (thinking, ptype, c)
+        for thinking in thinking_modes
+        for ptype in prompt_list
+        for c in conc_list
+    ]
+    total_blocks = len(blocks)
+    out_rows = []
+    cur_thinking: bool | None = None
+    for b_idx, (thinking, ptype, c) in enumerate(blocks):
+        if thinking != cur_thinking:
+            cur_thinking = thinking
+            print(
+                f"\n--- thinking={str(thinking).lower()} (max_tokens={max_tokens}, T={temperature}, top_p={top_p}) ---",
+                flush=True,
+            )
+        base_prompt = DECODE_PROMPTS[ptype]
+        min_reps = math.ceil(min_decode_samples / c) if min_decode_samples > 0 else 1
+        reps = max(1, decode_repeats, min_reps)
+        run_mean_tps: list[float] = []
+        run_agg_tps: list[float] = []
+        all_ttfts: list[float] = []
+        all_e2es: list[float] = []
+        all_itl: list[float] = []
+        total_tokens = 0
+        for rep in range(reps):
+            batch_prompts = [
+                f"[{ptype}-{c}-{rep}-{i}-{time.time_ns()}] {base_prompt}"
+                for i in range(c)
+            ]
+            t0 = time.perf_counter()
+            with concurrent.futures.ThreadPoolExecutor(max_workers=c) as ex:
+                results = list(
+                    ex.map(
+                        lambda p: stream_chat(
+                            base_url,
+                            model,
+                            p,
+                            max_tokens=max_tokens,
+                            temperature=temperature,
+                            top_p=top_p,
+                            thinking=thinking,
+                        ),
+                        batch_prompts,
+                    )
+                )
+            wall_s = time.perf_counter() - t0
+            ttfts = [r["ttft_ms"] for r in results]
+            e2es = [r["duration_ms"] for r in results]
+            med_ttft = statistics.median(ttfts)
+            tot_dec = sum(max(r["completion_tokens"] - 1, 0) for r in results)
+            run_mean_tps.append(statistics.mean(r["decode_tps"] for r in results))
+            run_agg_tps.append(tot_dec / max(wall_s - med_ttft / 1000.0, 1e-3))
+            all_ttfts.extend(ttfts)
+            all_e2es.extend(e2es)
+            all_itl.extend(x for r in results for x in r["itl_ms"])
+            total_tokens += sum(r["completion_tokens"] for r in results)
+
+            is_last_overall = (b_idx + 1 == total_blocks) and (rep + 1 == reps)
+            if not is_last_overall and rep + 1 < reps and (wall_s >= 10.0 or c >= 4):
+                wait_cooldown(cooldown, f"{ptype}-C{c}-rep{rep + 1}")
+
+        row = {
+            "thinking": thinking,
+            "prompt_type": ptype,
+            "concurrency": c,
+            "repeats": reps,
+            "stream_samples": reps * c,
+            "mean_per_stream_tps": round(statistics.mean(run_mean_tps), 2),
+            "aggregate_tps": round(statistics.mean(run_agg_tps), 2),
+            "mean_agg_tps": round(statistics.mean(run_agg_tps), 2),
+            "median_per_stream_tps": round(statistics.median(run_mean_tps), 2),
+            "median_agg_tps": round(statistics.median(run_agg_tps), 2),
+            "stdev_per_stream_tps": round(statistics.stdev(run_mean_tps), 2) if len(run_mean_tps) > 1 else 0.0,
+            "stdev_agg_tps": round(statistics.stdev(run_agg_tps), 2) if len(run_agg_tps) > 1 else 0.0,
+            "mean_ttft_ms": round(statistics.mean(all_ttfts), 2),
+            "median_ttft_ms": round(statistics.median(all_ttfts), 2),
+            "ttft_p50_ms": round(percentile(all_ttfts, 0.50), 2),
+            "ttft_p95_ms": round(percentile(all_ttfts, 0.95), 2),
+            "itl_p50_ms": round(percentile(all_itl, 0.50), 2),
+            "itl_p95_ms": round(percentile(all_itl, 0.95), 2),
+            "e2e_p50_ms": round(percentile(all_e2es, 0.50), 2),
+            "e2e_p95_ms": round(percentile(all_e2es, 0.95), 2),
+            "total_tokens": total_tokens,
+        }
+        out_rows.append(row)
+        print(
+            f"  {ptype:10s} C={c} (n={reps}, samples={reps * c}) | "
+            f"per-stream avg/med={row['mean_per_stream_tps']:6.1f}/{row['median_per_stream_tps']:6.1f} tok/s | "
+            f"agg avg/med={row['aggregate_tps']:6.1f}/{row['median_agg_tps']:6.1f} tok/s (sd={row['stdev_agg_tps']:4.1f}) | "
+            f"ttft(p50/p95)={row['ttft_p50_ms']:5.1f}/{row['ttft_p95_ms']:5.1f} ms | "
+            f"itl(p50/p95)={row['itl_p50_ms']:5.1f}/{row['itl_p95_ms']:5.1f} ms",
+            flush=True,
+        )
+        if b_idx + 1 < total_blocks:
+            wait_cooldown(cooldown, f"after-{ptype}-C{c}")
+    return out_rows
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="sparkDash-protocol Prefill & Decode benchmark for Hy4.1-flash")
+    ap.add_argument("--url", default="http://127.0.0.1:8100", help="OpenAI-compatible base URL")
+    ap.add_argument("--model", default=DEFAULT_MODEL, help="Served model ID")
+    ap.add_argument("--mode", choices=("all", "prefill", "decode"), default="all")
+    ap.add_argument("--thinking", choices=("false", "true", "both"), default="false")
+    ap.add_argument("--max-tokens", type=int, default=2048)
+    ap.add_argument("--temperature", type=float, default=0.6)
+    ap.add_argument("--top-p", type=float, default=0.95)
+    ap.add_argument("--decode-repeats", type=int, default=3)
+    ap.add_argument("--min-decode-samples", type=int, default=10)
+    ap.add_argument("--concurrencies", default="1,2,4,8")
+    ap.add_argument("--prompts", default="structured,code,prose")
+    ap.add_argument("--sizes", default="4096,8192,16384,32768,65536,131072")
+    ap.add_argument("--cooldown-s", type=float, default=15.0)
+    ap.add_argument("--phase-cooldown-s", type=float, default=30.0)
+    ap.add_argument("--cool-nodes", default="")
+    ap.add_argument("--max-gpu-temp", type=float, default=60.0)
+    ap.add_argument("--max-cpu-temp", type=float, default=70.0)
+    ap.add_argument("--cool-poll-s", type=float, default=3.0)
+    ap.add_argument("--cool-timeout-s", type=float, default=180.0)
+    ap.add_argument("--out", default="", help="Optional JSON output path")
+    args = ap.parse_args()
+
+    cool_nodes = [x.strip() for x in args.cool_nodes.split(",") if x.strip()]
+    cooldown = CooldownConfig(
+        cooldown_s=args.cooldown_s,
+        phase_cooldown_s=args.phase_cooldown_s,
+        cool_nodes=cool_nodes,
+        max_gpu_temp=args.max_gpu_temp,
+        max_cpu_temp=args.max_cpu_temp,
+        cool_poll_s=args.cool_poll_s,
+        cool_timeout_s=args.cool_timeout_s,
+    )
+
+    summary: dict[str, Any] = {
+        "url": args.url,
+        "model": args.model,
+        "min_decode_samples": args.min_decode_samples,
+        "cooldown": {
+            "cooldown_s": args.cooldown_s,
+            "phase_cooldown_s": args.phase_cooldown_s,
+            "cool_nodes": cool_nodes,
+            "max_gpu_temp": args.max_gpu_temp,
+            "max_cpu_temp": args.max_cpu_temp,
+        },
+    }
+    if args.mode in ("all", "decode"):
+        modes = [False, True] if args.thinking == "both" else [args.thinking == "true"]
+        concurrencies = [int(x.strip()) for x in args.concurrencies.split(",") if x.strip()]
+        prompts = [x.strip() for x in args.prompts.split(",") if x.strip()]
+        summary["decode"] = run_decode_bench(
+            args.url,
+            args.model,
+            modes,
+            args.max_tokens,
+            args.temperature,
+            args.top_p,
+            args.decode_repeats,
+            min_decode_samples=args.min_decode_samples,
+            concurrencies=concurrencies,
+            prompts=prompts,
+            cooldown=cooldown,
+        )
+        if args.mode == "all":
+            wait_cooldown(cooldown, "decode->prefill", is_phase=True)
+    if args.mode in ("all", "prefill"):
+        sizes = [int(x.strip()) for x in args.sizes.split(",") if x.strip()]
+        summary["prefill"] = run_prefill_bench(args.url, args.model, sizes, cooldown=cooldown)
+
+    if args.out:
+        with open(args.out, "w", encoding="utf-8") as f:
+            json.dump(summary, f, indent=2)
+        print(f"\nSaved results to {args.out}", flush=True)
+
+
+if __name__ == "__main__":
+    main()

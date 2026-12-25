@@ -1,0 +1,8 @@
+.env.local
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+*.log
+*.json.tmp
+state/

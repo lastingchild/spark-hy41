@@ -1,0 +1,8 @@
+.git
+.env.local
+docs
+glp
+tools
+__pycache__
+*.pyc
+*.log
