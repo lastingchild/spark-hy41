@@ -53,6 +53,7 @@ _ENABLE_MLA_BMM_FP8: bool = _parse_flag("SPARK_HY41_MLA_BMM_FP8", "1")
 _MLA_BMM_W8A16_MAX_M: int = max(0, _parse_int("SPARK_HY41_MLA_BMM_W8A16_MAX_M", 128))
 _MLA_DEQUANT_BUF_CACHE: dict[int, torch.Tensor] = {}
 _PTPC_DEQUANT_BUF_CACHE: dict[int, torch.Tensor] = {}
+_W8A8_RES_BUF_CACHE: dict[int, torch.Tensor] = {}
 _ENABLE_W8A16_BLOCK: bool = _parse_flag("SPARK_HY41_SM121_W8A16_BLOCK", "1")
 _W8A16_BLOCK_MAX_M: int = max(0, _parse_int("SPARK_HY41_SM121_W8A16_MAX_M", 64))
 _ENABLE_UNIFIED_PTPC_FP8: bool = _parse_flag("SPARK_HY41_UNIFIED_PTPC_FP8", "1")
@@ -74,7 +75,7 @@ _ENABLE_ENGRAM_CARRY: bool = _parse_flag("SPARK_HY41_SM121_ENGRAM_CARRY", "1")
 _ENABLE_PREFILL_DENSE_W8A8: bool = _parse_flag("SPARK_HY41_PREFILL_DENSE_W8A8", "0")
 _PREFILL_W8A8_MIN_M: int = max(32, _parse_int("SPARK_HY41_PREFILL_W8A8_MIN_M", 129))
 _PREFILL_W8A8_SUBCHUNK_M: int = max(
-    256, _parse_int("SPARK_HY41_PREFILL_W8A8_SUBCHUNK_M", 1024)
+    256, _parse_int("SPARK_HY41_PREFILL_W8A8_SUBCHUNK_M", 4096)
 )
 _ENABLE_PREFILL_SP: bool = _parse_flag("SPARK_HY41_PREFILL_SP", "1")
 _PREFILL_SP_MIN_M: int = max(64, _parse_int("SPARK_HY41_PREFILL_SP_MIN_M", 512))
@@ -1429,44 +1430,49 @@ def quantize_per_token_fp8_bf16(
     return xq, xs
 
 
+def _get_w8a8_res_scratch(device: torch.device, numel: int) -> torch.Tensor:
+    dev_idx = -1 if device.index is None else int(device.index)
+    buf = _W8A8_RES_BUF_CACHE.get(dev_idx)
+    if buf is None or buf.numel() < numel:
+        cap = max(numel, _PREFILL_W8A8_SUBCHUNK_M * 3072)
+        buf = torch.empty(cap, dtype=torch.bfloat16, device=device)
+        _W8A8_RES_BUF_CACHE[dev_idx] = buf
+    return buf[:numel]
+
+
 def _run_rowwise_w8a8_gemm_bf16(
     xq: torch.Tensor,
     xs: torch.Tensor,
     w_col: torch.Tensor,
     ws_row: torch.Tensor,
     bias: torch.Tensor | None = None,
+    residual: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    rows, k_dim = xq.shape
+    rows = int(xq.shape[0])
     n_dim = int(w_col.shape[1])
     mc = _PREFILL_W8A8_SUBCHUNK_M
-    if rows > mc and (n_dim >= 8192 or k_dim >= 8192):
-        out = torch.empty((rows, n_dim), dtype=torch.bfloat16, device=xq.device)
+    if residual is not None:
+        res_2d = residual.view(rows, n_dim)
+        chunk_rows = min(rows, mc)
+        scratch = _get_w8a8_res_scratch(xq.device, chunk_rows * n_dim)
+        for s in range(0, rows, mc):
+            e = min(s + mc, rows)
+            tmp = scratch[: (e - s) * n_dim].view(e - s, n_dim)
+            torch.ops._C.cutlass_scaled_mm(
+                tmp, xq[s:e], w_col, xs[s:e], ws_row, bias
+            )
+            res_2d[s:e].add_(tmp)
+        return residual
+    out = torch.empty((rows, n_dim), dtype=torch.bfloat16, device=xq.device)
+    if rows > mc:
         for s in range(0, rows, mc):
             e = min(s + mc, rows)
             torch.ops._C.cutlass_scaled_mm(
                 out[s:e], xq[s:e], w_col, xs[s:e], ws_row, bias
             )
         return out
-    use_cutlass = (
-        bias is not None
-        or n_dim >= 8192
-        or k_dim >= 8192
-        or n_dim == 2112
-        or (n_dim == 3072 and k_dim == 1536)
-        or k_dim == 3840
-    )
-    if use_cutlass:
-        out = torch.empty((rows, n_dim), dtype=torch.bfloat16, device=xq.device)
-        torch.ops._C.cutlass_scaled_mm(out, xq, w_col, xs, ws_row, bias)
-        return out
-    return torch._scaled_mm(
-        xq,
-        w_col,
-        scale_a=xs,
-        scale_b=ws_row,
-        bias=None,
-        out_dtype=torch.bfloat16,
-    )
+    torch.ops._C.cutlass_scaled_mm(out, xq, w_col, xs, ws_row, bias)
+    return out
 
 
 def try_linear_prefill_w8a8_bf16(
@@ -1477,7 +1483,7 @@ def try_linear_prefill_w8a8_bf16(
     residual: torch.Tensor | None = None,
     prequant: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor | None:
-    """L2-subchunked SM121 FP8 Tensor-Core rowwise W8A8 prefill fast-path (`M >= 129`)."""
+    """L2-subchunked SM121 Cutlass FP8 Tensor-Core rowwise W8A8 prefill fast-path (`M >= 129`)."""
     if (
         not _ENABLE_PREFILL_DENSE_W8A8
         or w_col is None
@@ -1500,6 +1506,8 @@ def try_linear_prefill_w8a8_bf16(
         or w_col.ndim != 2
         or w_col.shape[0] != k_dim
         or w_col.stride(0) != 1
+        or (w_col.data_ptr() & 15) != 0
+        or (w_col.stride(1) & 15) != 0
     ):
         return None
     n_dim = int(w_col.shape[1])
@@ -1541,9 +1549,10 @@ def try_linear_prefill_w8a8_bf16(
             return None
         xq, xs = pq
 
-    out = _run_rowwise_w8a8_gemm_bf16(xq, xs, w_col, ws_row, bias=bias)
+    out = _run_rowwise_w8a8_gemm_bf16(
+        xq, xs, w_col, ws_row, bias=bias, residual=residual
+    )
     if residual is not None:
-        residual.view(rows, n_dim).add_(out)
         return residual
     return out.view(*x.shape[:-1], n_dim)
 
@@ -1564,7 +1573,8 @@ def try_fused_gate_mul_w8a8_o_proj_bf16(
         or not gate_score.is_cuda
         or attn_out.dtype != torch.bfloat16
         or gate_score.dtype != torch.bfloat16
-        or attn_out.shape != gate_score.shape
+        or attn_out.numel() != gate_score.numel()
+        or attn_out.shape[-1] != gate_score.shape[-1]
         or torch.cuda.is_current_stream_capturing()
         or not has_sm121_op("fused_sigmoid_gate_mul_fp8_quant_bf16")
     ):
@@ -1577,6 +1587,9 @@ def try_fused_gate_mul_w8a8_o_proj_bf16(
         rows < _PREFILL_W8A8_MIN_M
         or x_2d.stride(1) != 1
         or g_2d.stride(1) != 1
+        or (x_2d.stride(0) & 7) != 0
+        or (g_2d.stride(0) & 7) != 0
+        or ((x_2d.data_ptr() | g_2d.data_ptr()) & 15) != 0
         or (k_dim & 15) != 0
     ):
         return None
@@ -2101,41 +2114,158 @@ def compact_hy41_prefill_weights(model: torch.nn.Module) -> None:
     import gc
     import logging
 
-    entries: list[tuple[torch.nn.Module, str, torch.Tensor]] = []
-    for mod in model.modules():
-        if getattr(mod, "_hy41_unified_ptpc", False):
-            w_row = getattr(mod, "_hy41_w_row", None)
-            if (
-                isinstance(w_row, torch.Tensor)
-                and w_row.is_cuda
-                and w_row.ndim == 2
-                and w_row.element_size() == 1
-                and w_row.numel() > 0
-            ):
-                entries.append((mod, "unified", w_row))
-        else:
-            t_col = getattr(mod, "_hy41_w_col", None)
-            if (
-                isinstance(t_col, torch.Tensor)
-                and t_col.is_cuda
-                and t_col.ndim == 2
-                and t_col.element_size() == 1
-                and t_col.numel() > 0
-            ):
-                entries.append((mod, "_hy41_w_col", t_col))
-        t_mha = getattr(mod, "_hy41_w_kv_mha_col", None)
-        if (
-            isinstance(t_mha, torch.Tensor)
-            and t_mha.is_cuda
-            and t_mha.ndim == 2
-            and t_mha.element_size() == 1
-            and t_mha.numel() > 0
+    def _valid_unified_mod(m_obj: Any) -> torch.Tensor | None:
+        if not isinstance(m_obj, torch.nn.Module) or not getattr(
+            m_obj, "_hy41_unified_ptpc", False
         ):
-            entries.append((mod, "_hy41_w_kv_mha_col", t_mha))
-    if not entries:
+            return None
+        w_row = getattr(m_obj, "_hy41_w_row", None)
+        ws_row = getattr(m_obj, "_hy41_ws_row", None)
+        if (
+            isinstance(w_row, torch.Tensor)
+            and isinstance(ws_row, torch.Tensor)
+            and w_row.is_cuda
+            and w_row.ndim == 2
+            and w_row.element_size() == 1
+            and w_row.numel() > 0
+            and (int(w_row.shape[0]) & 15) == 0
+            and (int(w_row.shape[1]) & 15) == 0
+            and ws_row.is_cuda
+            and ws_row.dtype == torch.float32
+            and ws_row.numel() == int(w_row.shape[0])
+            and getattr(m_obj, "bias", None) is None
+            and getattr(m_obj, "_hy41_w_col", None) is not None
+        ):
+            return w_row
+        return None
+
+    # Zero-byte co-located merged slab pairs:
+    #   1) attn: [fused_qkv_a_proj (2112) ; linear_gate (8192/4096)] x 3072
+    #   2) moe : [routed_expert_down_proj (1536) ; shared_experts.gate_up_proj (1536)] x 3072
+    # Because N1 * K is a multiple of 256 bytes, placing w1 and w2 adjacently inside
+    # the 256-MiB slab gives each individual module an independent 256B-aligned
+    # `_hy41_w_row` view for decode while exposing a 0-copy merged `[K, N1+N2]`
+    # column-major view for single-GEMM W8A8 prefill.
+    paired_mods: set[int] = set()
+    pair_entries: list[
+        tuple[
+            torch.nn.Module,
+            str,
+            str,
+            str,
+            torch.nn.Module,
+            torch.Tensor,
+            torch.nn.Module,
+            torch.Tensor,
+        ]
+    ] = []
+    for owner in model.modules():
+        qkv_m = getattr(owner, "fused_qkv_a_proj", None)
+        gate_m = getattr(owner, "linear_gate", None)
+        if qkv_m is not None and gate_m is not None and not getattr(
+            owner, "use_hpc_gated_mla", False
+        ):
+            w1 = _valid_unified_mod(qkv_m)
+            w2 = _valid_unified_mod(gate_m)
+            if (
+                w1 is not None
+                and w2 is not None
+                and id(qkv_m) not in paired_mods
+                and id(gate_m) not in paired_mods
+                and w1.dtype == w2.dtype
+                and w1.device == w2.device
+                and int(w1.shape[1]) == int(w2.shape[1])
+                and ((int(w1.shape[0]) * int(w1.shape[1])) & 255) == 0
+                and int(w1.data_ptr()) != int(w2.data_ptr())
+            ):
+                paired_mods.add(id(qkv_m))
+                paired_mods.add(id(gate_m))
+                pair_entries.append(
+                    (
+                        owner,
+                        "_hy41_qkv_gate_w_col",
+                        "_hy41_qkv_gate_ws_row",
+                        "_hy41_qkv_gate_split",
+                        qkv_m,
+                        w1,
+                        gate_m,
+                        w2,
+                    )
+                )
+        down_m = getattr(owner, "routed_expert_down_proj", None)
+        sh_m = getattr(owner, "shared_experts", None)
+        gup_m = getattr(sh_m, "gate_up_proj", None) if sh_m is not None else None
+        if down_m is not None and gup_m is not None:
+            w1 = _valid_unified_mod(down_m)
+            w2 = _valid_unified_mod(gup_m)
+            if (
+                w1 is not None
+                and w2 is not None
+                and id(down_m) not in paired_mods
+                and id(gup_m) not in paired_mods
+                and w1.dtype == w2.dtype
+                and w1.device == w2.device
+                and int(w1.shape[1]) == int(w2.shape[1])
+                and ((int(w1.shape[0]) * int(w1.shape[1])) & 255) == 0
+                and int(w1.data_ptr()) != int(w2.data_ptr())
+            ):
+                paired_mods.add(id(down_m))
+                paired_mods.add(id(gup_m))
+                pair_entries.append(
+                    (
+                        owner,
+                        "_hy41_down_gup_w_col",
+                        "_hy41_down_gup_ws_row",
+                        "_hy41_down_gup_split",
+                        down_m,
+                        w1,
+                        gup_m,
+                        w2,
+                    )
+                )
+
+    entries: list[tuple[torch.nn.Module, str, torch.Tensor]] = []
+    extra_col_attrs = (
+        "_hy41_w_kv_mha_col",
+        "_hy41_sp_w_kv_mha_col",
+        "_hy41_sp_o_peer_w_col",
+    )
+    for mod in model.modules():
+        if id(mod) not in paired_mods:
+            if getattr(mod, "_hy41_unified_ptpc", False):
+                w_row = getattr(mod, "_hy41_w_row", None)
+                if (
+                    isinstance(w_row, torch.Tensor)
+                    and w_row.is_cuda
+                    and w_row.ndim == 2
+                    and w_row.element_size() == 1
+                    and w_row.numel() > 0
+                ):
+                    entries.append((mod, "unified", w_row))
+            else:
+                t_col = getattr(mod, "_hy41_w_col", None)
+                if (
+                    isinstance(t_col, torch.Tensor)
+                    and t_col.is_cuda
+                    and t_col.ndim == 2
+                    and t_col.element_size() == 1
+                    and t_col.numel() > 0
+                ):
+                    entries.append((mod, "_hy41_w_col", t_col))
+        for attr_name in extra_col_attrs:
+            t_extra = getattr(mod, attr_name, None)
+            if (
+                isinstance(t_extra, torch.Tensor)
+                and t_extra.is_cuda
+                and t_extra.ndim == 2
+                and t_extra.element_size() == 1
+                and t_extra.numel() > 0
+            ):
+                entries.append((mod, attr_name, t_extra))
+    if not entries and not pair_entries:
         return
 
-    dev = entries[0][2].device
+    dev = entries[0][2].device if entries else pair_entries[0][5].device
     gc.collect()
     torch.cuda.empty_cache()
     res_before_gib = torch.cuda.memory_reserved(dev) / (1024.0**3)
@@ -2143,7 +2273,7 @@ def compact_hy41_prefill_weights(model: torch.nn.Module) -> None:
     max_slab_bytes = 256 * 1024 * 1024
     slabs: list[torch.Tensor] = list(getattr(model, "_hy41_prefill_w_slabs", ()) or ())
     seen: dict[tuple[int, str, tuple[int, int]], torch.Tensor] = {}
-    batch: list[tuple[torch.nn.Module, str, torch.Tensor, int]] = []
+    batch: list[tuple[Any, ...]] = []
     batch_bytes = 0
     total_payload_bytes = 0
     relocated = 0
@@ -2159,16 +2289,62 @@ def compact_hy41_prefill_weights(model: torch.nn.Module) -> None:
         elif isinstance(w_param, torch.Tensor):
             m_obj.weight = dst_kn
 
-    def _flush_batch(
-        items: list[tuple[torch.nn.Module, str, torch.Tensor, int]], nbytes_aligned: int
-    ) -> None:
+    def _flush_batch(items: list[tuple[Any, ...]], nbytes_aligned: int) -> None:
         nonlocal relocated
         if not items or nbytes_aligned <= 0:
             return
         slab = torch.empty(nbytes_aligned, dtype=torch.uint8, device=dev)
         slabs.append(slab)
         off = 0
-        for m_obj, kind, old_t, aligned_sz in items:
+        for rec in items:
+            tag = rec[0]
+            if tag == "pair":
+                (
+                    _,
+                    owner,
+                    col_attr,
+                    ws_attr,
+                    split_attr,
+                    m1,
+                    old1,
+                    m2,
+                    old2,
+                    aligned_sz,
+                ) = rec
+                n1, k_dim = int(old1.shape[0]), int(old1.shape[1])
+                n2 = int(old2.shape[0])
+                raw1 = n1 * k_dim
+                raw2 = n2 * k_dim
+                src1 = old1 if old1.is_contiguous() else old1.contiguous()
+                src2 = old2 if old2.is_contiguous() else old2.contiguous()
+                dst_pair = (
+                    slab[off : off + raw1 + raw2]
+                    .view(old1.dtype)
+                    .view(n1 + n2, k_dim)
+                )
+                dst1 = dst_pair[:n1, :]
+                dst2 = dst_pair[n1:, :]
+                dst1.copy_(src1)
+                dst2.copy_(src2)
+                _bind_unified(m1, dst1)
+                _bind_unified(m2, dst2)
+                seen[(int(old1.data_ptr()), "unified", (n1, k_dim))] = dst1
+                seen[(int(old2.data_ptr()), "unified", (n2, k_dim))] = dst2
+                setattr(owner, col_attr, dst_pair.t())
+                setattr(
+                    owner,
+                    ws_attr,
+                    torch.cat(
+                        [m1._hy41_ws_row.reshape(1, n1), m2._hy41_ws_row.reshape(1, n2)],
+                        dim=1,
+                    ).contiguous(),
+                )
+                setattr(owner, split_attr, (n1, n2))
+                off += aligned_sz
+                relocated += 2
+                continue
+
+            _, m_obj, kind, old_t, aligned_sz = rec
             key = (int(old_t.data_ptr()), kind, (int(old_t.shape[0]), int(old_t.shape[1])))
             cached = seen.get(key)
             if cached is not None:
@@ -2209,10 +2385,26 @@ def compact_hy41_prefill_weights(model: torch.nn.Module) -> None:
         torch.cuda.empty_cache()
 
     planned_keys: set[tuple[int, str, tuple[int, int]]] = set()
+    for owner, col_attr, ws_attr, split_attr, m1, w1, m2, w2 in pair_entries:
+        k1 = (int(w1.data_ptr()), "unified", (int(w1.shape[0]), int(w1.shape[1])))
+        k2 = (int(w2.data_ptr()), "unified", (int(w2.shape[0]), int(w2.shape[1])))
+        planned_keys.add(k1)
+        planned_keys.add(k2)
+        raw_sz = (int(w1.numel()) + int(w2.numel())) * int(w1.element_size())
+        aligned_sz = (raw_sz + 255) & ~255
+        total_payload_bytes += raw_sz
+        if batch_bytes > 0 and batch_bytes + aligned_sz > max_slab_bytes:
+            _flush_batch(batch, batch_bytes)
+            batch_bytes = 0
+        batch.append(
+            ("pair", owner, col_attr, ws_attr, split_attr, m1, w1, m2, w2, aligned_sz)
+        )
+        batch_bytes += aligned_sz
+
     for mod, kind, t in entries:
         key = (int(t.data_ptr()), kind, (int(t.shape[0]), int(t.shape[1])))
         if key in planned_keys:
-            batch.append((mod, kind, t, 0))
+            batch.append(("single", mod, kind, t, 0))
             continue
         planned_keys.add(key)
         raw_sz = int(t.numel()) * int(t.element_size())
@@ -2221,7 +2413,7 @@ def compact_hy41_prefill_weights(model: torch.nn.Module) -> None:
         if batch_bytes > 0 and batch_bytes + aligned_sz > max_slab_bytes:
             _flush_batch(batch, batch_bytes)
             batch_bytes = 0
-        batch.append((mod, kind, t, aligned_sz))
+        batch.append(("single", mod, kind, t, aligned_sz))
         batch_bytes += aligned_sz
 
     if batch:
