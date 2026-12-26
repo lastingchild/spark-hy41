@@ -57,6 +57,8 @@ _W8A8_RES_BUF_CACHE: dict[int, torch.Tensor] = {}
 _ENABLE_W8A16_BLOCK: bool = _parse_flag("SPARK_HY41_SM121_W8A16_BLOCK", "1")
 _W8A16_BLOCK_MAX_M: int = max(0, _parse_int("SPARK_HY41_SM121_W8A16_MAX_M", 64))
 _ENABLE_UNIFIED_PTPC_FP8: bool = _parse_flag("SPARK_HY41_UNIFIED_PTPC_FP8", "1")
+_ENABLE_PTPC_DECODE_PAIR: bool = _parse_flag("SPARK_HY41_PTPC_DECODE_PAIR", "1")
+_ENABLE_PTPC_GATED_O_PROJ: bool = _parse_flag("SPARK_HY41_PTPC_GATED_O_PROJ", "1")
 _W8A16_PTPC_DEQUANT_MIN_M: int = max(
     0, _parse_int("SPARK_HY41_W8A16_PTPC_DEQUANT_MIN_M", 128)
 )
@@ -1112,6 +1114,183 @@ def can_unified_ptpc_fp8(n_dim: int, k_dim: int) -> bool:
         and (k_dim & 63) == 0
         and has_sm121_op("linear_w8a16_ptpc_bf16")
     )
+
+
+def try_linear_w8a16_ptpc_pair_bf16(
+    x: torch.Tensor,
+    mod1: Any,
+    mod2: Any,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Single-launch CTA-partitioned W8A16 decode dual projection (`0-ULP` bit-exact)."""
+    if (
+        not _ENABLE_UNIFIED_PTPC_FP8
+        or not _ENABLE_PTPC_DECODE_PAIR
+        or mod1 is None
+        or mod2 is None
+        or not getattr(mod1, "_hy41_unified_ptpc", False)
+        or not getattr(mod2, "_hy41_unified_ptpc", False)
+        or getattr(mod1, "bias", None) is not None
+        or getattr(mod2, "bias", None) is not None
+        or not isinstance(x, torch.Tensor)
+        or not x.is_cuda
+        or x.dtype != torch.bfloat16
+        or not has_sm121_op("linear_w8a16_ptpc_pair_bf16")
+    ):
+        return None
+    k_dim = int(x.shape[-1])
+    if k_dim < 64 or (k_dim & 63) != 0:
+        return None
+    x_2d = x.reshape(-1, k_dim)
+    rows = int(x_2d.shape[0])
+    if _W8A16_PTPC_DEQUANT_MIN_M > 0 and rows > _W8A16_PTPC_DEQUANT_MIN_M:
+        return None
+    w1 = getattr(mod1, "_hy41_w_row", None)
+    ws1 = getattr(mod1, "_hy41_ws_row", None)
+    w2 = getattr(mod2, "_hy41_w_row", None)
+    ws2 = getattr(mod2, "_hy41_ws_row", None)
+    if (
+        not isinstance(w1, torch.Tensor)
+        or not isinstance(ws1, torch.Tensor)
+        or not isinstance(w2, torch.Tensor)
+        or not isinstance(ws2, torch.Tensor)
+        or not w1.is_cuda
+        or not w2.is_cuda
+        or w1.dtype != torch.float8_e4m3fn
+        or w2.dtype != torch.float8_e4m3fn
+        or w1.ndim != 2
+        or w2.ndim != 2
+        or int(w1.shape[1]) != k_dim
+        or int(w2.shape[1]) != k_dim
+        or not w1.is_contiguous()
+        or not w2.is_contiguous()
+    ):
+        return None
+    n1 = int(w1.shape[0])
+    n2 = int(w2.shape[0])
+    if n1 < 64 or (n1 & 63) != 0 or n2 < 64 or (n2 & 63) != 0:
+        return None
+    if (
+        ws1.dtype != torch.float32
+        or ws2.dtype != torch.float32
+        or ws1.numel() != n1
+        or ws2.numel() != n2
+        or not ws1.is_contiguous()
+        or not ws2.is_contiguous()
+    ):
+        return None
+    if rows > 0 and (
+        x_2d.stride(1) != 1
+        or (x_2d.stride(0) & 7) != 0
+        or (x_2d.data_ptr() & 15) != 0
+    ):
+        x_2d = x_2d.contiguous()
+    out1 = torch.empty((rows, n1), dtype=torch.bfloat16, device=x.device)
+    out2 = torch.empty((rows, n2), dtype=torch.bfloat16, device=x.device)
+    if rows == 0:
+        return out1.view(*x.shape[:-1], n1), out2.view(*x.shape[:-1], n2)
+    if (
+        (
+            x_2d.data_ptr()
+            | w1.data_ptr()
+            | w2.data_ptr()
+            | out1.data_ptr()
+            | out2.data_ptr()
+        )
+        & 15
+    ) != 0:
+        return None
+    torch.ops.hy41_sm121.linear_w8a16_ptpc_pair_bf16(x_2d, w1, ws1, out1, w2, ws2, out2)
+    return out1.view(*x.shape[:-1], n1), out2.view(*x.shape[:-1], n2)
+
+
+def try_fused_gate_mul_w8a16_o_proj_bf16(
+    x: torch.Tensor,
+    gate: torch.Tensor,
+    o_proj_mod: Any,
+) -> torch.Tensor | None:
+    """Fuse `x * sigmoid(gate)` directly into 4-stage W8A16 `o_proj` decode (`0-ULP`)."""
+    if (
+        not _ENABLE_UNIFIED_PTPC_FP8
+        or not _ENABLE_PTPC_GATED_O_PROJ
+        or not _ENABLE_GATE_MUL
+        or o_proj_mod is None
+        or not getattr(o_proj_mod, "_hy41_unified_ptpc", False)
+        or not isinstance(x, torch.Tensor)
+        or not isinstance(gate, torch.Tensor)
+        or not x.is_cuda
+        or not gate.is_cuda
+        or x.dtype != torch.bfloat16
+        or gate.dtype != torch.bfloat16
+        or x.shape != gate.shape
+        or not has_sm121_op("linear_w8a16_ptpc_gated_bf16")
+    ):
+        return None
+    k_dim = int(x.shape[-1])
+    if k_dim < 64 or (k_dim & 63) != 0:
+        return None
+    x_2d = x.reshape(-1, k_dim)
+    g_2d = gate.reshape(-1, k_dim)
+    rows = int(x_2d.shape[0])
+    if _W8A16_PTPC_DEQUANT_MIN_M > 0 and rows > _W8A16_PTPC_DEQUANT_MIN_M:
+        return None
+    w_row = getattr(o_proj_mod, "_hy41_w_row", None)
+    ws_row = getattr(o_proj_mod, "_hy41_ws_row", None)
+    if (
+        not isinstance(w_row, torch.Tensor)
+        or not isinstance(ws_row, torch.Tensor)
+        or not w_row.is_cuda
+        or w_row.dtype != torch.float8_e4m3fn
+        or w_row.ndim != 2
+        or int(w_row.shape[1]) != k_dim
+        or not w_row.is_contiguous()
+    ):
+        return None
+    n_dim = int(w_row.shape[0])
+    if (
+        n_dim < 8
+        or (n_dim & 7) != 0
+        or ws_row.dtype != torch.float32
+        or ws_row.numel() != n_dim
+        or not ws_row.is_contiguous()
+    ):
+        return None
+    bias = (
+        o_proj_mod.bias
+        if getattr(o_proj_mod, "bias", None) is not None
+        and not getattr(o_proj_mod, "skip_bias_add", False)
+        else None
+    )
+    if bias is not None and (
+        not bias.is_cuda
+        or bias.dtype != torch.bfloat16
+        or not bias.is_contiguous()
+        or bias.numel() != n_dim
+    ):
+        return None
+    if rows > 0:
+        if (
+            x_2d.stride(1) != 1
+            or (x_2d.stride(0) & 7) != 0
+            or (x_2d.data_ptr() & 15) != 0
+        ):
+            x_2d = x_2d.contiguous()
+        if (
+            g_2d.stride(1) != 1
+            or (g_2d.stride(0) & 7) != 0
+            or (g_2d.data_ptr() & 15) != 0
+        ):
+            g_2d = g_2d.contiguous()
+    out_2d = torch.empty((rows, n_dim), dtype=torch.bfloat16, device=x.device)
+    if rows == 0:
+        return out_2d.view(*x.shape[:-1], n_dim)
+    if (
+        (x_2d.data_ptr() | g_2d.data_ptr() | w_row.data_ptr() | out_2d.data_ptr()) & 15
+    ) != 0:
+        return None
+    torch.ops.hy41_sm121.linear_w8a16_ptpc_gated_bf16(
+        x_2d, g_2d, w_row, ws_row, bias, None, out_2d
+    )
+    return out_2d.view(*x.shape[:-1], n_dim)
 
 
 def try_linear_w8a16_ptpc_bf16(
