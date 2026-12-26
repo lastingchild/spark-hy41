@@ -297,4 +297,13 @@ class Hy41CopyDrafter:
             planned,
             bool(force_copy),
         )
+        from vllm.models.hy_v4_flash.nvidia.sparse_prob_draft import (
+            get_active_sparse_prob_draft_state,
+        )
+        _sp_state = get_active_sparse_prob_draft_state()
+        if _sp_state is not None and _sp_state.enabled:
+            if force_copy or dfly_drafts is None:
+                _sp_state.clear_batch_slots(idx_mapping)
+            else:
+                _sp_state.mask_copy_overrides(idx_mapping, self.int_state)
         return drafts, confidences, planned

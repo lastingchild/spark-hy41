@@ -184,6 +184,7 @@ def _propose_ytree_hy41_kernel(
     tau_util_t0,            # float32
     tau_util_t1,            # float32
     HAS_COPY_STATE: tl.constexpr,
+    PROB_DRAFT_ACTIVE: tl.constexpr = False,
 ):
     req = tl.program_id(0)
     state = tl.load(idx_mapping_ptr + req)
@@ -199,28 +200,33 @@ def _propose_ytree_hy41_kernel(
 
     next_prefix_len = tl.load(next_prefix_len_ptr + state)
     temp = tl.load(temperature_ptr + state)
+    if PROB_DRAFT_ACTIVE:
+        if temp > 0.0:
+            tl.store(req_has_tree_ptr + state, 0)
+            return
     tau_util = tl.where(temp == 0.0, tau_util_t0, tau_util_t1)
 
     # Derive trunk survivals S_0 .. S_6 strictly from AllGathered Top-2 logit
     # margins (`margins_ptr`), NEVER reading or mutating rank-local `conf_probs_ptr`.
-    # This guarantees:
-    #   1) 100% bit-identical (has_tree, split_d, alt_token, insert_pos) across TP=2 ranks.
-    #   2) 0 perturbation of AdaptiveVerification's 2-step confidence_head ring buffer.
-    m0 = tl.load(margins_ptr + req * margin_stride + 0)
-    m1 = tl.load(margins_ptr + req * margin_stride + 1)
-    m2 = tl.load(margins_ptr + req * margin_stride + 2)
-    m3 = tl.load(margins_ptr + req * margin_stride + 3)
-    m4 = tl.load(margins_ptr + req * margin_stride + 4)
-    m5 = tl.load(margins_ptr + req * margin_stride + 5)
-    m6 = tl.load(margins_ptr + req * margin_stride + 6)
+    # Scale margin by inverse temperature and top-2 mass prior when temp > 0 so
+    # flat distributions do not pin q_k >= 0.50 and push insert_pos past AV's budget.
+    inv_t = tl.where(temp == 0.0, 1.0, 1.0 / tl.maximum(temp, 0.25))
+    top2_prior = tl.where(temp == 0.0, 1.0, 0.72)
+    m0 = tl.load(margins_ptr + req * margin_stride + 0) * inv_t
+    m1 = tl.load(margins_ptr + req * margin_stride + 1) * inv_t
+    m2 = tl.load(margins_ptr + req * margin_stride + 2) * inv_t
+    m3 = tl.load(margins_ptr + req * margin_stride + 3) * inv_t
+    m4 = tl.load(margins_ptr + req * margin_stride + 4) * inv_t
+    m5 = tl.load(margins_ptr + req * margin_stride + 5) * inv_t
+    m6 = tl.load(margins_ptr + req * margin_stride + 6) * inv_t
 
-    q0 = 1.0 / (1.0 + tl.math.exp(-tl.clamp(m0, -20.0, 20.0)))
-    q1 = 1.0 / (1.0 + tl.math.exp(-tl.clamp(m1, -20.0, 20.0)))
-    q2 = 1.0 / (1.0 + tl.math.exp(-tl.clamp(m2, -20.0, 20.0)))
-    q3 = 1.0 / (1.0 + tl.math.exp(-tl.clamp(m3, -20.0, 20.0)))
-    q4 = 1.0 / (1.0 + tl.math.exp(-tl.clamp(m4, -20.0, 20.0)))
-    q5 = 1.0 / (1.0 + tl.math.exp(-tl.clamp(m5, -20.0, 20.0)))
-    q6 = 1.0 / (1.0 + tl.math.exp(-tl.clamp(m6, -20.0, 20.0)))
+    q0 = top2_prior / (1.0 + tl.math.exp(-tl.clamp(m0, -20.0, 20.0)))
+    q1 = top2_prior / (1.0 + tl.math.exp(-tl.clamp(m1, -20.0, 20.0)))
+    q2 = top2_prior / (1.0 + tl.math.exp(-tl.clamp(m2, -20.0, 20.0)))
+    q3 = top2_prior / (1.0 + tl.math.exp(-tl.clamp(m3, -20.0, 20.0)))
+    q4 = top2_prior / (1.0 + tl.math.exp(-tl.clamp(m4, -20.0, 20.0)))
+    q5 = top2_prior / (1.0 + tl.math.exp(-tl.clamp(m5, -20.0, 20.0)))
+    q6 = top2_prior / (1.0 + tl.math.exp(-tl.clamp(m6, -20.0, 20.0)))
 
     s0 = q0
     s1 = s0 * q1
@@ -372,7 +378,7 @@ def _prepare_ytree_hy41_batch_kernel(
         & (split_d >= 0)
         & (split_d < eff_trunk)
         & (insert_pos >= split_d + 1)
-        & (num_drafts >= insert_pos + 1)
+        & (num_drafts >= split_d + 2)
         & (alt_tok >= 0)
         & (alt_tok != prim_tok_at_split)
     )
@@ -1269,6 +1275,11 @@ class Hy41YTreeManager:
             if confidence_probs is not None
             else top2_margins
         )
+        from vllm.models.hy_v4_flash.nvidia.sparse_prob_draft import (
+            get_active_sparse_prob_draft_state,
+        )
+        _sp_state = get_active_sparse_prob_draft_state()
+        prob_draft_active = bool(_sp_state is not None and _sp_state.enabled)
         has_copy_state = copy_int_state is not None
         _propose_ytree_hy41_kernel[(1,)](
             draft_tokens,
@@ -1293,6 +1304,7 @@ class Hy41YTreeManager:
             float(spark_hy41_ytree_min_alt_utility_t0()),
             float(spark_hy41_ytree_min_alt_utility_t1()),
             HAS_COPY_STATE=has_copy_state,
+            PROB_DRAFT_ACTIVE=prob_draft_active,
         )
         if idx_mapping_np is not None:
             for s in idx_mapping_np:

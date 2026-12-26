@@ -2296,13 +2296,6 @@ def _run_rowwise_w8a8_gemm_bf16(
             res_2d[s:e].add_(tmp)
         return residual
     out = torch.empty((rows, n_dim), dtype=torch.bfloat16, device=xq.device)
-    if rows > mc:
-        for s in range(0, rows, mc):
-            e = min(s + mc, rows)
-            torch.ops._C.cutlass_scaled_mm(
-                out[s:e], xq[s:e], w_col, xs[s:e], ws_row, bias
-            )
-        return out
     torch.ops._C.cutlass_scaled_mm(out, xq, w_col, xs, ws_row, bias)
     return out
 
@@ -5048,6 +5041,98 @@ def try_dfly_out_proj_add_top2_ptpc_bf16(
     ):
         return False
     torch.ops.hy41_sm121.dfly_out_proj_add_top2_ptpc_bf16(
+        low,
+        slot_scale,
+        int(step),
+        w_row,
+        ws_row.view(-1),
+        bias,
+        local_base_step,
+        alive_flag,
+        cta_scratch,
+        done_cnt,
+        int(vocab_start),
+        int(valid_vocab),
+        pack_out,
+    )
+    return True
+
+
+def try_dfly_out_proj_add_top8_ptpc_bf16(
+    low: torch.Tensor,
+    slot_scale: torch.Tensor | None,
+    step: int,
+    out_proj: Any,
+    local_base_step: torch.Tensor,
+    alive_flag: torch.Tensor | None,
+    cta_scratch: torch.Tensor,
+    done_cnt: torch.Tensor,
+    vocab_start: int,
+    valid_vocab: int,
+    pack_out: torch.Tensor,
+) -> bool:
+    """Single-launch survival-gated DFly `out_proj` (`[B, 128] -> [B, 60416]`) + `local_base` add + Top-8."""
+    if (
+        not _ENABLE_DFLY_FUSED_LC
+        or out_proj is None
+        or not getattr(out_proj, "_hy41_unified_ptpc", False)
+        or not has_sm121_op("dfly_out_proj_add_top8_ptpc_bf16")
+    ):
+        return False
+    w_row = getattr(out_proj, "_hy41_w_row", None)
+    ws_row = getattr(out_proj, "_hy41_ws_row", None)
+    if (
+        not isinstance(w_row, torch.Tensor)
+        or not isinstance(ws_row, torch.Tensor)
+        or not low.is_cuda
+        or low.dtype != torch.bfloat16
+        or low.ndim != 2
+        or low.shape[1] != 128
+        or low.stride(1) != 1
+        or int(low.shape[0]) <= 0
+        or int(low.shape[0]) > min(64, _DFLY_FUSED_OUT_PROJ_MAX_B)
+        or w_row.dtype != torch.float8_e4m3fn
+        or not w_row.is_contiguous()
+        or w_row.ndim != 2
+        or w_row.shape[1] != 128
+        or (w_row.data_ptr() & 15) != 0
+        or ws_row.dtype != torch.float32
+        or not ws_row.is_contiguous()
+        or ws_row.numel() != w_row.shape[0]
+        or not local_base_step.is_cuda
+        or local_base_step.dtype != torch.bfloat16
+        or local_base_step.ndim != 2
+        or local_base_step.shape[0] != low.shape[0]
+        or local_base_step.shape[1] < valid_vocab
+        or local_base_step.stride(1) != 1
+        or not pack_out.is_cuda
+        or not pack_out.is_contiguous()
+        or pack_out.shape != (low.shape[0], 16)
+        or (pack_out.data_ptr() & 15) != 0
+        or cta_scratch.numel() < int(low.shape[0]) * 64 * 16
+    ):
+        return False
+    bias = (
+        getattr(out_proj, "bias", None)
+        if not getattr(out_proj, "skip_bias_add", False)
+        else None
+    )
+    if bias is not None and (
+        not bias.is_cuda
+        or bias.dtype != torch.bfloat16
+        or not bias.is_contiguous()
+        or bias.numel() != w_row.shape[0]
+    ):
+        return False
+    if slot_scale is not None and (
+        not slot_scale.is_cuda
+        or not slot_scale.is_contiguous()
+        or slot_scale.dtype not in (torch.bfloat16, torch.float32)
+        or step < 0
+        or step >= int(slot_scale.numel())
+    ):
+        return False
+    torch.ops.hy41_sm121.dfly_out_proj_add_top8_ptpc_bf16(
         low,
         slot_scale,
         int(step),

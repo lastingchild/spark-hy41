@@ -46,6 +46,8 @@ case "$PROFILE" in
     _DEF_MOE_BACKEND=""
     _DEF_BF16_ROUTER="0"
     _DEF_DFLY_FP8="1"
+    _DEF_DFLY_TOPK_PROB="0"
+    _DEF_DFLY_TEMP_SCALE="1.0"
     _DEF_DFLY_FUSED_LC="0"
     _DEF_DFLY_SURVIVAL_GATE="0"
     _DEF_DFLY_L2_PERSIST="0"
@@ -92,6 +94,8 @@ case "$PROFILE" in
     _DEF_MOE_BACKEND="humming"
     _DEF_BF16_ROUTER="1"
     _DEF_DFLY_FP8="1"
+    _DEF_DFLY_TOPK_PROB="8"
+    _DEF_DFLY_TEMP_SCALE="0.75"
     _DEF_DFLY_FUSED_LC="1"
     _DEF_DFLY_SURVIVAL_GATE="0"
     _DEF_DFLY_L2_PERSIST="0"
@@ -138,6 +142,8 @@ case "$PROFILE" in
     _DEF_MOE_BACKEND=""
     _DEF_BF16_ROUTER="1"
     _DEF_DFLY_FP8="1"
+    _DEF_DFLY_TOPK_PROB="8"
+    _DEF_DFLY_TEMP_SCALE="0.75"
     _DEF_DFLY_FUSED_LC="1"
     _DEF_DFLY_SURVIVAL_GATE="0"
     _DEF_DFLY_L2_PERSIST="0"
@@ -195,6 +201,8 @@ if [[ "${QUANT_CONFIG-$_DEF_QUANT_CONFIG}" == *'"language_model.lm_head"'* ]]; t
 fi
 SPARK_HY41_DFLY_LM_HEAD_FP8="${SPARK_HY41_DFLY_LM_HEAD_FP8:-$_DEF_DFLY_LM_HEAD_FP8}"
 SPARK_HY41_DFLY_LOCAL_ARGMAX="${SPARK_HY41_DFLY_LOCAL_ARGMAX:-1}"
+SPARK_HY41_DFLY_TOPK_PROB="${SPARK_HY41_DFLY_TOPK_PROB:-$_DEF_DFLY_TOPK_PROB}"
+SPARK_HY41_DFLY_TEMP_SCALE="${SPARK_HY41_DFLY_TEMP_SCALE:-$_DEF_DFLY_TEMP_SCALE}"
 SPARK_HY41_DFLY_FUSED_LC="${SPARK_HY41_DFLY_FUSED_LC:-$_DEF_DFLY_FUSED_LC}"
 SPARK_HY41_DFLY_SURVIVAL_GATE="${SPARK_HY41_DFLY_SURVIVAL_GATE:-$_DEF_DFLY_SURVIVAL_GATE}"
 SPARK_HY41_DFLY_L2_PERSIST="${SPARK_HY41_DFLY_L2_PERSIST:-$_DEF_DFLY_L2_PERSIST}"
@@ -356,6 +364,8 @@ env_args=(
   -e "SPARK_HY41_DFLY_ONLOAD_FP8=${SPARK_HY41_DFLY_ONLOAD_FP8}"
   -e "SPARK_HY41_DFLY_LM_HEAD_FP8=${SPARK_HY41_DFLY_LM_HEAD_FP8}"
   -e "SPARK_HY41_DFLY_LOCAL_ARGMAX=${SPARK_HY41_DFLY_LOCAL_ARGMAX}"
+  -e "SPARK_HY41_DFLY_TOPK_PROB=${SPARK_HY41_DFLY_TOPK_PROB}"
+  -e "SPARK_HY41_DFLY_TEMP_SCALE=${SPARK_HY41_DFLY_TEMP_SCALE}"
   -e "SPARK_HY41_DFLY_FUSED_LC=${SPARK_HY41_DFLY_FUSED_LC}"
   -e "SPARK_HY41_DFLY_SURVIVAL_GATE=${SPARK_HY41_DFLY_SURVIVAL_GATE}"
   -e "SPARK_HY41_DFLY_L2_PERSIST=${SPARK_HY41_DFLY_L2_PERSIST}"
@@ -640,7 +650,8 @@ case "${1:-}" in
           sudo -n mkdir -p $(q "$CACHE_DIR/humming" "$CACHE_DIR/dj" "$CACHE_DIR/tilelang_home" "$CACHE_DIR/hy41_av_curves")
           docker rm -f $(printf '%q' "$NAME") >/dev/null 2>&1 || true
           sudo -n rm -f /dev/shm/psm_* /dev/shm/sem.mp-* 2>/dev/null || true
-          if [ $(printf '%q' "$DEFRAG_BEFORE_START") = '1' ]; then
+      sudo -n sysctl -qw vm.swappiness=1 >/dev/null 2>&1 || true
+      if [ $(printf '%q' "$DEFRAG_BEFORE_START") = '1' ]; then
             sudo -n sync && echo 3 | sudo -n tee /proc/sys/vm/drop_caches >/dev/null && echo 1 | sudo -n tee /proc/sys/vm/compact_memory >/dev/null
           elif [ $(printf '%q' "$DEFRAG_BEFORE_START") = 'auto' ]; then
             free_kb=\$(awk '/^MemFree:/ {print \$2}' /proc/meminfo)
@@ -713,6 +724,10 @@ case "${1:-}" in
     wait "$_run_w" && wait "$_run_h"
     if [ "${NO_WAIT:-0}" != "1" ]; then
       wait_for_health
+      for _pn in "$HEAD" "$WORKER"; do
+        ssh "$_pn" "sudo -n sysctl -qw vm.swappiness=1 >/dev/null 2>&1 || true; sudo -n sync && echo 3 | sudo -n tee /proc/sys/vm/drop_caches >/dev/null 2>&1 || true" &
+      done
+      wait
       if [ "$MEMGUARD_ENABLE" = "1" ]; then
         arm_memguard "$HEAD" steady running &
         _smg_h=$!

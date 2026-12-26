@@ -340,6 +340,8 @@ for op_name in (
     "ihc_boundary_h3072_hc4_bf16",
     "dfly_local_add_top2_bf16",
     "dfly_combine_top2_pack",
+    "dfly_local_add_top8_bf16",
+    "dfly_combine_top8_sample_pack",
     "mla_uk_cat_w8a16_bf16",
     "mla_uv_w8a16_bf16",
     "linear_w8a16_ue8m0_bf16",
@@ -375,6 +377,7 @@ for op_name in (
     "dfly_lc_dual_rmsnorm_cat_bf16",
     "dfly_conf_survival_gate_f32",
     "dfly_out_proj_add_top2_ptpc_bf16",
+    "dfly_out_proj_add_top8_ptpc_bf16",
     "set_stream_l2_persisting_hy41",
 ):
     assert hasattr(torch.ops.hy41_sm121, op_name), f"missing op {op_name}"
@@ -388,6 +391,7 @@ import vllm.models.hy_v4_flash.nvidia.sm121_ops as hy_sm121
 import vllm.models.hy_v4_flash.nvidia.prefill_moe_fp4 as hy_pf_moe
 import vllm.models.hy_v4_flash.nvidia.ytree_hy41 as hy_ytree
 import vllm.models.hy_v4_flash.nvidia.copy_hy41 as hy_copy
+import vllm.models.hy_v4_flash.nvidia.sparse_prob_draft as hy_sp_draft
 from vllm.models.deepseek_v41.nvidia.model_state import DeepseekV41ModelState
 from vllm.models.hy_v4_flash.nvidia.model_state import HYV4FlashModelState
 assert issubclass(HYV4FlashModelState, DeepseekV41ModelState)
