@@ -1657,6 +1657,60 @@ def test_wave10_track_a_decode_ops(device: torch.device) -> None:
     print("[PASS] Wave 10 Track A decode ops (4-stage pair/gated PTPC, fused RoCE+iHC, 1-launch router, DFly survival-gated out_proj)")
 
 
+def test_wave11_step1_prefill_ops(device: torch.device) -> None:
+    torch.manual_seed(11011)
+    # 1. 0-ULP 2D row-strided FP8 views (`o_proj` [3072, 8192] inside [3072, 16384] &
+    #    `FlashEngram` [15360, 768] inside [15360, 1536]) across all M buckets + dequant.
+    for n_dim, k_tp in ((256, 512), (384, 768)):
+        k_full = 2 * k_tp
+        w_full = (torch.randn((n_dim, k_full), device=device) * 1.5).to(
+            torch.float8_e4m3fn
+        )
+        ws = (torch.rand((n_dim,), device=device, dtype=torch.float32) * 0.04 + 0.005).contiguous()
+        bias = (torch.randn((n_dim,), device=device) * 0.1).to(torch.bfloat16)
+        for rank_half in (0, 1):
+            w_slice = w_full[:, rank_half * k_tp : (rank_half + 1) * k_tp]
+            assert not w_slice.is_contiguous() and w_slice.stride(0) == k_full
+            w_contig = w_slice.contiguous()
+
+            deq_strided = torch.empty((n_dim, k_tp), dtype=torch.bfloat16, device=device)
+            deq_contig = torch.empty_like(deq_strided)
+            torch.ops.hy41_sm121.dequant_fp8_rowscale_bf16(w_slice, ws, deq_strided)
+            torch.ops.hy41_sm121.dequant_fp8_rowscale_bf16(w_contig, ws, deq_contig)
+            assert torch.equal(
+                deq_strided.view(torch.uint16), deq_contig.view(torch.uint16)
+            ), "dequant_fp8_rowscale_bf16 strided 0-ULP mismatch"
+
+            for m in (1, 13, 29, 64):
+                x = (torch.randn((m, k_tp), device=device) * 1.1).to(torch.bfloat16)
+                g = (torch.randn((m, k_tp), device=device) * 1.3).to(torch.bfloat16)
+                out_s = torch.empty((m, n_dim), dtype=torch.bfloat16, device=device)
+                out_c = torch.empty_like(out_s)
+                torch.ops.hy41_sm121.linear_w8a16_ptpc_bf16(
+                    x, w_slice, ws, bias, None, out_s
+                )
+                torch.ops.hy41_sm121.linear_w8a16_ptpc_bf16(
+                    x, w_contig, ws, bias, None, out_c
+                )
+                assert torch.equal(
+                    out_s.view(torch.uint16), out_c.view(torch.uint16)
+                ), f"linear_w8a16_ptpc_bf16 strided mismatch at m={m}"
+
+                out_gs = torch.empty_like(out_s)
+                out_gc = torch.empty_like(out_s)
+                torch.ops.hy41_sm121.linear_w8a16_ptpc_gated_bf16(
+                    x, g, w_slice, ws, bias, None, out_gs
+                )
+                torch.ops.hy41_sm121.linear_w8a16_ptpc_gated_bf16(
+                    x, g, w_contig, ws, bias, None, out_gc
+                )
+                assert torch.equal(
+                    out_gs.view(torch.uint16), out_gc.view(torch.uint16)
+                ), f"linear_w8a16_ptpc_gated_bf16 strided mismatch at m={m}"
+
+    print("[PASS] Wave 11 Step 1 strided PTPC W8A16 & dequant 0-ULP parity")
+
+
 def main() -> None:
     so_arg = sys.argv[1] if len(sys.argv) > 1 else None
     _load_ops(so_arg)
@@ -1681,7 +1735,8 @@ def main() -> None:
     test_wave8_sparse_16h_sink_mha_and_copy_gate(dev)
     test_wave9b_sp_and_packed_fp4_moe_ops(dev)
     test_wave10_track_a_decode_ops(dev)
-    print("All 23 SM121 CUDA kernel numerical parity tests PASSED.")
+    test_wave11_step1_prefill_ops(dev)
+    print("All 24 SM121 CUDA kernel numerical parity tests PASSED.")
 
 
 if __name__ == "__main__":

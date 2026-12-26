@@ -45,12 +45,18 @@ class HYV4FlashModelState(DeepseekV41ModelState):
         )
         self.steered_requests: UvaBackedTensor | None = None
         self._steered_req_ids: set[str] = set()
+        self._prompt_lp_req_ids: set[str] = set()
         self._steering_rows_dirty_len: int = 0
         if self.steering is not None:
             self.steered_requests = UvaBackedTensor(self.max_num_reqs, torch.int32)
 
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
         super().add_request(req_index, new_req_data)
+        sp = getattr(new_req_data, "sampling_params", None)
+        if getattr(sp, "prompt_logprobs", None) is not None:
+            self._prompt_lp_req_ids.add(new_req_data.req_id)
+        else:
+            self._prompt_lp_req_ids.discard(new_req_data.req_id)
         if self.steered_requests is not None:
             steered = weightless.is_marked(new_req_data.sampling_params)
             self.steered_requests.np[req_index] = int(steered)
@@ -62,6 +68,7 @@ class HYV4FlashModelState(DeepseekV41ModelState):
     def remove_request(self, req_id: str) -> None:
         super().remove_request(req_id)
         self._steered_req_ids.discard(req_id)
+        self._prompt_lp_req_ids.discard(req_id)
 
     def prepare_inputs(
         self, input_batch: InputBatch, req_states: RequestState
