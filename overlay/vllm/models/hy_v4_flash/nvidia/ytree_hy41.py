@@ -38,7 +38,7 @@ from typing import Any
 import numpy as np
 import torch
 
-from vllm.triton_utils import tl, triton
+from vllm.triton_utils import tl, tldevice, triton
 from vllm.v1.worker.gpu.sample.gumbel import (
     gumbel_noised_argmax,
     spec_step_seed,
@@ -225,6 +225,7 @@ def _propose_ytree_hy41_kernel(
     tau_util_t1,            # float32
     temp_beta,              # float32
     HAS_COPY_STATE: tl.constexpr,
+    PROB_DRAFT_ACTIVE: tl.constexpr = False,
 ):
     req = tl.program_id(0)
     state = tl.load(idx_mapping_ptr + req)
@@ -240,6 +241,10 @@ def _propose_ytree_hy41_kernel(
 
     next_prefix_len = tl.load(next_prefix_len_ptr + state)
     temp = tl.load(temperature_ptr + state).to(tl.float32)
+    if PROB_DRAFT_ACTIVE:
+        if temp > 0.0:
+            tl.store(req_has_tree_ptr + state, 0)
+            return
     use_temp_cal = (temp > 0.0) & (temp_beta > 0.0)
     inv_t = tl.where(use_temp_cal, 1.0 / tl.maximum(temp, 1e-4), 1.0)
     step_mass = tl.where(use_temp_cal, 1.0 / (1.0 + temp_beta * temp), 1.0)
@@ -658,7 +663,7 @@ def _resolve_tp_local_row_meta(
         )
         a_tok = tl.zeros((), dtype=tl.int32) - 1
 
-    return state, step_pos, p_tok, a_tok
+    return state, step_pos, p_tok, a_tok, local_u, has_p
 
 
 @triton.jit
@@ -684,17 +689,21 @@ def _tp_local_stochastic_block_kernel(
     next_primary_row_ptr,   # int32 [YTREE_MAX_Q]
     next_alt_ptr,           # int32 [YTREE_MAX_Q]
     next_alt_row_ptr,       # int32 [YTREE_MAX_Q]
+    sparse_ids_ptr,         # int32 [max_reqs, 7, 8] or dummy
+    sparse_chosen_prob_ptr, # float32 [max_reqs, 7] or dummy
+    sparse_chosen_id_ptr,   # int32 [max_reqs, 7] or dummy
     num_reqs,
     vocab_start,
     valid_vocab,
     VOCAB_BLOCK: tl.constexpr,
     IS_YTREE: tl.constexpr,
+    HAS_SPARSE_TOP8: tl.constexpr = False,
 ):
     row_i32 = tl.program_id(0)
     row = row_i32.to(tl.int64)
     blk = tl.program_id(1)
 
-    state, step_pos, p_tok, a_tok = _resolve_tp_local_row_meta(
+    state, step_pos, p_tok, a_tok, local_u, has_p = _resolve_tp_local_row_meta(
         row_i32,
         num_reqs,
         cu_num_logits_ptr,
@@ -755,32 +764,107 @@ def _tp_local_stochastic_block_kernel(
             APPLY_TEMPERATURE=False,
         )
         bi_b = (vocab_start + blk * VOCAB_BLOCK + li_b).to(tl.int32)
-        hit_mask = ((p_tok >= 0) & (bi_b == p_tok)) | ((a_tok >= 0) & (bi_b == a_tok))
-        if hit_mask:
-            vals_r = tl.where(
-                (global_offs == p_tok) | (global_offs == a_tok),
-                -float("inf"),
-                vals,
+        if HAS_SPARSE_TOP8:
+            in_dfly = (
+                (not IS_YTREE)
+                & has_p
+                & (state >= 0)
+                & (local_u >= 0)
+                & (local_u < 7)
             )
-            bv_r, li_r = gumbel_noised_argmax(
-                vals_r,
-                global_offs,
-                m,
-                g_seed,
-                step_pos,
-                temp,
-                IS_DRAFTING=False,
-                USE_FP64=False,
-                APPLY_TEMPERATURE=False,
+            q_off = (
+                tl.maximum(state, 0).to(tl.int64) * 7
+                + tl.minimum(tl.maximum(local_u, 0), 6).to(tl.int64)
             )
-            bi_r = tl.where(
-                bv_r > -float("inf"),
-                (vocab_start + blk * VOCAB_BLOCK + li_r).to(tl.int32),
-                -1,
-            )
+            q_chosen = tl.load(
+                sparse_chosen_prob_ptr + q_off, mask=in_dfly, other=0.0
+            ).to(tl.float32)
+            q_cid = tl.load(
+                sparse_chosen_id_ptr + q_off, mask=in_dfly, other=-1
+            ).to(tl.int32)
+            use_sparse = in_dfly & (q_chosen > 0.0) & (p_tok == q_cid)
         else:
-            bv_r = bv_b
-            bi_r = tl.where(bv_b > -float("inf"), bi_b, -1)
+            use_sparse = False
+            q_off = tl.zeros((), dtype=tl.int64)
+
+        if HAS_SPARSE_TOP8 and use_sparse:
+            base8 = q_off * 8
+            c0 = tl.load(sparse_ids_ptr + base8 + 0)
+            c1 = tl.load(sparse_ids_ptr + base8 + 1)
+            c2 = tl.load(sparse_ids_ptr + base8 + 2)
+            c3 = tl.load(sparse_ids_ptr + base8 + 3)
+            c4 = tl.load(sparse_ids_ptr + base8 + 4)
+            c5 = tl.load(sparse_ids_ptr + base8 + 5)
+            c6 = tl.load(sparse_ids_ptr + base8 + 6)
+            c7 = tl.load(sparse_ids_ptr + base8 + 7)
+            hit_s8 = (
+                ((c0 >= 0) & (bi_b == c0))
+                | ((c1 >= 0) & (bi_b == c1))
+                | ((c2 >= 0) & (bi_b == c2))
+                | ((c3 >= 0) & (bi_b == c3))
+                | ((c4 >= 0) & (bi_b == c4))
+                | ((c5 >= 0) & (bi_b == c5))
+                | ((c6 >= 0) & (bi_b == c6))
+                | ((c7 >= 0) & (bi_b == c7))
+            )
+            if hit_s8:
+                is_c8 = (
+                    ((c0 >= 0) & (global_offs == c0))
+                    | ((c1 >= 0) & (global_offs == c1))
+                    | ((c2 >= 0) & (global_offs == c2))
+                    | ((c3 >= 0) & (global_offs == c3))
+                    | ((c4 >= 0) & (global_offs == c4))
+                    | ((c5 >= 0) & (global_offs == c5))
+                    | ((c6 >= 0) & (global_offs == c6))
+                    | ((c7 >= 0) & (global_offs == c7))
+                )
+                vals_r = tl.where(is_c8, -float("inf"), vals)
+                bv_r, li_r = gumbel_noised_argmax(
+                    vals_r,
+                    global_offs,
+                    m,
+                    g_seed,
+                    step_pos,
+                    temp,
+                    IS_DRAFTING=False,
+                    USE_FP64=False,
+                    APPLY_TEMPERATURE=False,
+                )
+                bi_r = tl.where(
+                    bv_r > -float("inf"),
+                    (vocab_start + blk * VOCAB_BLOCK + li_r).to(tl.int32),
+                    -1,
+                )
+            else:
+                bv_r = bv_b
+                bi_r = tl.where(bv_b > -float("inf"), bi_b, -1)
+        else:
+            hit_mask = ((p_tok >= 0) & (bi_b == p_tok)) | ((a_tok >= 0) & (bi_b == a_tok))
+            if hit_mask:
+                vals_r = tl.where(
+                    (global_offs == p_tok) | (global_offs == a_tok),
+                    -float("inf"),
+                    vals,
+                )
+                bv_r, li_r = gumbel_noised_argmax(
+                    vals_r,
+                    global_offs,
+                    m,
+                    g_seed,
+                    step_pos,
+                    temp,
+                    IS_DRAFTING=False,
+                    USE_FP64=False,
+                    APPLY_TEMPERATURE=False,
+                )
+                bi_r = tl.where(
+                    bv_r > -float("inf"),
+                    (vocab_start + blk * VOCAB_BLOCK + li_r).to(tl.int32),
+                    -1,
+                )
+            else:
+                bv_r = bv_b
+                bi_r = tl.where(bv_b > -float("inf"), bi_b, -1)
 
     out_idx = row * blk_stride + blk
     tl.store(bmax_ptr + out_idx, bmax)
@@ -802,7 +886,7 @@ def _tp_local_stochastic_pack_kernel(
     gval_r_ptr,             # float32 [num_logits, blk_stride]
     gtok_r_ptr,             # int32   [num_logits, blk_stride]
     blk_stride,
-    pack_out_ptr,           # float32 [num_logits, 8] (32 B/row)
+    pack_out_ptr,           # float32 [num_logits, 8 or 16] (32 or 64 B/row)
     pack_stride,
     cu_num_logits_ptr,
     query_start_loc_ptr,
@@ -815,17 +899,21 @@ def _tp_local_stochastic_pack_kernel(
     next_primary_row_ptr,
     next_alt_ptr,
     next_alt_row_ptr,
+    sparse_ids_ptr,
+    sparse_chosen_prob_ptr,
+    sparse_chosen_id_ptr,
     num_reqs,
     vocab_start,
     valid_vocab,
     num_shard_blks,
     PADDED_BLOCKS: tl.constexpr,
     IS_YTREE: tl.constexpr,
+    HAS_SPARSE_TOP8: tl.constexpr = False,
 ):
     row_i32 = tl.program_id(0)
     row = row_i32.to(tl.int64)
 
-    state, _step_pos, p_tok, a_tok = _resolve_tp_local_row_meta(
+    state, _step_pos, p_tok, a_tok, local_u, has_p = _resolve_tp_local_row_meta(
         row_i32,
         num_reqs,
         cu_num_logits_ptr,
@@ -911,6 +999,38 @@ def _tp_local_stochastic_pack_kernel(
     tl.store(p_base + 6, best_vr)
     tl.store(p_base + 7, best_tr.to(tl.float32))
 
+    if HAS_SPARSE_TOP8:
+        in_dfly = (
+            (not is_greedy)
+            & (not IS_YTREE)
+            & has_p
+            & (state >= 0)
+            & (local_u >= 0)
+            & (local_u < 7)
+        )
+        q_off = (
+            tl.maximum(state, 0).to(tl.int64) * 7
+            + tl.minimum(tl.maximum(local_u, 0), 6).to(tl.int64)
+        )
+        q_chosen = tl.load(
+            sparse_chosen_prob_ptr + q_off, mask=in_dfly, other=0.0
+        ).to(tl.float32)
+        q_cid = tl.load(
+            sparse_chosen_id_ptr + q_off, mask=in_dfly, other=-1
+        ).to(tl.int32)
+        use_sparse = in_dfly & (q_chosen > 0.0) & (p_tok == q_cid)
+        offs8 = tl.arange(0, 8)
+        ck = tl.load(sparse_ids_ptr + q_off * 8 + offs8, mask=use_sparse, other=-1)
+        ck_local = ck - vocab_start
+        ck_in = use_sparse & (ck >= vocab_start) & (ck_local < valid_vocab)
+        lk = tl.load(
+            local_logits_ptr + row * logits_stride + tl.maximum(ck_local, 0),
+            mask=ck_in,
+            other=-float("inf"),
+        ).to(tl.float32)
+        lk = tl.where(ck_in & (lk == lk), lk * inv_temp, -float("inf"))
+        tl.store(p_base + 8 + offs8, lk)
+
 
 @triton.jit
 def _combine_stochastic_pack_row(
@@ -967,8 +1087,10 @@ def _combine_stochastic_pack_row(
             0.0,
         )
     lse = tl.where(gmax > -float("inf"), gmax + tl.log(gsum), 0.0)
-    best_tr = tl.where((best_tr >= 0) & (best_vr > -float("inf")), best_tr, best_tb)
-    return lse, lp, la, best_tb.to(tl.int64), best_tr.to(tl.int64)
+    has_r = (best_tr >= 0) & (best_vr > -float("inf"))
+    raw_vr = tl.where(has_r, best_vr, -float("inf"))
+    raw_tr = tl.where(has_r, best_tr, -1)
+    return lse, lp, la, best_tb.to(tl.int64), raw_vr, raw_tr.to(tl.int64)
 
 
 @triton.jit
@@ -979,7 +1101,7 @@ def _stochastic_tp_local_verify_kernel(
     accepted_nodes_ptr,     # int32 [num_reqs, nodes_stride]
     nodes_stride,
     alt_branch_won_ptr,     # int32 [num_reqs]
-    gathered_pack_ptr,      # float32 [num_logits, 8 * TP_SIZE]
+    gathered_pack_ptr,      # float32 [num_logits, PACK_WIDTH * TP_SIZE]
     pack_stride,
     input_ids_ptr,          # int32 [num_tokens]
     positions_ptr,          # int64 [num_tokens]
@@ -993,10 +1115,15 @@ def _stochastic_tp_local_verify_kernel(
     next_primary_row_ptr,   # int32 [YTREE_MAX_Q]
     next_alt_ptr,           # int32 [YTREE_MAX_Q]
     next_alt_row_ptr,       # int32 [YTREE_MAX_Q]
+    sparse_ids_ptr,         # int32 [max_reqs, 7, 8] or dummy
+    sparse_probs_ptr,       # float32 [max_reqs, 7, 8] or dummy
+    sparse_chosen_prob_ptr, # float32 [max_reqs, 7] or dummy
+    sparse_chosen_id_ptr,   # int32 [max_reqs, 7] or dummy
     IS_YTREE: tl.constexpr,
     MAX_DEPTH: tl.constexpr,
     PACK_WIDTH: tl.constexpr,
     TP_SIZE: tl.constexpr,
+    HAS_SPARSE_TOP8: tl.constexpr = False,
 ):
     req = tl.program_id(0)
     l_start = tl.load(cu_num_logits_ptr + req)
@@ -1029,7 +1156,7 @@ def _stochastic_tp_local_verify_kernel(
     for _ in tl.static_range(0, MAX_DEPTH):
         safe_cur = tl.minimum(cur, max_node)
         g_cur = l_start + safe_cur
-        lse, lp, la, tok_bonus, tok_resid = _combine_stochastic_pack_row(
+        lse, lp, la, tok_bonus, raw_vr, raw_tr = _combine_stochastic_pack_row(
             gathered_pack_ptr,
             g_cur,
             pack_stride,
@@ -1066,10 +1193,87 @@ def _stochastic_tp_local_verify_kernel(
             p1 = tl.where(has_edge & (lp > -float("inf")), tl.exp(lp - lse), 0.0)
             p2 = tl.where(has_alt & (la > -float("inf")), tl.exp(la - lse), 0.0)
             tok_pos_row = tl.maximum(first_tok_row + safe_cur, q_start)
-            step_pos = tl.load(positions_ptr + tok_pos_row, mask=alive, other=0)
+            step_pos = tl.load(positions_ptr + tok_pos_row, mask=alive, other=0).to(tl.int64)
             u = tl_rand32(spec_step_seed(base_seed, 0), step_pos, False)
-            take_p = has_edge & (u < p1)
-            take_a = has_alt & (~take_p) & (u < (p1 + p2))
+
+            if HAS_SPARSE_TOP8:
+                in_dfly = (
+                    (not IS_YTREE)
+                    & has_edge
+                    & (state >= 0)
+                    & (cur >= 0)
+                    & (cur < 7)
+                )
+                q_off = (
+                    tl.maximum(state, 0).to(tl.int64) * 7
+                    + tl.minimum(tl.maximum(cur, 0), 6).to(tl.int64)
+                )
+                q_chosen = tl.load(
+                    sparse_chosen_prob_ptr + q_off, mask=in_dfly, other=0.0
+                ).to(tl.float32)
+                q_cid = tl.load(
+                    sparse_chosen_id_ptr + q_off, mask=in_dfly, other=-1
+                ).to(tl.int64)
+                use_sparse = in_dfly & (q_chosen > 0.0) & (p_tok == q_cid)
+            else:
+                use_sparse = False
+                q_off = tl.zeros((), dtype=tl.int64)
+                q_chosen = tl.zeros((), dtype=tl.float32)
+
+            p1_acc = tl.where(
+                use_sparse,
+                tl.minimum(1.0, p1 / tl.maximum(q_chosen, 1e-38)),
+                p1,
+            )
+            take_p = has_edge & (u < p1_acc)
+            take_a = (~use_sparse) & has_alt & (~take_p) & (u < (p1 + p2))
+
+            if HAS_SPARSE_TOP8 and (use_sparse & (~take_p)):
+                offs8 = tl.arange(0, 8)
+                g_base = gathered_pack_ptr + tl.cast(g_cur, tl.int64) * pack_stride
+                lk = tl.load(g_base + 8 + offs8)
+                for r in tl.static_range(1, TP_SIZE):
+                    lk = tl.maximum(lk, tl.load(g_base + r * PACK_WIDTH + 8 + offs8))
+                ck = tl.load(sparse_ids_ptr + q_off * 8 + offs8)
+                qk = tl.load(sparse_probs_ptr + q_off * 8 + offs8)
+                valid_k = (ck >= 0) & (qk > 0.0) & (lk > -float("inf"))
+                log_pk = lk - lse
+                log_qk = tl.log(tl.maximum(qk, 1e-38))
+                ratio_k = tl.exp(log_qk - log_pk)
+                keep_k = valid_k & (ratio_k < 1.0)
+                res_lk = tl.where(
+                    keep_k,
+                    lk + tldevice.log1p(-tl.minimum(ratio_k, 1.0)).to(tl.float32),
+                    -float("inf"),
+                )
+                g_seed = spec_step_seed(base_seed, 1)
+                temp_eff = tl.maximum(raw_temp, 1e-6)
+                cand_v, cand_idx = gumbel_noised_argmax(
+                    res_lk,
+                    tl.maximum(ck, 0),
+                    keep_k,
+                    g_seed,
+                    step_pos,
+                    temp_eff,
+                    IS_DRAFTING=False,
+                    USE_FP64=False,
+                    APPLY_TEMPERATURE=False,
+                )
+                cand_tok = tl.sum(
+                    tl.where(offs8 == cand_idx, ck, 0), axis=0
+                ).to(tl.int64)
+                take_c8 = (cand_v > -float("inf")) & (
+                    (raw_tr < 0)
+                    | (cand_v > raw_vr)
+                    | ((cand_v == raw_vr) & (cand_tok < raw_tr))
+                )
+                tok_resid = tl.where(
+                    take_c8,
+                    cand_tok,
+                    tl.where(raw_tr >= 0, raw_tr, tok_bonus),
+                )
+            else:
+                tok_resid = tl.where(raw_tr >= 0, raw_tr, tok_bonus)
             rej_tok = tl.where(has_edge, tok_resid, tok_bonus)
 
         step_ok = take_p | take_a
@@ -1090,7 +1294,7 @@ def _stochastic_tp_local_verify_kernel(
         alive = step_ok
 
     safe_leaf = tl.minimum(cur, max_node)
-    _lse_l, _lp_l, _la_l, tok_leaf, _tr_l = _combine_stochastic_pack_row(
+    _lse_l, _lp_l, _la_l, tok_leaf, _vr_l, _tr_l = _combine_stochastic_pack_row(
         gathered_pack_ptr,
         l_start + safe_leaf,
         pack_stride,
@@ -1561,7 +1765,7 @@ class Hy41YTreeManager:
             (max_logit_rows, 4), dtype=torch.float32, device=device
         )
         self._local_stoch_pack_buf = torch.empty(
-            (max_logit_rows, 8), dtype=torch.float32, device=device
+            (max_logit_rows, 16), dtype=torch.float32, device=device
         )
         self._num_shard_blks = max(1, (max(1, self.valid_vocab) + 1023) // 1024)
         self._padded_shard_blks = max(
@@ -1882,6 +2086,11 @@ class Hy41YTreeManager:
             if confidence_probs is not None
             else top2_margins
         )
+        from vllm.models.hy_v4_flash.nvidia.sparse_prob_draft import (
+            get_active_sparse_prob_draft_state,
+        )
+        _sp_state = get_active_sparse_prob_draft_state()
+        prob_draft_active = bool(_sp_state is not None and _sp_state.enabled)
         has_copy_state = copy_int_state is not None
         _propose_ytree_hy41_kernel[(1,)](
             draft_tokens,
@@ -1908,6 +2117,7 @@ class Hy41YTreeManager:
             float(spark_hy41_ytree_min_alt_utility_t1()),
             float(spark_hy41_ytree_temp_calib_beta()),
             HAS_COPY_STATE=has_copy_state,
+            PROB_DRAFT_ACTIVE=prob_draft_active,
         )
         if idx_mapping_np is not None:
             for s in idx_mapping_np:
@@ -2074,11 +2284,14 @@ class Hy41YTreeManager:
         return sampled, num_sampled
 
     def _ensure_local_stoch_scratch(self, num_logits: int) -> None:
-        if num_logits <= self._local_stoch_pack_buf.shape[0]:
+        if (
+            num_logits <= self._local_stoch_pack_buf.shape[0]
+            and self._local_stoch_pack_buf.shape[1] >= 16
+        ):
             return
         _blk_cap = max(64, self._padded_shard_blks)
         self._local_stoch_pack_buf = torch.empty(
-            (num_logits, 8), dtype=torch.float32, device=self.device
+            (num_logits, 16), dtype=torch.float32, device=self.device
         )
         self._local_stoch_bmax = torch.empty(
             (num_logits, _blk_cap), dtype=torch.float32, device=self.device
@@ -2119,14 +2332,20 @@ class Hy41YTreeManager:
         d_ids = torch.tensor([10, 11], dtype=torch.int32, device=dev)
         d_seeds = torch.ones((self.max_num_reqs,), dtype=torch.int64, device=dev)
         d_temp = torch.full((self.max_num_reqs,), 0.9, dtype=torch.float32, device=dev)
-        d_gpack = torch.zeros((2, 8 * self.tp_size), dtype=torch.float32, device=dev)
+        d_sp_ids = torch.full((self.max_num_reqs, 7, 8), -1, dtype=torch.int32, device=dev)
+        d_sp_probs = torch.zeros((self.max_num_reqs, 7, 8), dtype=torch.float32, device=dev)
+        d_sp_cprob = torch.zeros((self.max_num_reqs, 7), dtype=torch.float32, device=dev)
+        d_sp_cid = torch.full((self.max_num_reqs, 7), -1, dtype=torch.int32, device=dev)
         out_cols = self.max_verify_steps + 1
         d_samp = torch.empty((1, out_cols), dtype=torch.int64, device=dev)
         d_nsamp = torch.empty((1,), dtype=torch.int32, device=dev)
         d_nodes = torch.empty((1, YTREE_MAX_Q), dtype=torch.int32, device=dev)
         d_alt = torch.zeros((1,), dtype=torch.int32, device=dev)
         blk_stride = self._local_stoch_bmax.stride(0)
-        for is_yt in (False, True):
+        for is_yt, has_sp in ((False, False), (True, False), (False, True)):
+            pw = 16 if has_sp else 8
+            d_pack = self._local_stoch_pack_buf[:2, :pw]
+            d_gpack = torch.zeros((2, pw * self.tp_size), dtype=torch.float32, device=dev)
             _tp_local_stochastic_block_kernel[(2, self._num_shard_blks)](
                 d_logits,
                 d_logits.stride(0),
@@ -2149,11 +2368,15 @@ class Hy41YTreeManager:
                 self.next_primary_row,
                 self.next_alt,
                 self.next_alt_row,
+                d_sp_ids,
+                d_sp_cprob,
+                d_sp_cid,
                 1,
                 self.vocab_start,
                 self.valid_vocab,
                 VOCAB_BLOCK=1024,
                 IS_YTREE=is_yt,
+                HAS_SPARSE_TOP8=has_sp,
             )
             _tp_local_stochastic_pack_kernel[(2,)](
                 d_logits,
@@ -2165,8 +2388,8 @@ class Hy41YTreeManager:
                 self._local_stoch_gval_r,
                 self._local_stoch_gtok_r,
                 blk_stride,
-                self._local_stoch_pack_buf[:2],
-                8,
+                d_pack,
+                d_pack.stride(0),
                 d_cu,
                 d_qsl,
                 d_idx,
@@ -2178,12 +2401,16 @@ class Hy41YTreeManager:
                 self.next_primary_row,
                 self.next_alt,
                 self.next_alt_row,
+                d_sp_ids,
+                d_sp_cprob,
+                d_sp_cid,
                 1,
                 self.vocab_start,
                 self.valid_vocab,
                 self._num_shard_blks,
                 PADDED_BLOCKS=self._padded_shard_blks,
                 IS_YTREE=is_yt,
+                HAS_SPARSE_TOP8=has_sp,
             )
             _stochastic_tp_local_verify_kernel[(1,)](
                 d_samp,
@@ -2206,10 +2433,15 @@ class Hy41YTreeManager:
                 self.next_primary_row,
                 self.next_alt,
                 self.next_alt_row,
+                d_sp_ids,
+                d_sp_probs,
+                d_sp_cprob,
+                d_sp_cid,
                 IS_YTREE=is_yt,
                 MAX_DEPTH=self.num_draft_steps if is_yt else self.max_verify_steps,
-                PACK_WIDTH=8,
+                PACK_WIDTH=pw,
                 TP_SIZE=self.tp_size,
+                HAS_SPARSE_TOP8=has_sp,
             )
 
     def verify_stochastic_tp_local(
@@ -2219,14 +2451,27 @@ class Hy41YTreeManager:
         prefill_len_gpu: torch.Tensor,
         seeds_gpu: torch.Tensor,
         temperature_gpu: torch.Tensor,
+        sparse_state: Any = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """32 B/row TP-local sharded LSE + Philox Gumbel-Max exact KL=0 T > 0 verification
-        covering BOTH C=1 1-Split Y-Tree and C=1..8 linear DFly / CopyDrafter(31) steps."""
+        """32 B/row (one-hot) or 64 B/row (Sparse Top-8) TP-local sharded LSE +
+        Murmur3 Gumbel-Max exact KL=0 T > 0 verification covering C=1 1-Split Y-Tree,
+        C=1..8 Sparse Top-8 DFly probabilistic drafts, and CopyDrafter(31) steps."""
         from vllm.distributed import tensor_model_parallel_all_gather
+        from vllm.models.hy_v4_flash.nvidia.sparse_prob_draft import (
+            get_active_sparse_prob_draft_state,
+        )
 
         num_logits = int(local_logits.shape[0])
         num_reqs = int(input_batch.num_reqs)
         is_ytree = bool(self.active_step and num_reqs == 1)
+        spd = sparse_state if sparse_state is not None else get_active_sparse_prob_draft_state()
+        has_sp = bool(spd is not None and getattr(spd, "enabled", False) and not is_ytree)
+        pack_width = 16 if has_sp else 8
+        sp_ids = spd.sparse_ids if has_sp else self.next_primary
+        sp_probs = spd.sparse_probs if has_sp else self._local_stoch_bmax
+        sp_cprob = spd.sparse_chosen_prob if has_sp else self._local_stoch_bmax
+        sp_cid = spd.sparse_chosen_id if has_sp else self.next_primary
+
         self._ensure_local_stoch_scratch(num_logits)
         blk_stride = self._local_stoch_bmax.stride(0)
 
@@ -2252,14 +2497,20 @@ class Hy41YTreeManager:
             self.next_primary_row,
             self.next_alt,
             self.next_alt_row,
+            sp_ids,
+            sp_cprob,
+            sp_cid,
             num_reqs,
             self.vocab_start,
             self.valid_vocab,
             VOCAB_BLOCK=1024,
             IS_YTREE=is_ytree,
+            HAS_SPARSE_TOP8=has_sp,
         )
 
-        pack = self._local_stoch_pack_buf[:num_logits]
+        pack = self._local_stoch_pack_buf[:num_logits, :pack_width]
+        if not pack.is_contiguous():
+            pack = pack.contiguous()
         _tp_local_stochastic_pack_kernel[(num_logits,)](
             local_logits,
             local_logits.stride(0),
@@ -2283,12 +2534,16 @@ class Hy41YTreeManager:
             self.next_primary_row,
             self.next_alt,
             self.next_alt_row,
+            sp_ids,
+            sp_cprob,
+            sp_cid,
             num_reqs,
             self.vocab_start,
             self.valid_vocab,
             self._num_shard_blks,
             PADDED_BLOCKS=self._padded_shard_blks,
             IS_YTREE=is_ytree,
+            HAS_SPARSE_TOP8=has_sp,
         )
 
         gathered = (
@@ -2333,10 +2588,15 @@ class Hy41YTreeManager:
             self.next_primary_row,
             self.next_alt,
             self.next_alt_row,
+            sp_ids,
+            sp_probs,
+            sp_cprob,
+            sp_cid,
             IS_YTREE=is_ytree,
             MAX_DEPTH=max_depth,
-            PACK_WIDTH=8,
+            PACK_WIDTH=pack_width,
             TP_SIZE=self.tp_size,
+            HAS_SPARSE_TOP8=has_sp,
         )
         if is_ytree:
             self.pending_verdict = Hy41YTreeVerdict(

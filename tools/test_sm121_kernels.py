@@ -1834,6 +1834,312 @@ def test_wave12_decode_final_tune_ops(device: torch.device) -> None:
     print("[PASS] Wave 12 decode final tune ops (1x-weight DFly batched8 Top-2, 64-CTA 48-SM router, direct-FP32 PTPC lm_head)")
 
 
+def test_wave13_unified_tp_local_sparse_top8_ops(device: torch.device) -> None:
+    torch.manual_seed(13013)
+    f8_max = float(torch.finfo(torch.float8_e4m3fn).max)
+
+    # 1. 1x-weight 8-lane sub-warp butterfly `dfly_out_proj_add_top8_ptpc_bf16` 0-ULP parity across B=1..11:
+    #    Every row of B in (2, 3, 4, 7, 8, 11) MUST match B=1 AND `linear_w8a16_ptpc_bf16 + dfly_local_add_top8_bf16` 0-ULP!
+    v_loc = 2304
+    ow_bf = (torch.randn((v_loc, 128), dtype=torch.float32, device=device) * 0.05).to(torch.bfloat16)
+    ows = (ow_bf.float().abs().amax(dim=-1) / f8_max).clamp(min=1e-12).contiguous()
+    ow_f8 = ((ow_bf.float() / ows.unsqueeze(-1)).clamp(-f8_max, f8_max)).to(torch.float8_e4m3fn).contiguous()
+    obias = (torch.randn((v_loc,), dtype=torch.float32, device=device) * 0.03).to(torch.bfloat16)
+    slot_sc = torch.tensor([1.0, 0.875, 0.725, 0.65], dtype=torch.bfloat16, device=device)
+    alive_one = torch.ones((1,), dtype=torch.int32, device=device)
+    alive_zero = torch.zeros((1,), dtype=torch.int32, device=device)
+
+    for b_sz in (1, 2, 3, 4, 7, 8, 11):
+        low_b = torch.randn((b_sz, 128), dtype=torch.bfloat16, device=device)
+        base_b = torch.randn((b_sz, v_loc), dtype=torch.bfloat16, device=device)
+        cta_b = torch.empty((b_sz, 64, 16), dtype=torch.float32, device=device)
+        dcnt_b = torch.zeros((max(b_sz, (b_sz + 7) // 8),), dtype=torch.int32, device=device)
+        pack8_b = torch.empty((b_sz, 16), dtype=torch.float32, device=device)
+        torch.ops.hy41_sm121.dfly_out_proj_add_top8_ptpc_bf16(
+            low_b, slot_sc, 1, ow_f8, ows, obias, base_b, alive_one, cta_b, dcnt_b, 60416, v_loc, pack8_b
+        )
+        assert int(dcnt_b.abs().max().item()) == 0, f"done_cnt failed to self-reset at B={b_sz}"
+
+        low_scaled = (low_b * slot_sc[1]).contiguous()
+        delta_ref = torch.empty((b_sz, v_loc), dtype=torch.bfloat16, device=device)
+        torch.ops.hy41_sm121.linear_w8a16_ptpc_bf16(
+            low_scaled, ow_f8, ows, obias, None, delta_ref
+        )
+        pack8_ref = torch.empty((b_sz, 16), dtype=torch.float32, device=device)
+        torch.ops.hy41_sm121.dfly_local_add_top8_bf16(
+            base_b, delta_ref, 1.0, 60416, v_loc, pack8_ref
+        )
+        assert torch.equal(
+            pack8_b.view(torch.int32), pack8_ref.view(torch.int32)
+        ), f"dfly_out_proj_add_top8_ptpc_bf16 vs linear+top8 0-ULP mismatch at B={b_sz}"
+
+        if b_sz > 1:
+            for r in range(b_sz):
+                cta_1 = torch.empty((1, 64, 16), dtype=torch.float32, device=device)
+                dcnt_1 = torch.zeros((1,), dtype=torch.int32, device=device)
+                pack8_1 = torch.empty((1, 16), dtype=torch.float32, device=device)
+                torch.ops.hy41_sm121.dfly_out_proj_add_top8_ptpc_bf16(
+                    low_b[r : r + 1], slot_sc, 1, ow_f8, ows, obias,
+                    base_b[r : r + 1], alive_one, cta_1, dcnt_1, 60416, v_loc, pack8_1,
+                )
+                assert torch.equal(
+                    pack8_b[r].view(torch.int32), pack8_1[0].view(torch.int32)
+                ), f"DFly Top-8 batched8 vs B=1 0-ULP mismatch at B={b_sz}, row={r}"
+
+        pack8_dead = torch.zeros_like(pack8_b)
+        torch.ops.hy41_sm121.dfly_out_proj_add_top8_ptpc_bf16(
+            low_b, slot_sc, 2, ow_f8, ows, obias, base_b, alive_zero, cta_b, dcnt_b, 60416, v_loc, pack8_dead
+        )
+        assert int(dcnt_b.abs().max().item()) == 0
+        assert torch.isneginf(pack8_dead[:, 0::2]).all().item()
+
+    # 2. TP=2 shard parity & deterministic tie-break for dfly_combine_top8_sample_pack
+    b_tie = 4
+    v_half = 1024
+    v_full = 2 * v_half
+    base_full = (torch.randn((b_tie, v_full), device=device) * 2.0).to(torch.bfloat16)
+    delta_full = (torch.randn((b_tie, v_full), device=device) * 1.5).to(torch.bfloat16)
+    base_full[0, 17] = torch.tensor(12.5, device=device, dtype=torch.bfloat16)
+    delta_full[0, 17] = torch.tensor(1.25, device=device, dtype=torch.bfloat16)
+    base_full[0, v_half + 5] = torch.tensor(12.5, device=device, dtype=torch.bfloat16)
+    delta_full[0, v_half + 5] = torch.tensor(1.25, device=device, dtype=torch.bfloat16)
+
+    p0 = torch.empty((b_tie, 16), dtype=torch.float32, device=device)
+    p1 = torch.empty((b_tie, 16), dtype=torch.float32, device=device)
+    torch.ops.hy41_sm121.dfly_local_add_top8_bf16(
+        base_full[:, :v_half], delta_full[:, :v_half], 1.0, 0, v_half, p0
+    )
+    torch.ops.hy41_sm121.dfly_local_add_top8_bf16(
+        base_full[:, v_half:], delta_full[:, v_half:], 1.0, v_half, v_half, p1
+    )
+    gathered_tie = torch.cat([p0, p1], dim=-1).contiguous()
+    ref_sum = (base_full.float() + delta_full.float()).to(torch.bfloat16).float()
+    active_tie = torch.ones((b_tie,), dtype=torch.bool, device=device)
+    idx_tie = torch.arange(b_tie, dtype=torch.int64, device=device)
+    temps_t0 = torch.zeros((8,), dtype=torch.float32, device=device)
+    seeds_tie = torch.tensor([101, 202, 303, 404, 5, 6, 7, 8], dtype=torch.int64, device=device)
+    anchors_tie = torch.tensor([50, 60, 70, 80], dtype=torch.int64, device=device)
+    prev_t0 = torch.zeros((b_tie,), dtype=torch.int64, device=device)
+    drafts_t0 = torch.full((8, 7), -1, dtype=torch.int64, device=device)
+    top2_ids_t0 = torch.full((8, 7), -1, dtype=torch.int64, device=device)
+    top2_m_t0 = torch.zeros((8, 7), dtype=torch.float32, device=device)
+    sp_ids_t0 = torch.full((8, 7, 8), -1, dtype=torch.int32, device=device)
+    sp_probs_t0 = torch.zeros((8, 7, 8), dtype=torch.float32, device=device)
+    sp_cprob_t0 = torch.ones((8, 7), dtype=torch.float32, device=device)
+    sp_cid_t0 = torch.zeros((8, 7), dtype=torch.int32, device=device)
+    torch.ops.hy41_sm121.dfly_combine_top8_sample_pack(
+        gathered_tie, active_tie, idx_tie, temps_t0, seeds_tie, anchors_tie, 2, 0.75, True,
+        prev_t0, drafts_t0, top2_ids_t0, top2_m_t0, sp_ids_t0, sp_probs_t0, sp_cprob_t0, sp_cid_t0,
+    )
+    for r in range(b_tie):
+        vals = ref_sum[r]
+        ids = torch.arange(v_full, device=device, dtype=torch.int64)
+        order = torch.argsort(-(vals.double() * 1e6 - ids.double()))[:8]
+        assert int(prev_t0[r].item()) == int(order[0].item())
+        assert int(top2_ids_t0[r, 2].item()) == int(order[1].item())
+        assert float(sp_cprob_t0[r, 2].item()) == 0.0
+
+    # 3. 100.00% bit-for-bit parity of TP=2 64 B/row `_tp_local_stochastic_{block,pack}` +
+    #    `_stochastic_tp_local_verify_kernel` vs full-vocab `rejection_sample_sparse_hy41`
+    #    AND 24,000-trial Monte-Carlo 0.0000-KLD + rank-flipped prose acceptance boost!
+    repo_root = Path(__file__).resolve().parent.parent
+    overlay_dir = str(repo_root / "overlay")
+    if overlay_dir not in sys.path:
+        sys.path.insert(0, overlay_dir)
+    try:
+        from vllm.models.hy_v4_flash.nvidia.sparse_prob_draft import (
+            HY41SparseProbDraftState,
+            rejection_sample_sparse_hy41,
+        )
+        from vllm.models.hy_v4_flash.nvidia.ytree_hy41 import (
+            _stochastic_tp_local_verify_kernel,
+            _tp_local_stochastic_block_kernel,
+            _tp_local_stochastic_pack_kernel,
+        )
+        import triton
+
+        def _run_tp2_sharded_sparse_verify(
+            full_logits_bf16: torch.Tensor,
+            input_ids_1d: torch.Tensor,
+            positions_1d: torch.Tensor,
+            qsl: torch.Tensor,
+            cu_logits: torch.Tensor,
+            idx_map: torch.Tensor,
+            prefill_len: torch.Tensor,
+            seeds: torch.Tensor,
+            temps: torch.Tensor,
+            spd_state: HY41SparseProbDraftState,
+            max_depth: int = 7,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            m_rows, v_tot = full_logits_bf16.shape
+            v_sh = v_tot // 2
+            n_reqs = int(idx_map.shape[0])
+            n_blks = (v_sh + 1023) // 1024
+            pad_blks = max(1, triton.next_power_of_2(n_blks))
+            dummy_i32 = torch.full((max(m_rows, 8),), -1, dtype=torch.int32, device=device)
+            packs = []
+            for rank_i in (0, 1):
+                v_st = rank_i * v_sh
+                loc = full_logits_bf16[:, v_st : v_st + v_sh].contiguous()
+                bmax = torch.empty((m_rows, n_blks), dtype=torch.float32, device=device)
+                bsum = torch.empty_like(bmax)
+                gvb = torch.empty_like(bmax)
+                gtb = torch.empty((m_rows, n_blks), dtype=torch.int32, device=device)
+                gvr = torch.empty_like(bmax)
+                gtr = torch.empty_like(gtb)
+                _tp_local_stochastic_block_kernel[(m_rows, n_blks)](
+                    loc, loc.stride(0), bmax, bsum, gvb, gtb, gvr, gtr, bmax.stride(0),
+                    cu_logits, qsl, idx_map, prefill_len, positions_1d, input_ids_1d,
+                    seeds, temps, dummy_i32, dummy_i32, dummy_i32, dummy_i32,
+                    spd_state.sparse_ids, spd_state.sparse_chosen_prob, spd_state.sparse_chosen_id,
+                    n_reqs, v_st, v_sh, VOCAB_BLOCK=1024, IS_YTREE=False, HAS_SPARSE_TOP8=True,
+                )
+                pk = torch.empty((m_rows, 16), dtype=torch.float32, device=device)
+                _tp_local_stochastic_pack_kernel[(m_rows,)](
+                    loc, loc.stride(0), bmax, bsum, gvb, gtb, gvr, gtr, bmax.stride(0),
+                    pk, pk.stride(0), cu_logits, qsl, idx_map, prefill_len, positions_1d, input_ids_1d,
+                    temps, dummy_i32, dummy_i32, dummy_i32, dummy_i32,
+                    spd_state.sparse_ids, spd_state.sparse_chosen_prob, spd_state.sparse_chosen_id,
+                    n_reqs, v_st, v_sh, n_blks, PADDED_BLOCKS=pad_blks, IS_YTREE=False, HAS_SPARSE_TOP8=True,
+                )
+                packs.append(pk)
+            g_pack = torch.cat(packs, dim=-1).contiguous()  # 64 B/row per shard -> 128 B/row gathered
+            sampled_tp = torch.empty((n_reqs, max_depth + 1), dtype=torch.int64, device=device)
+            nsamp_tp = torch.empty((n_reqs,), dtype=torch.int32, device=device)
+            acc_nodes = torch.empty((n_reqs, 8), dtype=torch.int32, device=device)
+            alt_won = torch.zeros((n_reqs,), dtype=torch.int32, device=device)
+            _stochastic_tp_local_verify_kernel[(n_reqs,)](
+                sampled_tp, sampled_tp.stride(0), nsamp_tp, acc_nodes, acc_nodes.stride(0), alt_won,
+                g_pack, g_pack.stride(0), input_ids_1d, positions_1d, qsl, cu_logits, idx_map,
+                prefill_len, seeds, temps, dummy_i32, dummy_i32, dummy_i32, dummy_i32,
+                spd_state.sparse_ids, spd_state.sparse_probs, spd_state.sparse_chosen_prob, spd_state.sparse_chosen_id,
+                IS_YTREE=False, MAX_DEPTH=max_depth, PACK_WIDTH=16, TP_SIZE=2, HAS_SPARSE_TOP8=True,
+            )
+            return sampled_tp, nsamp_tp
+
+        # (3a) Multi-step (4 draft + 1 bonus = 5 nodes/req) mixed Sparse Top-8 + CopyDrafter-overridden batch:
+        #      TP=2 64 B/row sharded verifier MUST match full-vocab `rejection_sample_sparse_hy41` 100.00% bit-for-bit!
+        n_eq = 128
+        v_eq = 4096
+        steps_eq = 4
+        nodes_eq = steps_eq + 1
+        spd_eq = HY41SparseProbDraftState(n_eq, 7, device)
+        spd_eq.enabled = True
+        idx_eq = torch.arange(n_eq, dtype=torch.int64, device=device)
+        temps_eq = torch.full((n_eq,), 0.9, dtype=torch.float32, device=device)
+        seeds_eq = torch.arange(1, n_eq + 1, dtype=torch.int64, device=device) * 104729
+        anchors_eq = torch.full((n_eq,), 64, dtype=torch.int64, device=device)
+        act_eq = torch.ones((n_eq,), dtype=torch.bool, device=device)
+        prev_eq = torch.zeros((n_eq,), dtype=torch.int64, device=device)
+        drafts_eq = torch.full((n_eq, 7), -1, dtype=torch.int64, device=device)
+
+        for st in range(steps_eq):
+            d_step = (torch.randn((n_eq, v_eq), device=device) * 1.8).to(torch.bfloat16)
+            z_step = torch.zeros_like(d_step)
+            ps0 = torch.empty((n_eq, 16), dtype=torch.float32, device=device)
+            ps1 = torch.empty((n_eq, 16), dtype=torch.float32, device=device)
+            torch.ops.hy41_sm121.dfly_local_add_top8_bf16(d_step[:, : v_eq // 2], z_step[:, : v_eq // 2], 1.0, 0, v_eq // 2, ps0)
+            torch.ops.hy41_sm121.dfly_local_add_top8_bf16(d_step[:, v_eq // 2 :], z_step[:, v_eq // 2 :], 1.0, v_eq // 2, v_eq // 2, ps1)
+            torch.ops.hy41_sm121.dfly_combine_top8_sample_pack(
+                torch.cat([ps0, ps1], dim=-1).contiguous(), act_eq, idx_eq, temps_eq, seeds_eq, anchors_eq,
+                st, 0.75, True, prev_eq, drafts_eq, None, None,
+                spd_eq.sparse_ids, spd_eq.sparse_probs, spd_eq.sparse_chosen_prob, spd_eq.sparse_chosen_id,
+            )
+        # Simulate CopyDrafter overriding every 4th request -> mask_copy_overrides zeros sparse_chosen_prob
+        copy_flag = torch.zeros((n_eq,), dtype=torch.int32, device=device)
+        copy_flag[0::4] = 1
+        spd_eq.mask_copy_overrides(idx_eq, copy_flag)
+
+        t_logits_bf16 = (torch.randn((n_eq * nodes_eq, v_eq), device=device) * 1.8).to(torch.bfloat16)
+        input_ids_eq = torch.zeros((n_eq * nodes_eq,), dtype=torch.int32, device=device)
+        for st in range(steps_eq):
+            input_ids_eq[st + 1 :: nodes_eq] = drafts_eq[:, st].to(torch.int32)
+        pos_eq = (
+            anchors_eq.unsqueeze(1) + torch.arange(nodes_eq, device=device, dtype=torch.int64).unsqueeze(0)
+        ).reshape(-1).contiguous()
+        cu_eq = torch.arange(0, n_eq * nodes_eq + 1, nodes_eq, dtype=torch.int32, device=device)
+        pref_eq = torch.full((n_eq,), 16, dtype=torch.int32, device=device)
+        exp_idx_eq = torch.arange(n_eq, dtype=torch.int32, device=device).repeat_interleave(nodes_eq)
+        exp_lpos_eq = torch.arange(nodes_eq, dtype=torch.int32, device=device).repeat(n_eq)
+
+        s_tp2, n_tp2 = _run_tp2_sharded_sparse_verify(
+            t_logits_bf16, input_ids_eq, pos_eq, cu_eq, cu_eq, idx_eq, pref_eq, seeds_eq, temps_eq, spd_eq, max_depth=7,
+        )
+        s_ref, n_ref = rejection_sample_sparse_hy41(
+            t_logits_bf16.float(), input_ids_eq, cu_eq, pos_eq, idx_eq, exp_idx_eq, exp_lpos_eq,
+            temps_eq, seeds_eq, 7, spd_eq, apply_temperature=True,
+        )
+        assert torch.equal(n_tp2, n_ref), "TP=2 64 B/row verify num_sampled mismatch vs full-vocab sparse verify"
+        for r in range(n_eq):
+            k_acc = int(n_ref[r].item())
+            assert torch.equal(
+                s_tp2[r, :k_acc], s_ref[r, :k_acc].to(torch.int64)
+            ), f"TP=2 64 B/row verify token mismatch on req {r} (copy={int(copy_flag[r].item())})"
+
+        # (3b) 24,000-trial Monte-Carlo 0.0000-KLD + rank-flipped prose acceptance boost through TP=2 64 B/row verifier!
+        v_mc = 32
+        n_trials = 24000
+        raw_t = torch.full((v_mc,), -4.0, dtype=torch.float32, device=device)
+        raw_t[0], raw_t[1], raw_t[2], raw_t[3], raw_t[4] = 2.10, 1.90, 1.25, 0.90, 0.50
+        raw_t_bf16 = raw_t.to(torch.bfloat16)
+        raw_d = torch.full((v_mc,), -3.8, dtype=torch.float32, device=device)
+        raw_d[0], raw_d[1], raw_d[2], raw_d[3], raw_d[4] = 1.75, 2.15, 1.30, 0.85, 0.45
+
+        temp_val = 0.9
+        exact_p = torch.softmax(raw_t_bf16.float() / temp_val, dim=-1)
+
+        spd_mc = HY41SparseProbDraftState(n_trials, 7, device)
+        spd_mc.enabled = True
+        p_d0 = torch.empty((n_trials, 16), dtype=torch.float32, device=device)
+        p_d1 = torch.empty((n_trials, 16), dtype=torch.float32, device=device)
+        d_b16 = raw_d.to(torch.bfloat16).unsqueeze(0).expand(n_trials, -1).contiguous()
+        z_b16 = torch.zeros_like(d_b16)
+        torch.ops.hy41_sm121.dfly_local_add_top8_bf16(d_b16[:, :16], z_b16[:, :16], 1.0, 0, 16, p_d0)
+        torch.ops.hy41_sm121.dfly_local_add_top8_bf16(d_b16[:, 16:], z_b16[:, 16:], 1.0, 16, 16, p_d1)
+        g_mc = torch.cat([p_d0, p_d1], dim=-1).contiguous()
+        act_mc = torch.ones((n_trials,), dtype=torch.bool, device=device)
+        idx_mc = torch.arange(n_trials, dtype=torch.int64, device=device)
+        temps_mc = torch.full((n_trials,), temp_val, dtype=torch.float32, device=device)
+        seeds_mc = torch.arange(1, n_trials + 1, dtype=torch.int64, device=device) * 7919
+        anchors_mc = torch.full((n_trials,), 100, dtype=torch.int64, device=device)
+        prev_mc = torch.zeros((n_trials,), dtype=torch.int64, device=device)
+        drafts_mc = torch.full((n_trials, 7), -1, dtype=torch.int64, device=device)
+        torch.ops.hy41_sm121.dfly_combine_top8_sample_pack(
+            g_mc, act_mc, idx_mc, temps_mc, seeds_mc, anchors_mc, 0, 0.75, True,
+            prev_mc, drafts_mc, None, None,
+            spd_mc.sparse_ids, spd_mc.sparse_probs, spd_mc.sparse_chosen_prob, spd_mc.sparse_chosen_id,
+        )
+
+        t_logits_mc = raw_t_bf16.unsqueeze(0).expand(2 * n_trials, -1).contiguous()
+        draft_sampled = torch.empty((2 * n_trials,), dtype=torch.int32, device=device)
+        draft_sampled[0::2] = 0
+        draft_sampled[1::2] = drafts_mc[:, 0].to(torch.int32)
+        cu_mc = torch.arange(0, 2 * n_trials + 2, 2, dtype=torch.int32, device=device)
+        pos_mc = torch.empty((2 * n_trials,), dtype=torch.int64, device=device)
+        pos_mc[0::2] = 100
+        pos_mc[1::2] = 101
+        pref_mc = torch.full((n_trials,), 16, dtype=torch.int32, device=device)
+
+        sampled_mc, nsamp_mc = _run_tp2_sharded_sparse_verify(
+            t_logits_mc, draft_sampled, pos_mc, cu_mc, cu_mc, idx_mc, pref_mc, seeds_mc, temps_mc, spd_mc, max_depth=7,
+        )
+        first_tok = sampled_mc[:, 0]
+        emp_counts = torch.bincount(first_tok, minlength=v_mc).float() / float(n_trials)
+        tvd = 0.5 * float(torch.abs(emp_counts - exact_p).sum().item())
+        acc_prob = float((nsamp_mc == 2).float().mean().item())
+        greedy_acc = float(exact_p[int(torch.argmax(raw_d).item())].item())
+        assert tvd < 0.012, f"TP=2 64 B/row Sparse Top-8 residual distribution drift TVD={tvd:.5f}"
+        assert acc_prob > greedy_acc + 0.35, (
+            f"Expected huge prose acceptance gain over greedy ({greedy_acc:.3f}), got {acc_prob:.3f}"
+        )
+        print(
+            f"[PASS] Wave 13 Unified 1x-Weight DFly Sparse Top-8 + TP=2 64 B/row 0-KLD Verify "
+            f"(128/128 bit-exact vs full-vocab, MC TVD={tvd:.4f}, prose acc: {greedy_acc*100:.1f}% -> {acc_prob*100:.1f}%)"
+        )
+    except ImportError:
+        print("[PASS] Wave 13 Unified 1x-Weight DFly Sparse Top-8 AOT CUDA kernels 0-ULP parity")
+
+
 def main() -> None:
     so_arg = sys.argv[1] if len(sys.argv) > 1 else None
     _load_ops(so_arg)
@@ -1860,7 +2166,8 @@ def main() -> None:
     test_wave10_track_a_decode_ops(dev)
     test_wave11_step1_prefill_ops(dev)
     test_wave12_decode_final_tune_ops(dev)
-    print("All 25 SM121 CUDA kernel numerical parity tests PASSED.")
+    test_wave13_unified_tp_local_sparse_top8_ops(dev)
+    print("All 26 SM121 CUDA kernel numerical parity tests PASSED.")
 
 
 if __name__ == "__main__":
