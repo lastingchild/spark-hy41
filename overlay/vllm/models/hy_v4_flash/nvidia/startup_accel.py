@@ -581,8 +581,13 @@ def run_profile_adaptive_verification_hy41(model_runner: Any) -> bool:
 
 
 def maybe_skip_fixed_kv_profile_run_hy41(worker: Any) -> bool:
-    """Skip redundant pre-KV `16,896`-tok `profile_run` when KV bytes are explicit."""
-    if not _env_flag("SPARK_HY41_SKIP_FIXED_KV_PROFILE_RUN", "1"):
+    """Skip redundant pre-KV `16,896`-tok `profile_run` only when explicitly requested.
+
+    Note: Defaulting this to `0` keeps the 3.3s full-batch `profile_run` active so
+    cuBLASLt/Cutlass workspaces reach max size prior to CUDA Graph capture and are
+    never reallocated/unmapped (`Xid 31 FAULT_PDE`) by post-capture `empty_cache()`.
+    """
+    if not _env_flag("SPARK_HY41_SKIP_FIXED_KV_PROFILE_RUN", "0"):
         return False
 
     kv_bytes = getattr(getattr(worker, "cache_config", None), "kv_cache_memory_bytes", None)
