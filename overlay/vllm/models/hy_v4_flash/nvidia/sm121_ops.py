@@ -36,6 +36,12 @@ _MLA_SPARSE_MIN_ROWS: int = max(
     1, _parse_int("SPARK_HY41_SM121_MLA_SPARSE_MIN_ROWS", 65)
 )
 _ENABLE_ONESHOT_NORM: bool = _parse_flag("SPARK_HY41_SM121_ONESHOT_NORM")
+_ENABLE_ONESHOT_IHC_FUSED: bool = _parse_flag(
+    "SPARK_HY41_SM121_ONESHOT_IHC_FUSED", "1"
+)
+_ONESHOT_IHC_MAX_ROWS: int = max(
+    1, min(64, _parse_int("SPARK_HY41_SM121_ONESHOT_IHC_MAX_ROWS", 64))
+)
 _ENABLE_ROCE_SPLIT_PREFILL: bool = _parse_flag(
     "SPARK_HY41_SM121_ROCE_SPLIT_PREFILL", "1"
 )
@@ -43,8 +49,34 @@ _ROCE_SPLIT_MIN_ROWS: int = max(
     16, _parse_int("SPARK_HY41_SM121_ROCE_SPLIT_MIN_ROWS", 89)
 )
 _ENABLE_ROUTER_TOPK: bool = _parse_flag("SPARK_HY41_SM121_ROUTER_TOPK")
+_ENABLE_FUSED_ROUTER: bool = _parse_flag("SPARK_HY41_SM121_FUSED_ROUTER", "1")
+_FUSED_ROUTER_MAX_M: int = max(
+    1, min(64, _parse_int("SPARK_HY41_SM121_FUSED_ROUTER_MAX_M", 64))
+)
 _ENABLE_GATE_MUL: bool = _parse_flag("SPARK_HY41_SM121_GATE_MUL")
 _ENABLE_ENGRAM: bool = _parse_flag("SPARK_HY41_SM121_ENGRAM")
+_ENABLE_ENGRAM_PREFETCH: bool = _parse_flag(
+    "SPARK_HY41_SM121_ENGRAM_PREFETCH", "1"
+)
+_ONESHOT_IHC_TAG_CACHE: dict[int, torch.Tensor] = {}
+_ARMED_ONESHOT_IHC: bool = False
+_PENDING_ONESHOT_IHC: (
+    tuple[torch.Tensor, torch.Tensor, torch.Tensor, float] | None
+) = None
+_ROUTER_SCRATCH_CACHE: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+_PENDING_FUSED_ROUTER: (
+    tuple[torch.Tensor, torch.Tensor, torch.Tensor, Any] | None
+) = None
+_ACTIVE_ENGRAM_LAYER: Any = None
+_ENGRAM_PREFETCH_STREAM_CACHE: dict[
+    int, tuple[torch.cuda.Stream, torch.cuda.Event, torch.cuda.Event]
+] = {}
+_ENGRAM_PREFETCH_BUF_CACHE: dict[int, torch.Tensor] = {}
+_ARMED_ENGRAM_PREFETCH: tuple[Any, torch.Tensor] | None = None
+_INFLIGHT_ENGRAM_PREFETCH: (
+    tuple[Any, int, tuple[int, ...], tuple[int, ...], torch.Tensor, torch.cuda.Event]
+    | None
+) = None
 _ENABLE_MOE_SWIGLU: bool = _parse_flag("SPARK_HY41_SM121_MOE_SWIGLU", "1")
 _ENABLE_IHC_BOUNDARY: bool = _parse_flag("SPARK_HY41_SM121_IHC_BOUNDARY", "1")
 _ENABLE_IHC_INPLACE: bool = _parse_flag("SPARK_HY41_SM121_IHC_INPLACE", "1")
@@ -239,6 +271,162 @@ def _select_oneshot_norm_grid(num_rows: int, max_blocks: int) -> int:
     return min(grid, cap_pow2)
 
 
+def warmup_wave10_decode_caches(device: torch.device) -> None:
+    """Pre-allocate persistent decode scratch buffers and auxiliary stream before CUDA Graph capture."""
+    if device.type != "cuda" or torch.cuda.is_current_stream_capturing():
+        return
+    dev_idx = (
+        torch.cuda.current_device() if device.index is None else int(device.index)
+    )
+    if dev_idx not in _ONESHOT_IHC_TAG_CACHE:
+        _ONESHOT_IHC_TAG_CACHE[dev_idx] = torch.empty(
+            (64, 3072), dtype=torch.bfloat16, device=device
+        )
+    if dev_idx not in _ROUTER_SCRATCH_CACHE:
+        _ROUTER_SCRATCH_CACHE[dev_idx] = (
+            torch.empty((64, 512), dtype=torch.float32, device=device),
+            torch.zeros((1,), dtype=torch.int32, device=device),
+        )
+    if _ENABLE_ENGRAM and _ENABLE_ENGRAM_PREFETCH and dev_idx not in _ENGRAM_PREFETCH_STREAM_CACHE:
+        _ENGRAM_PREFETCH_STREAM_CACHE[dev_idx] = (
+            torch.cuda.Stream(device=device, priority=-1),
+            torch.cuda.Event(blocking=False),
+            torch.cuda.Event(blocking=False),
+        )
+
+
+def can_oneshot_ihc_fusion(num_rows: int) -> bool:
+    return (
+        _ENABLE_ONESHOT_NORM
+        and _ENABLE_IHC_BOUNDARY
+        and _ENABLE_ONESHOT_IHC_FUSED
+        and 1 <= int(num_rows) <= _ONESHOT_IHC_MAX_ROWS
+        and has_sm121_op(
+            "roce_oneshot_allreduce_rmsnorm_ihc_boundary_h3072_hc4_bf16"
+        )
+    )
+
+
+def arm_roce_oneshot_ihc_defer() -> None:
+    global _ARMED_ONESHOT_IHC
+    _ARMED_ONESHOT_IHC = True
+
+
+def disarm_roce_oneshot_ihc_defer() -> None:
+    global _ARMED_ONESHOT_IHC
+    _ARMED_ONESHOT_IHC = False
+
+
+def _exec_roce_oneshot_allreduce_rmsnorm_into(
+    hidden_states: torch.Tensor,
+    residual: torch.Tensor | None,
+    norm_weight: torch.Tensor,
+    eps: float,
+    norm_out: torch.Tensor,
+    *,
+    return_residual: bool,
+) -> bool:
+    from vllm.distributed.parallel_state import get_tp_group
+
+    num_rows = int(hidden_states.shape[0])
+    ca_comm = getattr(get_tp_group(), "device_communicator", None)
+    roce_comm: Any = getattr(ca_comm, "roce_ar_comm", None)
+    if roce_comm is None or getattr(roce_comm, "disabled", True):
+        return False
+    if not roce_comm.should_custom_ar(hidden_states):
+        return False
+    rt: Any = getattr(roce_comm, "_runtime", None)
+    if rt is None or int(rt.world_size) != 2 or bool(getattr(rt, "_trace_base", 0)):
+        return False
+    nbytes = num_rows * 3072 * 2
+    if nbytes <= 0 or nbytes > int(rt.max_size):
+        return False
+    if getattr(rt, "_multi_cta_enabled", False) and nbytes >= int(
+        getattr(rt, "_multi_cta_min_bytes", 524289)
+    ):
+        return False
+    ring4 = getattr(rt, "topology", "direct") == "ring4"
+    lanes, neighbor_lanes, single_lane_max = _sparknet_topology_meta(
+        int(rt.stripe_count), ring4
+    )
+    if int(rt.world_size) * lanes > 384 or (norm_out.data_ptr() & 15) != 0:
+        return False
+    res_out = hidden_states if return_residual else None
+    grid_x = _select_oneshot_norm_grid(num_rows, int(rt._blocks))
+    with rt._lock:
+        rt.check_health()
+        if not rt._accepts_allreduce(hidden_states, rt.max_size):
+            return False
+        capturing = torch.cuda.is_current_stream_capturing()
+        rt._order_stream(capturing)
+        launch = rt._launch(
+            hidden_states,
+            norm_out,
+            nbytes,
+            explicit_grid_blocks=grid_x,
+        )
+        use_split = (
+            _ENABLE_ROCE_SPLIT_PREFILL
+            and not capturing
+            and num_rows >= _ROCE_SPLIT_MIN_ROWS
+            and int(rt.world_size) * lanes <= 32
+            and has_sm121_op("roce_split_allreduce_rmsnorm_bf16")
+        )
+        roce_op = (
+            torch.ops.hy41_sm121.roce_split_allreduce_rmsnorm_bf16
+            if use_split
+            else torch.ops.hy41_sm121.roce_oneshot_allreduce_rmsnorm_bf16
+        )
+        roce_op(
+            hidden_states,
+            residual,
+            norm_weight,
+            norm_out,
+            res_out,
+            launch.counters,
+            int(launch.region.data_ptr()),
+            int(launch.recv_off),
+            int(launch.flag_off),
+            int(launch.send_off),
+            int(launch.ctrl_off),
+            int(launch.slot_bytes),
+            int(launch.stage_index),
+            int(launch.tail_index),
+            int(launch.rung_index),
+            int(launch.arrival_index),
+            int(launch.grid_x),
+            int(rt.world_size),
+            int(rt.rank),
+            int(rt._layout.slots),
+            int(rt._layout.flag_stride),
+            lanes,
+            neighbor_lanes,
+            ring4,
+            single_lane_max,
+            float(eps),
+        )
+        rt._mark_stream(capturing)
+    return True
+
+
+def flush_pending_roce_oneshot_ihc() -> None:
+    """Materialize any unconsumed deferred RoCE+RMSNorm into its tag buffer cleanly."""
+    global _ARMED_ONESHOT_IHC, _PENDING_ONESHOT_IHC
+    _ARMED_ONESHOT_IHC = False
+    pending = _PENDING_ONESHOT_IHC
+    if pending is None:
+        return
+    _PENDING_ONESHOT_IHC = None
+    tag_out, inp, norm_w, eps = pending
+    ok = _exec_roce_oneshot_allreduce_rmsnorm_into(
+        inp, None, norm_w, eps, tag_out, return_residual=False
+    )
+    if not ok:
+        raise RuntimeError(
+            "Failed to flush deferred SparkNet RoCE oneshot AllReduce+RMSNorm"
+        )
+
+
 def try_roce_oneshot_allreduce_rmsnorm_bf16(
     hidden_states: torch.Tensor,
     residual: torch.Tensor | None,
@@ -333,67 +521,139 @@ def try_roce_oneshot_allreduce_rmsnorm_bf16(
     if int(rt.world_size) * lanes > 384:
         return None
 
+    global _ARMED_ONESHOT_IHC, _PENDING_ONESHOT_IHC
+    warmup_wave10_decode_caches(hidden_states.device)
+    if (
+        _ARMED_ONESHOT_IHC
+        and _PENDING_ONESHOT_IHC is None
+        and residual is None
+        and not return_residual
+        and can_oneshot_ihc_fusion(num_rows)
+        and rt._accepts_allreduce(hidden_states, rt.max_size)
+    ):
+        dev_idx = (
+            torch.cuda.current_device()
+            if hidden_states.device.index is None
+            else int(hidden_states.device.index)
+        )
+        tag_slab = _ONESHOT_IHC_TAG_CACHE.get(dev_idx)
+        if tag_slab is not None and (tag_slab.data_ptr() & 15) == 0:
+            _ARMED_ONESHOT_IHC = False
+            tag_view = tag_slab[:num_rows]
+            _PENDING_ONESHOT_IHC = (tag_view, hidden_states, norm_weight, float(eps))
+            return tag_view, tag_view
+    _ARMED_ONESHOT_IHC = False
+
     norm_out = torch.empty_like(hidden_states)
-    if (norm_out.data_ptr() & 15) != 0:
+    if not _exec_roce_oneshot_allreduce_rmsnorm_into(
+        hidden_states,
+        residual,
+        norm_weight,
+        eps,
+        norm_out,
+        return_residual=return_residual,
+    ):
         return None
-    res_out = hidden_states if return_residual else None
-    grid_x = _select_oneshot_norm_grid(num_rows, int(rt._blocks))
-
-    with rt._lock:
-        rt.check_health()
-        if not rt._accepts_allreduce(hidden_states, rt.max_size):
-            return None
-        capturing = torch.cuda.is_current_stream_capturing()
-        rt._order_stream(capturing)
-        launch = rt._launch(
-            hidden_states,
-            norm_out,
-            nbytes,
-            explicit_grid_blocks=grid_x,
-        )
-        use_split = (
-            _ENABLE_ROCE_SPLIT_PREFILL
-            and not capturing
-            and num_rows >= _ROCE_SPLIT_MIN_ROWS
-            and int(rt.world_size) * lanes <= 32
-            and has_sm121_op("roce_split_allreduce_rmsnorm_bf16")
-        )
-        roce_op = (
-            torch.ops.hy41_sm121.roce_split_allreduce_rmsnorm_bf16
-            if use_split
-            else torch.ops.hy41_sm121.roce_oneshot_allreduce_rmsnorm_bf16
-        )
-        roce_op(
-            hidden_states,
-            residual,
-            norm_weight,
-            norm_out,
-            res_out,
-            launch.counters,
-            int(launch.region.data_ptr()),
-            int(launch.recv_off),
-            int(launch.flag_off),
-            int(launch.send_off),
-            int(launch.ctrl_off),
-            int(launch.slot_bytes),
-            int(launch.stage_index),
-            int(launch.tail_index),
-            int(launch.rung_index),
-            int(launch.arrival_index),
-            int(launch.grid_x),
-            int(rt.world_size),
-            int(rt.rank),
-            int(rt._layout.slots),
-            int(rt._layout.flag_stride),
-            lanes,
-            neighbor_lanes,
-            ring4,
-            single_lane_max,
-            float(eps),
-        )
-        rt._mark_stream(capturing)
-
     return norm_out, (hidden_states if return_residual else norm_out)
+
+
+def maybe_arm_fused_router_gate(moe_layer: Any, x_2d: torch.Tensor) -> bool:
+    """Wrap `moe_layer.gate` once and arm single-launch `router_gemm_topk16_512_bf16` for M <= 64."""
+    if (
+        not _ENABLE_ROUTER_TOPK
+        or not _ENABLE_FUSED_ROUTER
+        or not has_sm121_op("router_gemm_topk16_512_bf16")
+    ):
+        return False
+    if (
+        not x_2d.is_cuda
+        or x_2d.ndim != 2
+        or x_2d.shape[1] != 3072
+        or x_2d.stride(1) != 1
+        or (x_2d.stride(0) & 7) != 0
+        or x_2d.dtype != torch.bfloat16
+        or (x_2d.data_ptr() & 15) != 0
+    ):
+        return False
+    m_rows = int(x_2d.shape[0])
+    if m_rows <= 0 or m_rows > _FUSED_ROUTER_MAX_M:
+        return False
+    gate = getattr(moe_layer, "gate", None)
+    w = getattr(gate, "weight", None)
+    if (
+        gate is None
+        or getattr(gate, "bias", None) is not None
+        or not isinstance(w, torch.Tensor)
+        or not w.is_cuda
+        or w.dtype != torch.bfloat16
+        or w.shape != (512, 3072)
+        or not w.is_contiguous()
+        or (w.data_ptr() & 15) != 0
+    ):
+        return False
+    experts = getattr(moe_layer, "experts", None)
+    router = getattr(experts, "router", None)
+    if router is not None and getattr(router, "scoring_func", "sigmoid") != "sigmoid":
+        return False
+
+    warmup_wave10_decode_caches(x_2d.device)
+    dev_idx = (
+        torch.cuda.current_device()
+        if x_2d.device.index is None
+        else int(x_2d.device.index)
+    )
+    scratch = _ROUTER_SCRATCH_CACHE.get(dev_idx)
+    if scratch is None:
+        return False
+
+    if not getattr(gate, "_hy41_router_hook_installed", False):
+        orig_fwd = gate.forward
+
+        def _wrapped_gate_forward(inp: torch.Tensor, *args: Any, **kwargs: Any):
+            global _PENDING_FUSED_ROUTER
+            ret_tuple = getattr(gate, "_hy41_ret_tuple", None)
+            armed_x = getattr(gate, "_hy41_armed_x2d", None)
+            if (
+                armed_x is not None
+                and ret_tuple is not None
+                and not args
+                and not kwargs
+                and isinstance(inp, torch.Tensor)
+                and inp.is_cuda
+                and inp.dtype == torch.bfloat16
+                and inp.ndim == 2
+                and inp.shape == armed_x.shape
+                and inp.data_ptr() == armed_x.data_ptr()
+            ):
+                gate._hy41_armed_x2d = None
+                tag_logits = scratch[0][: int(inp.shape[0])]
+                _PENDING_FUSED_ROUTER = (tag_logits, inp, gate.weight, orig_fwd)
+                return (tag_logits, None) if ret_tuple else tag_logits
+            out = orig_fwd(inp, *args, **kwargs)
+            if ret_tuple is None:
+                gate._hy41_ret_tuple = isinstance(out, tuple)
+            return out
+
+        gate._hy41_orig_forward = orig_fwd
+        gate.forward = _wrapped_gate_forward
+        gate._hy41_router_hook_installed = True
+
+    if getattr(gate, "_hy41_ret_tuple", None) is None:
+        if torch.cuda.is_current_stream_capturing():
+            return False
+        probe_out = gate._hy41_orig_forward(x_2d[:1])
+        gate._hy41_ret_tuple = isinstance(probe_out, tuple)
+
+    gate._hy41_armed_x2d = x_2d
+    return True
+
+
+def clear_fused_router_gate(moe_layer: Any) -> None:
+    global _PENDING_FUSED_ROUTER
+    gate = getattr(moe_layer, "gate", None)
+    if gate is not None and hasattr(gate, "_hy41_armed_x2d"):
+        gate._hy41_armed_x2d = None
+    _PENDING_FUSED_ROUTER = None
 
 
 def try_topk16_sigmoid_bias_512(
@@ -406,10 +666,30 @@ def try_topk16_sigmoid_bias_512(
     indices_dtype: torch.dtype = torch.int32,
     is_padding: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
-    """Single-warp SM121 512-expert Top-16 sigmoid + bias router."""
+    """Single-warp SM121 512-expert Top-16 sigmoid + bias router (with optional fused BF16 GEMM)."""
+    global _PENDING_FUSED_ROUTER
+    pending = _PENDING_FUSED_ROUTER
+    matched_pending = (
+        pending is not None
+        and gating_output.is_cuda
+        and gating_output.shape == pending[0].shape
+        and gating_output.data_ptr() == pending[0].data_ptr()
+    )
+    if matched_pending:
+        _PENDING_FUSED_ROUTER = None
+
+    def _materialize_pending_if_needed() -> None:
+        if matched_pending and pending is not None:
+            tag_buf, rx, _rw, orig_fwd = pending
+            real_out = orig_fwd(rx)
+            if isinstance(real_out, tuple):
+                real_out = real_out[0]
+            tag_buf.copy_(real_out)
+
     if not _ENABLE_ROUTER_TOPK or not has_sm121_op(
         "topk16_sigmoid_bias_512"
     ):
+        _materialize_pending_if_needed()
         return None
     if (
         topk != 16
@@ -420,6 +700,7 @@ def try_topk16_sigmoid_bias_512(
         or gating_output.stride(1) != 1
         or gating_output.dtype not in (torch.float32, torch.bfloat16)
     ):
+        _materialize_pending_if_needed()
         return None
     if (
         not correction_bias.is_cuda
@@ -429,6 +710,7 @@ def try_topk16_sigmoid_bias_512(
         or (correction_bias.data_ptr() & 15) != 0
         or indices_dtype not in (torch.int32, torch.int64)
     ):
+        _materialize_pending_if_needed()
         return None
     num_tokens = int(gating_output.shape[0])
     if is_padding is not None and (
@@ -437,6 +719,7 @@ def try_topk16_sigmoid_bias_512(
         or is_padding.element_size() != 1
         or is_padding.numel() < num_tokens
     ):
+        _materialize_pending_if_needed()
         return None
 
     topk_weights = torch.empty(
@@ -447,6 +730,28 @@ def try_topk16_sigmoid_bias_512(
     )
     if num_tokens == 0:
         return topk_weights, topk_ids
+    if matched_pending and pending is not None:
+        dev_idx = (
+            torch.cuda.current_device()
+            if gating_output.device.index is None
+            else int(gating_output.device.index)
+        )
+        scratch = _ROUTER_SCRATCH_CACHE.get(dev_idx)
+        if scratch is not None and num_tokens <= 64:
+            torch.ops.hy41_sm121.router_gemm_topk16_512_bf16(
+                pending[1],
+                pending[2],
+                correction_bias,
+                is_padding,
+                bool(renormalize),
+                float(routed_scaling_factor),
+                scratch[0],
+                scratch[1],
+                topk_weights,
+                topk_ids,
+            )
+            return topk_weights, topk_ids
+        _materialize_pending_if_needed()
     torch.ops.hy41_sm121.topk16_sigmoid_bias_512(
         gating_output,
         correction_bias,
@@ -480,6 +785,114 @@ def try_fused_sigmoid_gate_mul_bf16(
     ):
         return None
     return torch.ops.hy41_sm121.fused_sigmoid_gate_mul_bf16(x, gate)
+
+
+def set_active_engram_layer(layer: Any) -> None:
+    global _ACTIVE_ENGRAM_LAYER
+    _ACTIVE_ENGRAM_LAYER = layer
+
+
+def arm_engram_lookup_prefetch(engram_layer: Any, hashes: torch.Tensor) -> None:
+    global _ARMED_ENGRAM_PREFETCH
+    if (
+        not _ENABLE_ENGRAM
+        or not _ENABLE_ENGRAM_PREFETCH
+        or engram_layer is None
+        or not isinstance(hashes, torch.Tensor)
+        or not hashes.is_cuda
+        or hashes.ndim != 2
+        or int(hashes.shape[0]) <= 0
+        or int(hashes.shape[0]) > 64
+        or getattr(engram_layer, "_hy41_lookup_meta", None) is None
+    ):
+        _ARMED_ENGRAM_PREFETCH = None
+        return
+    warmup_wave10_decode_caches(hashes.device)
+    dev_idx = (
+        torch.cuda.current_device()
+        if hashes.device.index is None
+        else int(hashes.device.index)
+    )
+    if dev_idx not in _ENGRAM_PREFETCH_STREAM_CACHE:
+        _ARMED_ENGRAM_PREFETCH = None
+        return
+    buf_key = id(engram_layer)
+    heads = int(hashes.shape[1])
+    if buf_key not in _ENGRAM_PREFETCH_BUF_CACHE:
+        if torch.cuda.is_current_stream_capturing():
+            _ARMED_ENGRAM_PREFETCH = None
+            return
+        _ENGRAM_PREFETCH_BUF_CACHE[buf_key] = torch.empty(
+            (64, heads * 96), dtype=torch.bfloat16, device=hashes.device
+        )
+    _ARMED_ENGRAM_PREFETCH = (engram_layer, hashes)
+
+
+def launch_armed_engram_lookup_prefetch() -> bool:
+    """Fork aux stream right before previous layer's MLP RoCE AllReduce to overlap Engram gather."""
+    global _ARMED_ENGRAM_PREFETCH, _INFLIGHT_ENGRAM_PREFETCH
+    armed = _ARMED_ENGRAM_PREFETCH
+    _ARMED_ENGRAM_PREFETCH = None
+    if armed is None or _INFLIGHT_ENGRAM_PREFETCH is not None:
+        return False
+    engram_layer, hashes = armed
+    meta = getattr(engram_layer, "_hy41_lookup_meta", None)
+    if meta is None:
+        return False
+    table, scales, vocab_start, vocab_end, gamma, dtype = meta
+    dev = hashes.device
+    dev_idx = torch.cuda.current_device() if dev.index is None else int(dev.index)
+    stream_pack = _ENGRAM_PREFETCH_STREAM_CACHE.get(dev_idx)
+    buf = _ENGRAM_PREFETCH_BUF_CACHE.get(id(engram_layer))
+    num_tokens, heads = int(hashes.shape[0]), int(hashes.shape[1])
+    if (
+        stream_pack is None
+        or buf is None
+        or num_tokens <= 0
+        or num_tokens > 64
+        or buf.shape[1] != heads * 96
+        or dtype != torch.bfloat16
+    ):
+        return False
+    aux_stream, fork_ev, join_ev = stream_pack
+    main_stream = torch.cuda.current_stream(dev)
+    out_slice = buf[:num_tokens]
+    fork_ev.record(main_stream)
+    with torch.cuda.stream(aux_stream):
+        aux_stream.wait_event(fork_ev)
+        torch.ops.hy41_sm121.engram_lookup_norm_bf16(
+            table,
+            scales,
+            hashes,
+            int(vocab_start),
+            int(vocab_end),
+            gamma,
+            float(torch.finfo(torch.float32).eps),
+            out_slice,
+        )
+        join_ev.record(aux_stream)
+    _INFLIGHT_ENGRAM_PREFETCH = (
+        engram_layer,
+        int(hashes.data_ptr()),
+        tuple(int(x) for x in hashes.shape),
+        tuple(int(x) for x in hashes.stride()),
+        out_slice,
+        join_ev,
+    )
+    return True
+
+
+def settle_engram_lookup_prefetch() -> None:
+    """Ensure any forked auxiliary stream always rejoins the main stream (CUDA Graph capture invariant)."""
+    global _ARMED_ENGRAM_PREFETCH, _INFLIGHT_ENGRAM_PREFETCH, _ACTIVE_ENGRAM_LAYER
+    _ARMED_ENGRAM_PREFETCH = None
+    _ACTIVE_ENGRAM_LAYER = None
+    inflight = _INFLIGHT_ENGRAM_PREFETCH
+    if inflight is not None:
+        _INFLIGHT_ENGRAM_PREFETCH = None
+        out_slice = inflight[4]
+        join_ev = inflight[5]
+        torch.cuda.current_stream(out_slice.device).wait_event(join_ev)
 
 
 def try_engram_lookup_norm_bf16(
@@ -521,7 +934,38 @@ def try_engram_lookup_norm_bf16(
         or scales.numel() != table.shape[0]
     ):
         return None
+    global _INFLIGHT_ENGRAM_PREFETCH
     num_tokens, heads = hashes.shape
+    active_eng = _ACTIVE_ENGRAM_LAYER
+    if active_eng is not None:
+        if getattr(active_eng, "_hy41_lookup_meta", None) is None and not torch.cuda.is_current_stream_capturing():
+            active_eng._hy41_lookup_meta = (
+                table,
+                scales,
+                int(vocab_start),
+                int(vocab_end),
+                gamma,
+                dtype,
+            )
+            warmup_wave10_decode_caches(hashes.device)
+            if _ENABLE_ENGRAM_PREFETCH and id(active_eng) not in _ENGRAM_PREFETCH_BUF_CACHE:
+                _ENGRAM_PREFETCH_BUF_CACHE[id(active_eng)] = torch.empty(
+                    (64, int(heads) * 96),
+                    dtype=torch.bfloat16,
+                    device=hashes.device,
+                )
+        inflight = _INFLIGHT_ENGRAM_PREFETCH
+        if inflight is not None:
+            _INFLIGHT_ENGRAM_PREFETCH = None
+            eng_obj, h_ptr, h_shape, h_stride, pref_out, join_ev = inflight
+            torch.cuda.current_stream(hashes.device).wait_event(join_ev)
+            if (
+                eng_obj is active_eng
+                and int(hashes.data_ptr()) == h_ptr
+                and tuple(int(x) for x in hashes.shape) == h_shape
+                and tuple(int(x) for x in hashes.stride()) == h_stride
+            ):
+                return pref_out
     if out is None:
         out = torch.empty(
             (num_tokens, heads * 96), dtype=torch.bfloat16, device=hashes.device
@@ -779,12 +1223,23 @@ def try_ihc_boundary_h3072_hc4_bf16(
     ]
     | None
 ):
-    """Single-pass register-resident SM121 4-stream iHC boundary (`H=3072, hc=4`)."""
+    """Single-pass register-resident SM121 4-stream iHC boundary (`H=3072, hc=4`), with optional fused RoCE+RMSNorm prologue."""
+    global _PENDING_ONESHOT_IHC
+    pending = _PENDING_ONESHOT_IHC
+    matched_pending = (
+        pending is not None
+        and x is not None
+        and x.is_cuda
+        and x.shape == pending[0].shape
+        and x.data_ptr() == pending[0].data_ptr()
+    )
     if (
         not _ENABLE_IHC_BOUNDARY
         or fp8_out
         or not has_sm121_op("ihc_boundary_h3072_hc4_bf16")
     ):
+        if matched_pending:
+            flush_pending_roce_oneshot_ihc()
         return None
     if (
         not residual.is_cuda
@@ -794,9 +1249,13 @@ def try_ihc_boundary_h3072_hc4_bf16(
         or residual.shape[2] != 3072
         or not residual.is_contiguous()
     ):
+        if matched_pending:
+            flush_pending_roce_oneshot_ihc()
         return None
     num_tokens = int(residual.shape[0])
     if num_tokens < _IHC_MIN_ROWS:
+        if matched_pending:
+            flush_pending_roce_oneshot_ihc()
         return None
     if (
         not weight.is_cuda
@@ -812,6 +1271,8 @@ def try_ihc_boundary_h3072_hc4_bf16(
         or hc_base.numel() != 8
         or not hc_base.is_contiguous()
     ):
+        if matched_pending:
+            flush_pending_roce_oneshot_ihc()
         return None
     align_mask = (
         residual.data_ptr() | weight.data_ptr() | hc_base.data_ptr()
@@ -829,6 +1290,8 @@ def try_ihc_boundary_h3072_hc4_bf16(
             or post.shape != (num_tokens, 4)
             or not post.is_contiguous()
         ):
+            if matched_pending:
+                flush_pending_roce_oneshot_ihc()
             return None
         if round_before_norm:
             # Final HYV4HCHeadLayer.fused_post discards the folded residual.
@@ -847,6 +1310,8 @@ def try_ihc_boundary_h3072_hc4_bf16(
             or norm_weight.numel() != 3072
             or not norm_weight.is_contiguous()
         ):
+            if matched_pending:
+                flush_pending_roce_oneshot_ihc()
             return None
         align_mask |= norm_weight.data_ptr()
 
@@ -854,9 +1319,94 @@ def try_ihc_boundary_h3072_hc4_bf16(
     post_out = hc_scale.new_empty((num_tokens, 4))
     align_mask |= hidden_out.data_ptr() | post_out.data_ptr()
     if (align_mask & 15) != 0:
+        if matched_pending:
+            flush_pending_roce_oneshot_ihc()
         return None
 
     eff_post_eps = hc_eps if post_eps is None else post_eps
+    if matched_pending and pending is not None:
+        if norm_weight is not None and post is not None and can_oneshot_ihc_fusion(num_tokens):
+            from vllm.distributed.parallel_state import get_tp_group
+
+            _tag, ar_inp, ar_norm_w, ar_eps = pending
+            ca_comm = getattr(get_tp_group(), "device_communicator", None)
+            roce_comm: Any = getattr(ca_comm, "roce_ar_comm", None)
+            rt: Any = getattr(roce_comm, "_runtime", None) if roce_comm is not None else None
+            nbytes = num_tokens * 3072 * 2
+            if (
+                rt is not None
+                and int(rt.world_size) == 2
+                and not bool(getattr(rt, "_trace_base", 0))
+                and nbytes <= int(rt.max_size)
+            ):
+                ring4 = getattr(rt, "topology", "direct") == "ring4"
+                lanes, neighbor_lanes, single_lane_max = _sparknet_topology_meta(
+                    int(rt.stripe_count), ring4
+                )
+                grid_x = _select_oneshot_norm_grid(num_tokens, int(rt._blocks))
+                with rt._lock:
+                    rt.check_health()
+                    if rt._accepts_allreduce(ar_inp, rt.max_size):
+                        _PENDING_ONESHOT_IHC = None
+                        capturing = torch.cuda.is_current_stream_capturing()
+                        rt._order_stream(capturing)
+                        launch = rt._launch(
+                            ar_inp,
+                            hidden_out,
+                            nbytes,
+                            explicit_grid_blocks=grid_x,
+                        )
+                        torch.ops.hy41_sm121.roce_oneshot_allreduce_rmsnorm_ihc_boundary_h3072_hc4_bf16(
+                            ar_inp,
+                            ar_norm_w,
+                            residual,
+                            post,
+                            weight,
+                            hc_scale,
+                            hc_base,
+                            norm_weight,
+                            res_out,
+                            hidden_out,
+                            post_out,
+                            launch.counters,
+                            int(launch.region.data_ptr()),
+                            int(launch.recv_off),
+                            int(launch.flag_off),
+                            int(launch.send_off),
+                            int(launch.ctrl_off),
+                            int(launch.slot_bytes),
+                            int(launch.stage_index),
+                            int(launch.tail_index),
+                            int(launch.rung_index),
+                            int(launch.arrival_index),
+                            int(launch.grid_x),
+                            int(rt.world_size),
+                            int(rt.rank),
+                            int(rt._layout.slots),
+                            int(rt._layout.flag_stride),
+                            lanes,
+                            neighbor_lanes,
+                            ring4,
+                            single_lane_max,
+                            float(ar_eps),
+                            float(magnitude),
+                            float(hc_eps),
+                            float(eff_post_eps),
+                            float(rms_eps),
+                            float(variance_eps),
+                            bool(round_before_norm),
+                        )
+                        rt._mark_stream(capturing)
+                        return (
+                            res_out if res_out is not None else residual,
+                            hidden_out,
+                            post_out,
+                            None,
+                        )
+        flush_pending_roce_oneshot_ihc()
+    elif _PENDING_ONESHOT_IHC is not None:
+        flush_pending_roce_oneshot_ihc()
+
     torch.ops.hy41_sm121.ihc_boundary_h3072_hc4_bf16(
         residual,
         x,
@@ -3735,6 +4285,14 @@ def compact_hy41_prefill_weights(model: torch.nn.Module) -> None:
     gc.collect()
     torch.cuda.empty_cache()
     setattr(model, "_hy41_prefill_w_slabs", slabs)
+    warmup_wave10_decode_caches(dev)
+    if _ENABLE_ROUTER_TOPK and _ENABLE_FUSED_ROUTER:
+        with torch.no_grad():
+            probe_x = torch.zeros((1, 3072), dtype=torch.bfloat16, device=dev)
+            for mod in model.modules():
+                if getattr(mod, "gate", None) is not None and getattr(mod, "experts", None) is not None:
+                    if maybe_arm_fused_router_gate(mod, probe_x):
+                        clear_fused_router_gate(mod)
     res_after_gib = torch.cuda.memory_reserved(dev) / (1024.0**3)
     logging.getLogger(__name__).info(
         "HY41 compacted %d FP8 weight tensors into %d zero-hole slabs "

@@ -1835,24 +1835,18 @@ constexpr int kHy41TopK = 16;
 constexpr int kRouterWarpsPerBlock = 4;
 constexpr int kRouterThreads = kRouterWarpsPerBlock * 32;
 
-template <typename LogitT, typename IdxT>
-__global__ __launch_bounds__(kRouterThreads) void topk16_sigmoid_bias_512_kernel(
+template <typename LogitT, typename IdxT, bool kCoherentLoad = false>
+__device__ __forceinline__ void topk16_sigmoid_bias_512_row_device(
     const LogitT* __restrict__ logits_ptr,
     const float* __restrict__ bias_ptr,
     const uint8_t* __restrict__ pad_ptr,
     float* __restrict__ weights_out,
     IdxT* __restrict__ ids_out,
-    int64_t num_tokens,
+    int64_t row,
     int64_t logits_row_stride,
     bool renormalize,
-    float routed_scaling_factor) {
-  const int warp_id = static_cast<int>(threadIdx.x) >> 5;
-  const int lane = static_cast<int>(threadIdx.x) & 31;
-  const int64_t row = static_cast<int64_t>(blockIdx.x) * kRouterWarpsPerBlock + warp_id;
-  if (row >= num_tokens) {
-    return;
-  }
-
+    float routed_scaling_factor,
+    int lane) {
   const LogitT* row_logits = logits_ptr + row * logits_row_stride;
   const int b0 = lane * 4;
   const int b1 = 128 + b0;
@@ -1867,10 +1861,18 @@ __global__ __launch_bounds__(kRouterThreads) void topk16_sigmoid_bias_512_kernel
   float s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15;
   if constexpr (std::is_same_v<LogitT, float>) {
     if ((logits_row_stride & 3) == 0 && (reinterpret_cast<uintptr_t>(row_logits) & 15u) == 0u) {
-      const float4 v0 = *reinterpret_cast<const float4*>(row_logits + b0);
-      const float4 v1 = *reinterpret_cast<const float4*>(row_logits + b1);
-      const float4 v2 = *reinterpret_cast<const float4*>(row_logits + b2);
-      const float4 v3 = *reinterpret_cast<const float4*>(row_logits + b3);
+      const float4 v0 = kCoherentLoad
+                            ? __ldcg(reinterpret_cast<const float4*>(row_logits + b0))
+                            : *reinterpret_cast<const float4*>(row_logits + b0);
+      const float4 v1 = kCoherentLoad
+                            ? __ldcg(reinterpret_cast<const float4*>(row_logits + b1))
+                            : *reinterpret_cast<const float4*>(row_logits + b1);
+      const float4 v2 = kCoherentLoad
+                            ? __ldcg(reinterpret_cast<const float4*>(row_logits + b2))
+                            : *reinterpret_cast<const float4*>(row_logits + b2);
+      const float4 v3 = kCoherentLoad
+                            ? __ldcg(reinterpret_cast<const float4*>(row_logits + b3))
+                            : *reinterpret_cast<const float4*>(row_logits + b3);
       s0 = exact_sigmoid(v0.x); s1 = exact_sigmoid(v0.y);
       s2 = exact_sigmoid(v0.z); s3 = exact_sigmoid(v0.w);
       s4 = exact_sigmoid(v1.x); s5 = exact_sigmoid(v1.y);
@@ -2018,6 +2020,36 @@ __global__ __launch_bounds__(kRouterThreads) void topk16_sigmoid_bias_512_kernel
     weights_out[row * kHy41TopK + lane] = out_w;
     ids_out[row * kHy41TopK + lane] = static_cast<IdxT>(out_id);
   }
+}
+
+template <typename LogitT, typename IdxT>
+__global__ __launch_bounds__(kRouterThreads) void topk16_sigmoid_bias_512_kernel(
+    const LogitT* __restrict__ logits_ptr,
+    const float* __restrict__ bias_ptr,
+    const uint8_t* __restrict__ pad_ptr,
+    float* __restrict__ weights_out,
+    IdxT* __restrict__ ids_out,
+    int64_t num_tokens,
+    int64_t logits_row_stride,
+    bool renormalize,
+    float routed_scaling_factor) {
+  const int warp_id = static_cast<int>(threadIdx.x) >> 5;
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int64_t row = static_cast<int64_t>(blockIdx.x) * kRouterWarpsPerBlock + warp_id;
+  if (row >= num_tokens) {
+    return;
+  }
+  topk16_sigmoid_bias_512_row_device<LogitT, IdxT, false>(
+      logits_ptr,
+      bias_ptr,
+      pad_ptr,
+      weights_out,
+      ids_out,
+      row,
+      logits_row_stride,
+      renormalize,
+      routed_scaling_factor,
+      lane);
 }
 
 // =============================================================================
@@ -10619,6 +10651,983 @@ void engram_gated_update_carry_bf16(
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+// =============================================================================
+// Wave 10 Track A (2/3):
+//   A) 384-Thread Fused SparkNet One-Shot RoCE AllReduce + Sandwich RMSNorm +
+//      4-Stream iHC Boundary (`H=3072, hc=4`, 0-ULP, skips intermediate DRAM)
+//   B) Single-Launch 16-CTA BF16->FP32 Tensor-Core Router GEMM + Top-16 Sigmoid
+// =============================================================================
+
+__global__ void __launch_bounds__(384, 2)
+roce_oneshot_allreduce_rmsnorm_ihc_boundary_h3072_hc4_bf16_kernel(
+    const uint8_t* __restrict__ inp_bytes,          // [rows, 3072] BF16
+    const uint8_t* __restrict__ ar_weight_bytes,    // [3072] BF16 (post_proj_norm / post_fc2_norm / combine_output_norm)
+    const uint4* __restrict__ res_in_vec,           // [rows, 4 * 384] uint4
+    const float* __restrict__ post_in_ptr,          // [rows, 4] float
+    const float* __restrict__ ihc_weight_ptr,       // [8, 12288] float
+    const float* __restrict__ hc_scale_ptr,         // [2] float
+    const float* __restrict__ hc_base_ptr,          // [8] float
+    const uint4* __restrict__ ihc_norm_w_vec,       // [384] uint4
+    uint4* __restrict__ res_out_vec,                // optional [rows, 4 * 384] uint4 or nullptr
+    uint4* __restrict__ hidden_out_vec,             // [rows, 384] uint4
+    float* __restrict__ post_out_ptr,               // [rows, 4] float
+    int32_t* __restrict__ counters,
+    int64_t region_base,
+    int32_t num_rows,
+    int32_t recv_off,
+    int32_t flag_off,
+    int32_t send_off,
+    int32_t ctrl_off,
+    int32_t slot_bytes,
+    int32_t stage_index,
+    int32_t tail_index,
+    int32_t rung_index,
+    int32_t arrival_index,
+    int32_t grid_x,
+    int32_t world_size,
+    int32_t rank,
+    int32_t slots,
+    int32_t flag_stride,
+    int32_t hca_count,
+    int32_t neighbor_lanes,
+    int32_t ring4,
+    int32_t single_lane_max_bytes,
+    float ar_eps,
+    float magnitude,
+    float hc_eps,
+    float post_eps,
+    float rms_eps,
+    float variance_eps,
+    bool round_before_norm) {
+  __shared__ float smRed[12][10];
+  __shared__ float smPre[4];
+  __shared__ float smScalar;
+
+  const int bx = static_cast<int>(blockIdx.x);
+  const int tx = static_cast<int>(threadIdx.x);
+  const int warp_id = tx >> 5;
+  const int lane = tx & 31;
+
+  const uint32_t epoch = roce_ld_relaxed_gpu_u32(&counters[0]);
+  const uint32_t seq = epoch + 1u;
+  const int64_t slot = static_cast<int64_t>(seq & 1u);
+  uint8_t* region = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(region_base));
+  uint8_t* send_slot = region + send_off + slot * static_cast<int64_t>(slot_bytes);
+
+  const int32_t size_packs = num_rows * 384;
+  const uint32_t nbytes = static_cast<uint32_t>(size_packs) * 16u;
+
+  // 1. Stage local input into pinned send slot
+  for (int32_t pack = bx * 384 + tx; pack < size_packs; pack += grid_x * 384) {
+    const int64_t off = static_cast<int64_t>(pack) * 16;
+    roce_st_relaxed_sys_pack(send_slot + off, roce_ld_global_pack(inp_bytes + off));
+  }
+  __syncthreads();
+
+  // 2. Last block to finish staging rings the proxy doorbell
+  uint8_t* ctrl = region + ctrl_off;
+  if (tx == 0) {
+    const uint32_t rang = hy41_roce_doorbell(
+        &counters[stage_index],
+        static_cast<uint32_t>(grid_x),
+        ctrl,
+        nbytes,
+        seq,
+        single_lane_max_bytes);
+    if (rang != 0u) {
+      roce_st_release_gpu_u32(&counters[rung_index], seq);
+    }
+  }
+
+  // 3. Block 0 waits for peer RDMA flags; blocks > 0 wait for block 0's arrival word
+  const uint8_t* flags = region + flag_off;
+  hy41_roce_wait_peers(
+      bx,
+      tx,
+      flags,
+      seq,
+      ctrl,
+      &counters[rung_index],
+      &counters[arrival_index],
+      nbytes,
+      world_size,
+      rank,
+      slots,
+      flag_stride,
+      hca_count,
+      neighbor_lanes,
+      ring4 != 0,
+      single_lane_max_bytes,
+      /*exp_backoff=*/true);
+  __syncthreads();
+  if (bx == 0 && tx == 0) {
+    roce_st_release_gpu_u32(&counters[arrival_index], seq);
+  }
+
+  // 4. Per-row fixed-rank-order FP32 reduce -> BF16 round -> Sandwich RMSNorm ->
+  //    in-register uint4 `xu` -> 4-stream iHC fold + pre/post gates + input RMSNorm
+  const uint8_t* recv_base = region + recv_off;
+  const int col = tx * 8;
+
+  for (int32_t row = bx; row < num_rows; row += grid_x) {
+    const int64_t off = (static_cast<int64_t>(row) * 384 + tx) * 16;
+    uint4 xu;
+    {
+      float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+      float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+      for (int src = 0; src < world_size; ++src) {
+        const RocePack p =
+            (src == rank)
+                ? roce_ld_global_pack(inp_bytes + off)
+                : roce_ld_relaxed_sys_pack(
+                      recv_base +
+                      ((static_cast<int64_t>(src) * slots + slot) *
+                       static_cast<int64_t>(slot_bytes)) +
+                      off);
+        float x0, x1, x2, x3, x4, x5, x6, x7;
+        roce_unpack_bf16x2(p.w[0], x0, x1);
+        roce_unpack_bf16x2(p.w[1], x2, x3);
+        roce_unpack_bf16x2(p.w[2], x4, x5);
+        roce_unpack_bf16x2(p.w[3], x6, x7);
+        if (src == 0) {
+          a0 = x0; a1 = x1; a2 = x2; a3 = x3;
+          a4 = x4; a5 = x5; a6 = x6; a7 = x7;
+        } else {
+          a0 += x0; a1 += x1; a2 += x2; a3 += x3;
+          a4 += x4; a5 += x5; a6 += x6; a7 += x7;
+        }
+      }
+
+      const float v0 = bf16_round_to_f32(a0);
+      const float v1 = bf16_round_to_f32(a1);
+      const float v2 = bf16_round_to_f32(a2);
+      const float v3 = bf16_round_to_f32(a3);
+      const float v4 = bf16_round_to_f32(a4);
+      const float v5 = bf16_round_to_f32(a5);
+      const float v6 = bf16_round_to_f32(a6);
+      const float v7 = bf16_round_to_f32(a7);
+
+      float ar_sq = ((v0 * v0 + v1 * v1) + (v2 * v2 + v3 * v3)) +
+                    ((v4 * v4 + v5 * v5) + (v6 * v6 + v7 * v7));
+#pragma unroll
+      for (int mask = 16; mask >= 1; mask >>= 1) {
+        ar_sq += __shfl_xor_sync(0xffffffffu, ar_sq, mask);
+      }
+      if (lane == 0) {
+        smRed[warp_id][0] = ar_sq;
+      }
+      __syncthreads();
+      if (warp_id == 0) {
+        float wsq = (lane < 12) ? smRed[lane][0] : 0.0f;
+#pragma unroll
+        for (int mask = 16; mask >= 1; mask >>= 1) {
+          wsq += __shfl_xor_sync(0xffffffffu, wsq, mask);
+        }
+        if (lane == 0) {
+          smScalar = rsqrtf(wsq * (1.0f / 3072.0f) + ar_eps);
+        }
+      }
+      __syncthreads();
+
+      const float inv_ar = smScalar;
+      const RocePack wp = roce_ld_global_pack(ar_weight_bytes + tx * 16);
+      float w0, w1, w2, w3, w4, w5, w6, w7;
+      roce_unpack_bf16x2(wp.w[0], w0, w1);
+      roce_unpack_bf16x2(wp.w[1], w2, w3);
+      roce_unpack_bf16x2(wp.w[2], w4, w5);
+      roce_unpack_bf16x2(wp.w[3], w6, w7);
+
+      xu.x = roce_pack_f32x2_to_bf16x2((v0 * inv_ar) * w0, (v1 * inv_ar) * w1);
+      xu.y = roce_pack_f32x2_to_bf16x2((v2 * inv_ar) * w2, (v3 * inv_ar) * w3);
+      xu.z = roce_pack_f32x2_to_bf16x2((v4 * inv_ar) * w4, (v5 * inv_ar) * w5);
+      xu.w = roce_pack_f32x2_to_bf16x2((v6 * inv_ar) * w6, (v7 * inv_ar) * w7);
+    }
+
+    const int64_t row64 = static_cast<int64_t>(row);
+    const uint4* res_row = res_in_vec + row64 * (4 * 384);
+    const float4 pg = *reinterpret_cast<const float4*>(post_in_ptr + row64 * 4);
+    uint4 ru0 = ihc_fold_stream_u4(res_row[0 * 384 + tx], xu, pg.x);
+    uint4 ru1 = ihc_fold_stream_u4(res_row[1 * 384 + tx], xu, pg.y);
+    uint4 ru2 = ihc_fold_stream_u4(res_row[2 * 384 + tx], xu, pg.z);
+    uint4 ru3 = ihc_fold_stream_u4(res_row[3 * 384 + tx], xu, pg.w);
+    if (res_out_vec != nullptr) {
+      uint4* dst_res = res_out_vec + row64 * (4 * 384);
+      dst_res[0 * 384 + tx] = ru0;
+      dst_res[1 * 384 + tx] = ru1;
+      dst_res[2 * 384 + tx] = ru2;
+      dst_res[3 * 384 + tx] = ru3;
+    }
+
+    float sq = 0.0f;
+    float m0 = 0.0f, m1 = 0.0f, m2 = 0.0f, m3 = 0.0f;
+    float m4 = 0.0f, m5 = 0.0f, m6 = 0.0f, m7 = 0.0f;
+    ihc_accum_stream_dot8(ru0, ihc_weight_ptr + 0 * 3072, col, sq, m0, m1, m2, m3, m4, m5, m6, m7);
+    ihc_accum_stream_dot8(ru1, ihc_weight_ptr + 1 * 3072, col, sq, m0, m1, m2, m3, m4, m5, m6, m7);
+    ihc_accum_stream_dot8(ru2, ihc_weight_ptr + 2 * 3072, col, sq, m0, m1, m2, m3, m4, m5, m6, m7);
+    ihc_accum_stream_dot8(ru3, ihc_weight_ptr + 3 * 3072, col, sq, m0, m1, m2, m3, m4, m5, m6, m7);
+
+#pragma unroll
+    for (int mask = 16; mask >= 1; mask >>= 1) {
+      sq += __shfl_xor_sync(0xffffffffu, sq, mask);
+      m0 += __shfl_xor_sync(0xffffffffu, m0, mask);
+      m1 += __shfl_xor_sync(0xffffffffu, m1, mask);
+      m2 += __shfl_xor_sync(0xffffffffu, m2, mask);
+      m3 += __shfl_xor_sync(0xffffffffu, m3, mask);
+      m4 += __shfl_xor_sync(0xffffffffu, m4, mask);
+      m5 += __shfl_xor_sync(0xffffffffu, m5, mask);
+      m6 += __shfl_xor_sync(0xffffffffu, m6, mask);
+      m7 += __shfl_xor_sync(0xffffffffu, m7, mask);
+    }
+    if (lane == 0) {
+      smRed[warp_id][0] = sq;
+      smRed[warp_id][1] = m0;
+      smRed[warp_id][2] = m1;
+      smRed[warp_id][3] = m2;
+      smRed[warp_id][4] = m3;
+      smRed[warp_id][5] = m4;
+      smRed[warp_id][6] = m5;
+      smRed[warp_id][7] = m6;
+      smRed[warp_id][8] = m7;
+    }
+    __syncthreads();
+
+    if (warp_id == 0) {
+      float asq = (lane < 12) ? smRed[lane][0] : 0.0f;
+      float am0 = (lane < 12) ? smRed[lane][1] : 0.0f;
+      float am1 = (lane < 12) ? smRed[lane][2] : 0.0f;
+      float am2 = (lane < 12) ? smRed[lane][3] : 0.0f;
+      float am3 = (lane < 12) ? smRed[lane][4] : 0.0f;
+      float am4 = (lane < 12) ? smRed[lane][5] : 0.0f;
+      float am5 = (lane < 12) ? smRed[lane][6] : 0.0f;
+      float am6 = (lane < 12) ? smRed[lane][7] : 0.0f;
+      float am7 = (lane < 12) ? smRed[lane][8] : 0.0f;
+#pragma unroll
+      for (int mask = 16; mask >= 1; mask >>= 1) {
+        asq += __shfl_xor_sync(0xffffffffu, asq, mask);
+        am0 += __shfl_xor_sync(0xffffffffu, am0, mask);
+        am1 += __shfl_xor_sync(0xffffffffu, am1, mask);
+        am2 += __shfl_xor_sync(0xffffffffu, am2, mask);
+        am3 += __shfl_xor_sync(0xffffffffu, am3, mask);
+        am4 += __shfl_xor_sync(0xffffffffu, am4, mask);
+        am5 += __shfl_xor_sync(0xffffffffu, am5, mask);
+        am6 += __shfl_xor_sync(0xffffffffu, am6, mask);
+        am7 += __shfl_xor_sync(0xffffffffu, am7, mask);
+      }
+      if (lane == 0) {
+        const float inv_rms = rsqrtf(asq * (1.0f / 12288.0f) + rms_eps);
+        const float s_pre = hc_scale_ptr[0] * inv_rms;
+        const float s_post = hc_scale_ptr[1] * inv_rms;
+        const float4 b_pre = *reinterpret_cast<const float4*>(hc_base_ptr);
+        const float4 b_post = *reinterpret_cast<const float4*>(hc_base_ptr + 4);
+        smPre[0] = exact_sigmoid(fmaf(am0, s_pre, b_pre.x)) + hc_eps;
+        smPre[1] = exact_sigmoid(fmaf(am1, s_pre, b_pre.y)) + hc_eps;
+        smPre[2] = exact_sigmoid(fmaf(am2, s_pre, b_pre.z)) + hc_eps;
+        smPre[3] = exact_sigmoid(fmaf(am3, s_pre, b_pre.w)) + hc_eps;
+        const float4 po = make_float4(
+            fmaf(magnitude, exact_sigmoid(fmaf(am4, s_post, b_post.x)), post_eps),
+            fmaf(magnitude, exact_sigmoid(fmaf(am5, s_post, b_post.y)), post_eps),
+            fmaf(magnitude, exact_sigmoid(fmaf(am6, s_post, b_post.z)), post_eps),
+            fmaf(magnitude, exact_sigmoid(fmaf(am7, s_post, b_post.w)), post_eps));
+        *reinterpret_cast<float4*>(post_out_ptr + row64 * 4) = po;
+      }
+    }
+    __syncthreads();
+
+    const float p0 = smPre[0];
+    const float p1 = smPre[1];
+    const float p2 = smPre[2];
+    const float p3 = smPre[3];
+    const __nv_bfloat162* r0_2 = reinterpret_cast<const __nv_bfloat162*>(&ru0);
+    const __nv_bfloat162* r1_2 = reinterpret_cast<const __nv_bfloat162*>(&ru1);
+    const __nv_bfloat162* r2_2 = reinterpret_cast<const __nv_bfloat162*>(&ru2);
+    const __nv_bfloat162* r3_2 = reinterpret_cast<const __nv_bfloat162*>(&ru3);
+
+    auto mix_pair = [&](int idx) -> float2 {
+      const float2 a = __bfloat1622float2(r0_2[idx]);
+      const float2 b = __bfloat1622float2(r1_2[idx]);
+      const float2 c = __bfloat1622float2(r2_2[idx]);
+      const float2 d = __bfloat1622float2(r3_2[idx]);
+      float yx = (p0 * a.x + p1 * b.x) + (p2 * c.x + p3 * d.x);
+      float yy = (p0 * a.y + p1 * b.y) + (p2 * c.y + p3 * d.y);
+      if (round_before_norm) {
+        yx = bf16_round_to_f32(yx);
+        yy = bf16_round_to_f32(yy);
+      }
+      return make_float2(yx, yy);
+    };
+
+    const float2 y01 = mix_pair(0);
+    const float2 y23 = mix_pair(1);
+    const float2 y45 = mix_pair(2);
+    const float2 y67 = mix_pair(3);
+
+    float ysq = ((y01.x * y01.x + y01.y * y01.y) + (y23.x * y23.x + y23.y * y23.y)) +
+                ((y45.x * y45.x + y45.y * y45.y) + (y67.x * y67.x + y67.y * y67.y));
+#pragma unroll
+    for (int mask = 16; mask >= 1; mask >>= 1) {
+      ysq += __shfl_xor_sync(0xffffffffu, ysq, mask);
+    }
+    if (lane == 0) {
+      smRed[warp_id][0] = ysq;
+    }
+    __syncthreads();
+    if (warp_id == 0) {
+      float acc = (lane < 12) ? smRed[lane][0] : 0.0f;
+#pragma unroll
+      for (int mask = 16; mask >= 1; mask >>= 1) {
+        acc += __shfl_xor_sync(0xffffffffu, acc, mask);
+      }
+      if (lane == 0) {
+        smScalar = rsqrtf(acc * (1.0f / 3072.0f) + variance_eps);
+      }
+    }
+    __syncthreads();
+
+    const float inv_y = smScalar;
+    const uint4 nw_u4 = ihc_norm_w_vec[tx];
+    const __nv_bfloat162* nw2 = reinterpret_cast<const __nv_bfloat162*>(&nw_u4);
+    const float2 nwf0 = __bfloat1622float2(nw2[0]);
+    const float2 nwf1 = __bfloat1622float2(nw2[1]);
+    const float2 nwf2 = __bfloat1622float2(nw2[2]);
+    const float2 nwf3 = __bfloat1622float2(nw2[3]);
+
+    uint4 out_u4;
+    __nv_bfloat162* out2 = reinterpret_cast<__nv_bfloat162*>(&out_u4);
+    out2[0] = __floats2bfloat162_rn((y01.x * inv_y) * nwf0.x, (y01.y * inv_y) * nwf0.y);
+    out2[1] = __floats2bfloat162_rn((y23.x * inv_y) * nwf1.x, (y23.y * inv_y) * nwf1.y);
+    out2[2] = __floats2bfloat162_rn((y45.x * inv_y) * nwf2.x, (y45.y * inv_y) * nwf2.y);
+    out2[3] = __floats2bfloat162_rn((y67.x * inv_y) * nwf3.x, (y67.y * inv_y) * nwf3.y);
+    hidden_out_vec[row64 * 384 + tx] = out_u4;
+
+    if (row + grid_x < num_rows) {
+      __syncthreads();
+    }
+  }
+
+  // 5. Last block to finish publishes the next epoch
+  roce_fence_sc_gpu();
+  __syncthreads();
+  if (tx == 0) {
+    hy41_roce_tail(
+        &counters[tail_index],
+        static_cast<uint32_t>(grid_x),
+        &counters[0],
+        seq);
+  }
+}
+
+void roce_oneshot_allreduce_rmsnorm_ihc_boundary_h3072_hc4_bf16(
+    const at::Tensor& inp,
+    const at::Tensor& ar_norm_weight,
+    const at::Tensor& residual,
+    const at::Tensor& post,
+    const at::Tensor& ihc_weight,
+    const at::Tensor& hc_scale,
+    const at::Tensor& hc_base,
+    const at::Tensor& ihc_norm_weight,
+    const c10::optional<at::Tensor>& residual_out,
+    at::Tensor& hidden_out,
+    at::Tensor& post_out,
+    at::Tensor& counters,
+    int64_t region_base,
+    int64_t recv_off,
+    int64_t flag_off,
+    int64_t send_off,
+    int64_t ctrl_off,
+    int64_t slot_bytes,
+    int64_t stage_index,
+    int64_t tail_index,
+    int64_t rung_index,
+    int64_t arrival_index,
+    int64_t grid_x,
+    int64_t world_size,
+    int64_t rank,
+    int64_t slots,
+    int64_t flag_stride,
+    int64_t hca_count,
+    int64_t neighbor_lanes,
+    bool ring4,
+    int64_t single_lane_max_bytes,
+    double ar_eps,
+    double magnitude,
+    double hc_eps,
+    double post_eps,
+    double rms_eps,
+    double variance_eps,
+    bool round_before_norm) {
+  TORCH_CHECK(inp.is_cuda() && ar_norm_weight.is_cuda() && residual.is_cuda() &&
+                  post.is_cuda() && ihc_weight.is_cuda() && hc_scale.is_cuda() &&
+                  hc_base.is_cuda() && ihc_norm_weight.is_cuda() &&
+                  hidden_out.is_cuda() && post_out.is_cuda() && counters.is_cuda(),
+              "roce_oneshot_allreduce_rmsnorm_ihc_boundary_h3072_hc4_bf16 requires CUDA tensors");
+  const int64_t num_rows = inp.size(0);
+  if (num_rows <= 0) {
+    return;
+  }
+  TORCH_CHECK(inp.is_contiguous() && inp.dim() == 2 && inp.size(1) == 3072 &&
+                  inp.scalar_type() == at::kBFloat16 &&
+                  ar_norm_weight.is_contiguous() && ar_norm_weight.numel() == 3072 &&
+                  ar_norm_weight.scalar_type() == at::kBFloat16 &&
+                  ihc_norm_weight.is_contiguous() && ihc_norm_weight.numel() == 3072 &&
+                  ihc_norm_weight.scalar_type() == at::kBFloat16,
+              "roce_oneshot_allreduce_rmsnorm_ihc_boundary_h3072_hc4_bf16 BF16 shape mismatch");
+  TORCH_CHECK(residual.is_contiguous() && residual.dim() == 3 &&
+                  residual.size(0) == num_rows && residual.size(1) == 4 &&
+                  residual.size(2) == 3072 && residual.scalar_type() == at::kBFloat16 &&
+                  post.is_contiguous() && post.dim() == 2 &&
+                  post.size(0) == num_rows && post.size(1) == 4 &&
+                  post.scalar_type() == at::kFloat,
+              "roce_oneshot_allreduce_rmsnorm_ihc_boundary_h3072_hc4_bf16 residual/post mismatch");
+  TORCH_CHECK(ihc_weight.is_contiguous() && ihc_weight.scalar_type() == at::kFloat &&
+                  ihc_weight.dim() == 2 && ihc_weight.size(0) == 8 && ihc_weight.size(1) == 12288 &&
+                  hc_scale.is_contiguous() && hc_scale.scalar_type() == at::kFloat &&
+                  hc_scale.numel() == 2 &&
+                  hc_base.is_contiguous() && hc_base.scalar_type() == at::kFloat &&
+                  hc_base.numel() == 8,
+              "roce_oneshot_allreduce_rmsnorm_ihc_boundary_h3072_hc4_bf16 iHC weight mismatch");
+  TORCH_CHECK(hidden_out.is_contiguous() && hidden_out.scalar_type() == at::kBFloat16 &&
+                  hidden_out.sizes() == inp.sizes() &&
+                  post_out.is_contiguous() && post_out.scalar_type() == at::kFloat &&
+                  post_out.sizes() == post.sizes() &&
+                  counters.is_contiguous() && counters.scalar_type() == at::kInt,
+              "roce_oneshot_allreduce_rmsnorm_ihc_boundary_h3072_hc4_bf16 output/counters mismatch");
+
+  uint4* res_out_ptr = nullptr;
+  if (residual_out.has_value() && residual_out->defined()) {
+    TORCH_CHECK(residual_out->is_cuda() && residual_out->is_contiguous() &&
+                    residual_out->scalar_type() == at::kBFloat16 &&
+                    residual_out->sizes() == residual.sizes(),
+                "roce_oneshot_allreduce_rmsnorm_ihc_boundary_h3072_hc4_bf16 invalid residual_out");
+    res_out_ptr = reinterpret_cast<uint4*>(residual_out->data_ptr());
+  }
+
+  uintptr_t align_mask = reinterpret_cast<uintptr_t>(inp.data_ptr()) |
+                         reinterpret_cast<uintptr_t>(ar_norm_weight.data_ptr()) |
+                         reinterpret_cast<uintptr_t>(residual.data_ptr()) |
+                         reinterpret_cast<uintptr_t>(post.data_ptr()) |
+                         reinterpret_cast<uintptr_t>(ihc_weight.data_ptr()) |
+                         reinterpret_cast<uintptr_t>(hc_base.data_ptr()) |
+                         reinterpret_cast<uintptr_t>(ihc_norm_weight.data_ptr()) |
+                         reinterpret_cast<uintptr_t>(hidden_out.data_ptr()) |
+                         reinterpret_cast<uintptr_t>(post_out.data_ptr());
+  if (res_out_ptr != nullptr) {
+    align_mask |= reinterpret_cast<uintptr_t>(res_out_ptr);
+  }
+  TORCH_CHECK((align_mask & 15u) == 0u,
+              "roce_oneshot_allreduce_rmsnorm_ihc_boundary_h3072_hc4_bf16 requires 16B alignment");
+  TORCH_CHECK(grid_x >= 1 && (grid_x & (grid_x - 1)) == 0,
+              "roce_oneshot_allreduce_rmsnorm_ihc_boundary_h3072_hc4_bf16 requires power-of-two grid_x");
+  TORCH_CHECK(world_size >= 2 && world_size * hca_count <= 384,
+              "roce_oneshot_allreduce_rmsnorm_ihc_boundary_h3072_hc4_bf16 invalid world_size/hca_count");
+
+  const c10::cuda::CUDAGuard guard(inp.device());
+  cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
+  roce_oneshot_allreduce_rmsnorm_ihc_boundary_h3072_hc4_bf16_kernel<<<
+      static_cast<unsigned int>(grid_x),
+      384,
+      0,
+      stream>>>(
+      static_cast<const uint8_t*>(inp.data_ptr()),
+      static_cast<const uint8_t*>(ar_norm_weight.data_ptr()),
+      reinterpret_cast<const uint4*>(residual.data_ptr()),
+      post.data_ptr<float>(),
+      ihc_weight.data_ptr<float>(),
+      hc_scale.data_ptr<float>(),
+      hc_base.data_ptr<float>(),
+      reinterpret_cast<const uint4*>(ihc_norm_weight.data_ptr()),
+      res_out_ptr,
+      reinterpret_cast<uint4*>(hidden_out.data_ptr()),
+      post_out.data_ptr<float>(),
+      counters.data_ptr<int32_t>(),
+      region_base,
+      static_cast<int32_t>(num_rows),
+      static_cast<int32_t>(recv_off),
+      static_cast<int32_t>(flag_off),
+      static_cast<int32_t>(send_off),
+      static_cast<int32_t>(ctrl_off),
+      static_cast<int32_t>(slot_bytes),
+      static_cast<int32_t>(stage_index),
+      static_cast<int32_t>(tail_index),
+      static_cast<int32_t>(rung_index),
+      static_cast<int32_t>(arrival_index),
+      static_cast<int32_t>(grid_x),
+      static_cast<int32_t>(world_size),
+      static_cast<int32_t>(rank),
+      static_cast<int32_t>(slots),
+      static_cast<int32_t>(flag_stride),
+      static_cast<int32_t>(hca_count),
+      static_cast<int32_t>(neighbor_lanes),
+      ring4 ? 1 : 0,
+      static_cast<int32_t>(single_lane_max_bytes),
+      static_cast<float>(ar_eps),
+      static_cast<float>(magnitude),
+      static_cast<float>(hc_eps),
+      static_cast<float>(post_eps),
+      static_cast<float>(rms_eps),
+      static_cast<float>(variance_eps),
+      round_before_norm);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+struct __align__(16) RouterGemmBm16Bn32Smem4Stage {
+  uint4 smA[4][16][8];   // 8 KiB
+  uint4 smB[4][32][8];   // 16 KiB
+  int32_t is_last;
+};
+
+struct __align__(16) RouterGemmBm64Bn32Smem3Stage {
+  uint4 smA[3][64][8];   // 24 KiB
+  uint4 smB[3][32][8];   // 12 KiB
+  int32_t is_last;
+};
+
+template <typename IdxT>
+__global__ void __launch_bounds__(128, 3) router_gemm_topk16_512_bm16_kernel(
+    const __nv_bfloat16* __restrict__ x_ptr,      // [M, 3072] BF16 (M <= 16)
+    const __nv_bfloat16* __restrict__ w_ptr,      // [512, 3072] BF16
+    const float* __restrict__ bias_ptr,           // [512] FP32
+    const uint8_t* __restrict__ pad_ptr,          // optional [M] uint8
+    float* __restrict__ logits_scratch,           // [>=M, 512] FP32
+    uint32_t* __restrict__ done_cnt,              // [1] uint32 (self-resetting 0..15 -> 0)
+    float* __restrict__ weights_out,              // [M, 16] FP32
+    IdxT* __restrict__ ids_out,                   // [M, 16] int32/int64
+    int32_t M,
+    int64_t x_stride_m,
+    bool renormalize,
+    float routed_scaling_factor) {
+  __shared__ __align__(16) RouterGemmBm16Bn32Smem4Stage sm;
+  const int bx = static_cast<int>(blockIdx.x);  // 0..15
+  const int tx = static_cast<int>(threadIdx.x);
+  const int warp_id = tx >> 5;
+  const int lane = tx & 31;
+  const int grp = lane >> 2;
+  const int tig = lane & 3;
+  const int n_cta = bx * 32;
+
+  auto stage_tile = [&](int st, int k0) {
+    const int ar = tx >> 3;
+    const int ac = tx & 7;
+    const uint32_t dst_a =
+        static_cast<uint32_t>(__cvta_generic_to_shared(&sm.smA[st][ar][ac ^ (ar & 7)]));
+    if (ar < M) {
+      cp_async_16b_pred(dst_a, x_ptr + static_cast<int64_t>(ar) * x_stride_m + k0 + ac * 8, 16);
+    } else {
+      cp_async_16b_pred(dst_a, x_ptr, 0);
+    }
+#pragma unroll
+    for (int it = 0; it < 2; ++it) {
+      const int idx = it * 128 + tx;
+      const int br = idx >> 3;
+      const int bc = idx & 7;
+      const uint32_t dst_b =
+          static_cast<uint32_t>(__cvta_generic_to_shared(&sm.smB[st][br][bc ^ (br & 7)]));
+      cp_async_16b_pred(
+          dst_b,
+          w_ptr + static_cast<int64_t>(n_cta + br) * 3072 + k0 + bc * 8,
+          16);
+    }
+    asm volatile("cp.async.commit_group;
+" ::: "memory");
+  };
+
+  float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+  stage_tile(0, 0);
+  stage_tile(1, 64);
+  stage_tile(2, 128);
+
+  const int a_r = lane & 15;
+  const int a_c = lane >> 4;
+  const int b_r = warp_id * 8 + (lane & 7);
+  const int b_c = (lane >> 3) & 1;
+
+#pragma unroll 1
+  for (int kt = 0; kt < 48; ++kt) {
+    const int cur = kt & 3;
+    if (kt + 2 < 48) {
+      asm volatile("cp.async.wait_group 2;
+" ::: "memory");
+    } else if (kt + 1 < 48) {
+      asm volatile("cp.async.wait_group 1;
+" ::: "memory");
+    } else {
+      asm volatile("cp.async.wait_group 0;
+" ::: "memory");
+    }
+    __syncthreads();
+    if (kt + 3 < 48) {
+      stage_tile((kt + 3) & 3, (kt + 3) * 64);
+    }
+
+#pragma unroll
+    for (int ks = 0; ks < 4; ++ks) {
+      uint32_t a0, a1, a2, a3, b0, b1;
+      ldmatrix_x4_b16(
+          a0,
+          a1,
+          a2,
+          a3,
+          static_cast<uint32_t>(
+              __cvta_generic_to_shared(&sm.smA[cur][a_r][(ks * 2 + a_c) ^ (a_r & 7)])));
+      ldmatrix_x2_b16(
+          b0,
+          b1,
+          static_cast<uint32_t>(
+              __cvta_generic_to_shared(&sm.smB[cur][b_r][(ks * 2 + b_c) ^ (b_r & 7)])));
+      mma_m16n8k16_bf16_f32(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
+    }
+  }
+
+  const int col2 = n_cta + warp_id * 8 + tig * 2;
+  if (grp < M) {
+    *reinterpret_cast<float2*>(logits_scratch + static_cast<int64_t>(grp) * 512 + col2) =
+        make_float2(d0, d1);
+  }
+  if (grp + 8 < M) {
+    *reinterpret_cast<float2*>(logits_scratch + static_cast<int64_t>(grp + 8) * 512 + col2) =
+        make_float2(d2, d3);
+  }
+  __syncthreads();
+
+  if (tx == 0) {
+    __threadfence();
+    const uint32_t prev = atomicAdd(done_cnt, 1u);
+    if (prev == 15u) {
+      *reinterpret_cast<volatile uint32_t*>(done_cnt) = 0u;
+      __threadfence();
+      sm.is_last = 1;
+    } else {
+      sm.is_last = 0;
+    }
+  }
+  __syncthreads();
+  if (sm.is_last == 0) {
+    return;
+  }
+
+  for (int row = warp_id; row < M; row += 4) {
+    topk16_sigmoid_bias_512_row_device<float, IdxT, true>(
+        logits_scratch,
+        bias_ptr,
+        pad_ptr,
+        weights_out,
+        ids_out,
+        row,
+        /*logits_row_stride=*/512,
+        renormalize,
+        routed_scaling_factor,
+        lane);
+  }
+}
+
+template <typename IdxT>
+__global__ void __launch_bounds__(128, 2) router_gemm_topk16_512_bm64_kernel(
+    const __nv_bfloat16* __restrict__ x_ptr,      // [M, 3072] BF16 (17 <= M <= 64)
+    const __nv_bfloat16* __restrict__ w_ptr,      // [512, 3072] BF16
+    const float* __restrict__ bias_ptr,           // [512] FP32
+    const uint8_t* __restrict__ pad_ptr,          // optional [M] uint8
+    float* __restrict__ logits_scratch,           // [>=M, 512] FP32
+    uint32_t* __restrict__ done_cnt,              // [1] uint32
+    float* __restrict__ weights_out,              // [M, 16] FP32
+    IdxT* __restrict__ ids_out,                   // [M, 16] int32/int64
+    int32_t M,
+    int64_t x_stride_m,
+    bool renormalize,
+    float routed_scaling_factor) {
+  __shared__ __align__(16) RouterGemmBm64Bn32Smem3Stage sm;
+  const int bx = static_cast<int>(blockIdx.x);  // 0..15
+  const int tx = static_cast<int>(threadIdx.x);
+  const int warp_id = tx >> 5;
+  const int lane = tx & 31;
+  const int grp = lane >> 2;
+  const int tig = lane & 3;
+  const int n_cta = bx * 32;
+
+  auto stage_tile = [&](int st, int k0) {
+#pragma unroll
+    for (int it = 0; it < 4; ++it) {
+      const int idx = it * 128 + tx;
+      const int ar = idx >> 3;
+      const int ac = idx & 7;
+      const uint32_t dst_a =
+          static_cast<uint32_t>(__cvta_generic_to_shared(&sm.smA[st][ar][ac ^ (ar & 7)]));
+      if (ar < M) {
+        cp_async_16b_pred(dst_a, x_ptr + static_cast<int64_t>(ar) * x_stride_m + k0 + ac * 8, 16);
+      } else {
+        cp_async_16b_pred(dst_a, x_ptr, 0);
+      }
+    }
+#pragma unroll
+    for (int it = 0; it < 2; ++it) {
+      const int idx = it * 128 + tx;
+      const int br = idx >> 3;
+      const int bc = idx & 7;
+      const uint32_t dst_b =
+          static_cast<uint32_t>(__cvta_generic_to_shared(&sm.smB[st][br][bc ^ (br & 7)]));
+      cp_async_16b_pred(
+          dst_b,
+          w_ptr + static_cast<int64_t>(n_cta + br) * 3072 + k0 + bc * 8,
+          16);
+    }
+    asm volatile("cp.async.commit_group;
+" ::: "memory");
+  };
+
+  float d0_0 = 0.0f, d0_1 = 0.0f, d0_2 = 0.0f, d0_3 = 0.0f;
+  float d1_0 = 0.0f, d1_1 = 0.0f, d1_2 = 0.0f, d1_3 = 0.0f;
+  float d2_0 = 0.0f, d2_1 = 0.0f, d2_2 = 0.0f, d2_3 = 0.0f;
+  float d3_0 = 0.0f, d3_1 = 0.0f, d3_2 = 0.0f, d3_3 = 0.0f;
+
+  stage_tile(0, 0);
+  stage_tile(1, 64);
+
+  const int a_r = lane & 15;
+  const int a_c = lane >> 4;
+  const int b_r = warp_id * 8 + (lane & 7);
+  const int b_c = (lane >> 3) & 1;
+
+#pragma unroll 1
+  for (int kt = 0; kt < 48; ++kt) {
+    const int cur = kt % 3;
+    if (kt + 1 < 48) {
+      asm volatile("cp.async.wait_group 1;
+" ::: "memory");
+    } else {
+      asm volatile("cp.async.wait_group 0;
+" ::: "memory");
+    }
+    __syncthreads();
+    if (kt + 2 < 48) {
+      stage_tile((kt + 2) % 3, (kt + 2) * 64);
+    }
+
+#pragma unroll
+    for (int ks = 0; ks < 4; ++ks) {
+      uint32_t b0, b1;
+      ldmatrix_x2_b16(
+          b0,
+          b1,
+          static_cast<uint32_t>(
+              __cvta_generic_to_shared(&sm.smB[cur][b_r][(ks * 2 + b_c) ^ (b_r & 7)])));
+      uint32_t a0, a1, a2, a3;
+      ldmatrix_x4_b16(
+          a0,
+          a1,
+          a2,
+          a3,
+          static_cast<uint32_t>(
+              __cvta_generic_to_shared(&sm.smA[cur][0 + a_r][(ks * 2 + a_c) ^ (a_r & 7)])));
+      mma_m16n8k16_bf16_f32(d0_0, d0_1, d0_2, d0_3, a0, a1, a2, a3, b0, b1);
+
+      ldmatrix_x4_b16(
+          a0,
+          a1,
+          a2,
+          a3,
+          static_cast<uint32_t>(
+              __cvta_generic_to_shared(&sm.smA[cur][16 + a_r][(ks * 2 + a_c) ^ (a_r & 7)])));
+      mma_m16n8k16_bf16_f32(d1_0, d1_1, d1_2, d1_3, a0, a1, a2, a3, b0, b1);
+
+      if (M > 32) {
+        ldmatrix_x4_b16(
+            a0,
+            a1,
+            a2,
+            a3,
+            static_cast<uint32_t>(
+                __cvta_generic_to_shared(&sm.smA[cur][32 + a_r][(ks * 2 + a_c) ^ (a_r & 7)])));
+        mma_m16n8k16_bf16_f32(d2_0, d2_1, d2_2, d2_3, a0, a1, a2, a3, b0, b1);
+      }
+      if (M > 48) {
+        ldmatrix_x4_b16(
+            a0,
+            a1,
+            a2,
+            a3,
+            static_cast<uint32_t>(
+                __cvta_generic_to_shared(&sm.smA[cur][48 + a_r][(ks * 2 + a_c) ^ (a_r & 7)])));
+        mma_m16n8k16_bf16_f32(d3_0, d3_1, d3_2, d3_3, a0, a1, a2, a3, b0, b1);
+      }
+    }
+  }
+
+  const int col2 = n_cta + warp_id * 8 + tig * 2;
+  auto store_pair = [&](int r_off, float v0, float v1, float v2, float v3) {
+    if (r_off + grp < M) {
+      *reinterpret_cast<float2*>(logits_scratch + static_cast<int64_t>(r_off + grp) * 512 + col2) =
+          make_float2(v0, v1);
+    }
+    if (r_off + grp + 8 < M) {
+      *reinterpret_cast<float2*>(
+          logits_scratch + static_cast<int64_t>(r_off + grp + 8) * 512 + col2) =
+          make_float2(v2, v3);
+    }
+  };
+  store_pair(0, d0_0, d0_1, d0_2, d0_3);
+  store_pair(16, d1_0, d1_1, d1_2, d1_3);
+  if (M > 32) {
+    store_pair(32, d2_0, d2_1, d2_2, d2_3);
+  }
+  if (M > 48) {
+    store_pair(48, d3_0, d3_1, d3_2, d3_3);
+  }
+  __syncthreads();
+
+  if (tx == 0) {
+    __threadfence();
+    const uint32_t prev = atomicAdd(done_cnt, 1u);
+    if (prev == 15u) {
+      *reinterpret_cast<volatile uint32_t*>(done_cnt) = 0u;
+      __threadfence();
+      sm.is_last = 1;
+    } else {
+      sm.is_last = 0;
+    }
+  }
+  __syncthreads();
+  if (sm.is_last == 0) {
+    return;
+  }
+
+  for (int row = warp_id; row < M; row += 4) {
+    topk16_sigmoid_bias_512_row_device<float, IdxT, true>(
+        logits_scratch,
+        bias_ptr,
+        pad_ptr,
+        weights_out,
+        ids_out,
+        row,
+        /*logits_row_stride=*/512,
+        renormalize,
+        routed_scaling_factor,
+        lane);
+  }
+}
+
+void router_gemm_topk16_512_bf16(
+    const at::Tensor& x,
+    const at::Tensor& weight,
+    const at::Tensor& bias,
+    const c10::optional<at::Tensor>& is_padding,
+    bool renormalize,
+    double routed_scaling_factor,
+    at::Tensor& logits_scratch,
+    at::Tensor& done_cnt,
+    at::Tensor& weights_out,
+    at::Tensor& ids_out) {
+  const int64_t M = x.size(0);
+  if (M <= 0) {
+    return;
+  }
+  TORCH_CHECK(M <= 64, "router_gemm_topk16_512_bf16 supports decode M <= 64");
+  TORCH_CHECK(x.is_cuda() && weight.is_cuda() && bias.is_cuda() &&
+                  logits_scratch.is_cuda() && done_cnt.is_cuda() &&
+                  weights_out.is_cuda() && ids_out.is_cuda(),
+              "router_gemm_topk16_512_bf16 requires CUDA tensors");
+  TORCH_CHECK(x.dim() == 2 && x.size(1) == 3072 && x.stride(1) == 1 &&
+                  (x.stride(0) & 7) == 0 && x.scalar_type() == at::kBFloat16,
+              "router_gemm_topk16_512_bf16 expects BF16 x [M, 3072]");
+  TORCH_CHECK(weight.is_contiguous() && weight.dim() == 2 &&
+                  weight.size(0) == 512 && weight.size(1) == 3072 &&
+                  weight.scalar_type() == at::kBFloat16,
+              "router_gemm_topk16_512_bf16 expects contiguous BF16 weight [512, 3072]");
+  TORCH_CHECK(bias.is_contiguous() && bias.numel() == 512 &&
+                  bias.scalar_type() == at::kFloat,
+              "router_gemm_topk16_512_bf16 expects contiguous FP32 bias [512]");
+  TORCH_CHECK(logits_scratch.is_contiguous() && logits_scratch.dim() == 2 &&
+                  logits_scratch.size(0) >= M && logits_scratch.size(1) == 512 &&
+                  logits_scratch.scalar_type() == at::kFloat,
+              "router_gemm_topk16_512_bf16 expects contiguous FP32 logits_scratch [>=M, 512]");
+  TORCH_CHECK(done_cnt.is_contiguous() && done_cnt.numel() >= 1 &&
+                  done_cnt.scalar_type() == at::kInt,
+              "router_gemm_topk16_512_bf16 expects int32 done_cnt [>=1]");
+  TORCH_CHECK(weights_out.is_contiguous() && weights_out.dim() == 2 &&
+                  weights_out.size(0) == M && weights_out.size(1) == 16 &&
+                  weights_out.scalar_type() == at::kFloat &&
+                  ids_out.is_contiguous() && ids_out.dim() == 2 &&
+                  ids_out.size(0) == M && ids_out.size(1) == 16 &&
+                  (ids_out.scalar_type() == at::kInt || ids_out.scalar_type() == at::kLong),
+              "router_gemm_topk16_512_bf16 output tensor mismatch");
+  TORCH_CHECK(((reinterpret_cast<uintptr_t>(x.data_ptr()) |
+                reinterpret_cast<uintptr_t>(weight.data_ptr()) |
+                reinterpret_cast<uintptr_t>(bias.data_ptr()) |
+                reinterpret_cast<uintptr_t>(logits_scratch.data_ptr())) & 15u) == 0u,
+              "router_gemm_topk16_512_bf16 requires 16B-aligned x/weight/bias/logits_scratch");
+
+  const uint8_t* pad_ptr = nullptr;
+  if (is_padding.has_value() && is_padding->defined()) {
+    TORCH_CHECK(is_padding->is_cuda() && is_padding->is_contiguous() &&
+                    is_padding->numel() >= M && is_padding->element_size() == 1,
+                "router_gemm_topk16_512_bf16 expects contiguous bool/uint8 is_padding");
+    pad_ptr = static_cast<const uint8_t*>(is_padding->data_ptr());
+  }
+
+  const c10::cuda::CUDAGuard guard(x.device());
+  cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
+  const float scale_f = static_cast<float>(routed_scaling_factor);
+  if (M <= 16) {
+    if (ids_out.scalar_type() == at::kInt) {
+      router_gemm_topk16_512_bm16_kernel<int32_t><<<16u, 128, 0, stream>>>(
+          reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()),
+          reinterpret_cast<const __nv_bfloat16*>(weight.data_ptr()),
+          bias.data_ptr<float>(),
+          pad_ptr,
+          logits_scratch.data_ptr<float>(),
+          reinterpret_cast<uint32_t*>(done_cnt.data_ptr<int32_t>()),
+          weights_out.data_ptr<float>(),
+          ids_out.data_ptr<int32_t>(),
+          static_cast<int32_t>(M),
+          x.stride(0),
+          renormalize,
+          scale_f);
+    } else {
+      router_gemm_topk16_512_bm16_kernel<int64_t><<<16u, 128, 0, stream>>>(
+          reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()),
+          reinterpret_cast<const __nv_bfloat16*>(weight.data_ptr()),
+          bias.data_ptr<float>(),
+          pad_ptr,
+          logits_scratch.data_ptr<float>(),
+          reinterpret_cast<uint32_t*>(done_cnt.data_ptr<int32_t>()),
+          weights_out.data_ptr<float>(),
+          ids_out.data_ptr<int64_t>(),
+          static_cast<int32_t>(M),
+          x.stride(0),
+          renormalize,
+          scale_f);
+    }
+  } else {
+    if (ids_out.scalar_type() == at::kInt) {
+      router_gemm_topk16_512_bm64_kernel<int32_t><<<16u, 128, 0, stream>>>(
+          reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()),
+          reinterpret_cast<const __nv_bfloat16*>(weight.data_ptr()),
+          bias.data_ptr<float>(),
+          pad_ptr,
+          logits_scratch.data_ptr<float>(),
+          reinterpret_cast<uint32_t*>(done_cnt.data_ptr<int32_t>()),
+          weights_out.data_ptr<float>(),
+          ids_out.data_ptr<int32_t>(),
+          static_cast<int32_t>(M),
+          x.stride(0),
+          renormalize,
+          scale_f);
+    } else {
+      router_gemm_topk16_512_bm64_kernel<int64_t><<<16u, 128, 0, stream>>>(
+          reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()),
+          reinterpret_cast<const __nv_bfloat16*>(weight.data_ptr()),
+          bias.data_ptr<float>(),
+          pad_ptr,
+          logits_scratch.data_ptr<float>(),
+          reinterpret_cast<uint32_t*>(done_cnt.data_ptr<int32_t>()),
+          weights_out.data_ptr<float>(),
+          ids_out.data_ptr<int64_t>(),
+          static_cast<int32_t>(M),
+          x.stride(0),
+          renormalize,
+          scale_f);
+    }
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 }  // namespace
 
 TORCH_LIBRARY(hy41_sm121, m) {
@@ -10668,6 +11677,8 @@ TORCH_LIBRARY(hy41_sm121, m) {
   m.def("clamped_swiglu_nvfp4_quant_bf16_hy41(Tensor gate_up, Tensor meta, Tensor(a!) out_fp4_u8, Tensor(b!) out_sf_u8, float limit) -> ()");
   m.def("unswizzle_humming_active_experts_fp4_hy41(Tensor hum_w, Tensor hum_sf, Tensor w_byte_idx, Tensor sf_byte_idx, Tensor counts, Tensor(a!) out_w, Tensor(b!) out_sf, bool nib_swap) -> ()");
   m.def("moe_l2_combine_cast_zero_f32_bf16_hy41(Tensor(a!) acc_f32, Tensor(b!) out_bf16) -> ()");
+  m.def("roce_oneshot_allreduce_rmsnorm_ihc_boundary_h3072_hc4_bf16(Tensor inp, Tensor ar_norm_weight, Tensor residual, Tensor post, Tensor ihc_weight, Tensor hc_scale, Tensor hc_base, Tensor ihc_norm_weight, Tensor(a!)? residual_out, Tensor(b!) hidden_out, Tensor(c!) post_out, Tensor(d!) counters, int region_base, int recv_off, int flag_off, int send_off, int ctrl_off, int slot_bytes, int stage_index, int tail_index, int rung_index, int arrival_index, int grid_x, int world_size, int rank, int slots, int flag_stride, int hca_count, int neighbor_lanes, bool ring4, int single_lane_max_bytes, float ar_eps, float magnitude, float hc_eps, float post_eps, float rms_eps, float variance_eps, bool round_before_norm) -> ()");
+  m.def("router_gemm_topk16_512_bf16(Tensor x, Tensor weight, Tensor bias, Tensor? is_padding, bool renormalize, float routed_scaling_factor, Tensor(a!) logits_scratch, Tensor(b!) done_cnt, Tensor(c!) weights_out, Tensor(d!) ids_out) -> ()");
 }
 
 TORCH_LIBRARY_IMPL(hy41_sm121, CUDA, m) {
@@ -10717,4 +11728,6 @@ TORCH_LIBRARY_IMPL(hy41_sm121, CUDA, m) {
   m.impl("clamped_swiglu_nvfp4_quant_bf16_hy41", &clamped_swiglu_nvfp4_quant_bf16_hy41);
   m.impl("unswizzle_humming_active_experts_fp4_hy41", &unswizzle_humming_active_experts_fp4_hy41);
   m.impl("moe_l2_combine_cast_zero_f32_bf16_hy41", &moe_l2_combine_cast_zero_f32_bf16_hy41);
+  m.impl("roce_oneshot_allreduce_rmsnorm_ihc_boundary_h3072_hc4_bf16", &roce_oneshot_allreduce_rmsnorm_ihc_boundary_h3072_hc4_bf16);
+  m.impl("router_gemm_topk16_512_bf16", &router_gemm_topk16_512_bf16);
 }
