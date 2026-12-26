@@ -127,8 +127,9 @@ class Hy41CopyDrafter:
             for _ in range(self._ring_size)
         ]
         self._ring_events = [
-            torch.cuda.Event(blocking=True) for _ in range(self._ring_size)
+            torch.cuda.Event(blocking=False) for _ in range(self._ring_size)
         ]
+        self._ring_event_armed = [False] * self._ring_size
         self.alloc = self._alloc_buffers[0].gpu
 
         self.chosen = torch.zeros(
@@ -166,6 +167,11 @@ class Hy41CopyDrafter:
         allow_skip_dfly: bool = True,
     ) -> None:
         self._ring_idx = (self._ring_idx + 1) % self._ring_size
+        if self._ring_event_armed[self._ring_idx]:
+            torch.cuda.current_stream(self.device).wait_event(
+                self._ring_events[self._ring_idx]
+            )
+            self._ring_event_armed[self._ring_idx] = False
         self.alloc = self._alloc_buffers[self._ring_idx].gpu
         num_reqs = int(idx_mapping.shape[0])
         if num_reqs <= 0:
@@ -255,6 +261,7 @@ class Hy41CopyDrafter:
                 num_reqs=num_reqs,
                 alloc_event=self._ring_events[idx],
             )
+            self._ring_event_armed[idx] = True
 
     def propose(
         self,

@@ -201,6 +201,7 @@ def _download_file_resumable(url: str, dst: Path, timeout: float = 180.0) -> Non
         if res.returncode == 0 and part_path.is_file() and part_path.stat().st_size > 0:
             part_path.replace(dst)
             return
+        part_path.unlink(missing_ok=True)
 
     # Pure-Python HTTP Range resumption fallback
     offset = part_path.stat().st_size if part_path.is_file() else 0
@@ -495,7 +496,7 @@ def build_8k_prompt_portfolio(
                 cfg,
                 sp,
                 columns=cols,
-                max_shards=1,
+                max_shards=4,
                 max_rows=max(m_rows, total_prompts * 2),
                 cache_dir=cache_dir,
             ): tag

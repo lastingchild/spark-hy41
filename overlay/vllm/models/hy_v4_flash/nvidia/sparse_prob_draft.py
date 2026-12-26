@@ -633,8 +633,8 @@ def rejection_sample_sparse_hy41(
         APPLY_TEMP=apply_temperature,
     )
 
-    sampled = draft_sampled.new_empty(
-        (num_reqs, num_speculative_steps + 1), dtype=torch.int64
+    sampled = draft_sampled.new_full(
+        (num_reqs, num_speculative_steps + 1), -1, dtype=torch.int64
     )
     num_sampled = sampled.new_empty((num_reqs,), dtype=torch.int32)
     target_rejected_lse = target_logits.new_empty((num_reqs,), dtype=torch.float32)

@@ -512,8 +512,13 @@ class DFly21GatedMLAAttention(nn.Module):
         )
 
         # 3. Concatenate frozen target context latents [B, K_ctx, 576] + draft block latents [B, S, 576]
+        ctx_cast = (
+            ctx_ckv_kpe
+            if ctx_ckv_kpe.dtype == blk_ckv.dtype
+            else ctx_ckv_kpe.to(blk_ckv.dtype)
+        )
         ctx_ckv, ctx_kpe = torch.split(
-            ctx_ckv_kpe.to(blk_ckv.dtype), [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1
+            ctx_cast, [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1
         )
         all_ckv = torch.cat((ctx_ckv, blk_ckv), dim=1)  # [B, K_ctx + S, 512]
         all_kpe = torch.cat((ctx_kpe, blk_kpe), dim=1)  # [B, K_ctx + S, 64]
@@ -754,8 +759,8 @@ class TrainableDFly21Model(nn.Module):
                 persistent=False,
             )
         else:
-            self.frozen_embed_weight = None
-            self.frozen_lm_head_local = None
+            self.register_buffer("frozen_embed_weight", None, persistent=False)
+            self.register_buffer("frozen_lm_head_local", None, persistent=False)
 
     def bind_frozen_target_heads(
         self,
@@ -1316,7 +1321,9 @@ class DFly21AcceptanceLoss(nn.Module):
                 self.tp_group,
                 self.tp_size,
             ).clamp_min(eps)
-            lse_s_sub = s_lse + torch.log(s_exp_sum)
+            lse_s_sub = tp_copy_to_parallel(
+                s_lse + torch.log(s_exp_sum), self.tp_group, self.tp_size
+            )
 
             t_logp_k = (t_sel - lse_t_sub) * m_f
             s_logp_k = (s_sel - lse_s_sub) * m_f
@@ -1478,6 +1485,15 @@ def load_dfly21_from_checkpoint(
                 if candidate in present:
                     shard_to_keys[single_file].append((skey, candidate))
                     break
+        if load_frozen_heads:
+            for logical, cands in (
+                ("__embed__", ("model.embed_tokens.weight", "language_model.model.embed_tokens.weight")),
+                ("__lm_head__", ("lm_head.weight", "language_model.lm_head.weight", "model.embed_tokens.weight")),
+            ):
+                for c in cands:
+                    if c in present:
+                        shard_to_keys[single_file].append((logical, c))
+                        break
     else:
         raise FileNotFoundError(f"No safetensors index or model.safetensors in {checkpoint_dir}")
 
@@ -1645,7 +1661,9 @@ def build_anchor_batch_tensors(
     pos_grid = a_t.unsqueeze(1) + slot_offs  # [Nb, 7]
 
     anchor_tokens = token_ids[a_t]  # [Nb]
-    prev_target_hidden = target_prenorm[a_t - 1]  # [Nb, H]
+    # Live Hy4.1-flash serving (`HYV4FlashModel.forward` -> `get_drafter_hidden_states`) feeds
+    # post-`self.norm` hidden states into `mtp_fusion`, NOT pre-norm.
+    prev_target_hidden = target_postnorm[a_t - 1]  # [Nb, H]
     teacher_prev_ids = token_ids[pos_grid]  # [Nb, 7] ([x_a, ..., x_{a+6}])
     teacher_post_h = target_postnorm[pos_grid]  # [Nb, 7, H]
 
@@ -1700,9 +1718,54 @@ class VllmTP2TargetFeatureExtractor:
         rank = dist.get_rank() if dist.is_initialized() else 0
         local_rank = int(os.environ.get("LOCAL_RANK", "0"))
 
+        extra_engine_kwargs: dict[str, Any] = {}
+        if os.environ.get("SPARK_HY41_CPT_TARGET_FP8", "1").strip() not in ("0", "false", "False"):
+            import inspect
+
+            sig_params = inspect.signature(EngineArgs).parameters
+            has_varkw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values()
+            )
+            if (
+                has_varkw
+                or "quantization_config" in sig_params
+                or hasattr(EngineArgs, "quantization_config")
+            ):
+                extra_engine_kwargs["quantization_config"] = {
+                    "targets": {
+                        "language_model.model.layers.*.self_attn.fused_qkv_a_proj": "fp8_per_channel",
+                        "language_model.model.layers.*.self_attn.q_b_proj": "fp8_per_channel",
+                        "language_model.model.layers.*.self_attn.linear_gate": "fp8_per_channel",
+                        "language_model.model.layers.*.self_attn.o_proj": "fp8_per_channel",
+                        "language_model.model.layers.0.mlp.gate_up_proj": "fp8_per_channel",
+                        "language_model.model.layers.0.mlp.down_proj": "fp8_per_channel",
+                        "language_model.model.layers.*.mlp.routed_expert_down_proj": "fp8_per_channel",
+                        "language_model.model.layers.*.mlp.routed_expert_up_proj": "fp8_per_channel",
+                        "language_model.model.layers.*.mlp.shared_experts.gate_up_proj": "fp8_per_channel",
+                        "language_model.model.layers.*.mlp.shared_experts.down_proj": "fp8_per_channel",
+                    }
+                }
+            elif rank == 0:
+                print(
+                    "[WARN] SPARK_HY41_CPT_TARGET_FP8=1 requested, but EngineArgs does not "
+                    "accept quantization_config; falling back to checkpoint default dtype.",
+                    flush=True,
+                )
+            if (
+                has_varkw
+                or "kernel_config" in sig_params
+                or hasattr(EngineArgs, "kernel_config")
+            ):
+                extra_engine_kwargs["kernel_config"] = {
+                    "linear_backend_per_quant": {"fp8_w8a8": "humming"}
+                }
+
         engine_args = EngineArgs(
             model=model_path,
             tensor_parallel_size=tp_size,
+            nnodes=tp_size,
+            distributed_executor_backend="external_launcher",
+            gpu_memory_utilization=0.75,
             kv_cache_dtype="fp8_ds_mla",
             max_model_len=max_seq_len + 128,
             max_num_seqs=1,
@@ -1710,8 +1773,12 @@ class VllmTP2TargetFeatureExtractor:
             enforce_eager=True,
             trust_remote_code=True,
             kv_cache_memory_bytes=kv_cache_memory_bytes,
+            **extra_engine_kwargs,
         )
+        from vllm.config import set_current_vllm_config
+
         vllm_config = engine_args.create_engine_config()
+        self._vllm_config = vllm_config
         self.worker = Worker(
             vllm_config=vllm_config,
             local_rank=local_rank,
@@ -1719,9 +1786,36 @@ class VllmTP2TargetFeatureExtractor:
             distributed_init_method="env://",
             is_driver_worker=(rank == 0),
         )
-        self.worker.init_device()
-        self.worker.load_model()
-        self.worker.initialize_from_config(self.worker.determine_available_memory())
+        with set_current_vllm_config(vllm_config):
+            # Work around vLLM parallel_state.py:2119 UnboundLocalError (`parallel_config`) when
+            # torch.distributed is already initialized by torchrun and nnodes_within_dp > 1.
+            _saved_nnodes = vllm_config.parallel_config.nnodes
+            vllm_config.parallel_config.nnodes = 1
+            self.worker.init_device()
+            vllm_config.parallel_config.nnodes = _saved_nnodes
+            self.worker.load_model()
+            from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
+            from vllm.v1.core.kv_cache_planning import (
+                get_global_kv_cache_groups,
+                plan_kv_cache,
+            )
+
+            kv_cache_spec = self.worker.get_kv_cache_layer_configs()
+            layout = resolve_kv_cache_layout(
+                vllm_config,
+                [self.worker.get_supported_kv_cache_layouts()],
+                list(kv_cache_spec.values()),
+            )
+            global_groups = get_global_kv_cache_groups(vllm_config, [kv_cache_spec])
+            vllm_config.adjust_dcp_kv_cache_interleave_size(global_groups)
+            self.worker.set_kv_cache_layout(
+                layout.name, vllm_config.parallel_config.cp_kv_cache_interleave_size
+            )
+            avail_mem = self.worker.determine_available_memory()
+            _, worker_configs = plan_kv_cache(
+                vllm_config, [kv_cache_spec], [avail_mem], global_groups
+            )
+            self.worker.initialize_from_config(worker_configs[0])
 
         runner = self.worker.model_runner
         root_model = runner.model
@@ -1733,6 +1827,7 @@ class VllmTP2TargetFeatureExtractor:
         self._captured_attn_in: dict[int, torch.Tensor] = {}
         self._captured_phys_topk: dict[int, torch.Tensor] = {}
         self._hooks: list[Any] = []
+        self._step_counter: int = 0
         self._install_hooks()
 
     def _install_hooks(self) -> None:
@@ -1748,6 +1843,24 @@ class VllmTP2TargetFeatureExtractor:
             self._captured_postnorm = post.detach()
 
         self._hooks.append(norm_mod.register_forward_hook(_norm_hook))
+
+        # On NVIDIA SM121, `HYV4FlashModel.forward` calls `self.hc_head.fused_post(*carry, self.norm)`
+        # which bypasses `self.norm.__call__`. Wrap `fused_post` to capture exact pre-norm & post-norm.
+        hc_head = getattr(self.inner_model, "hc_head", None)
+        if hc_head is not None and hasattr(hc_head, "fused_post"):
+            last_mlp_hc = self.inner_model.layers[-1].hc_mlp_layer
+
+            def _wrapped_fused_post(*fp_args: Any) -> Any:
+                carry_args, norm_m = fp_args[:-1], fp_args[-1]
+                h_post = last_mlp_hc.post(*carry_args)
+                prenorm = hc_head(h_post)
+                self._captured_prenorm = prenorm.detach()
+                postnorm = norm_m(prenorm)
+                post_t = postnorm[0] if isinstance(postnorm, tuple) else postnorm
+                self._captured_postnorm = post_t.detach()
+                return postnorm
+
+            hc_head.fused_post = _wrapped_fused_post
 
         for t_layer_id in self.dfly_cfg.target_kv_layers:
             attn_mod = self.inner_model.layers[t_layer_id].self_attn
@@ -1768,7 +1881,8 @@ class VllmTP2TargetFeatureExtractor:
                 def _post(m: Any, _args: tuple[Any, ...], _out: Any) -> None:
                     buf = getattr(m, "topk_indices_buffer", None)
                     if isinstance(buf, torch.Tensor):
-                        self._captured_phys_topk[lid] = buf.detach()
+                        # Clone immediately: all 42 layers share one `topk_indices_buffer`.
+                        self._captured_phys_topk[lid] = buf.detach().clone()
 
                 return _post
 
@@ -1791,14 +1905,64 @@ class VllmTP2TargetFeatureExtractor:
         self._captured_attn_in.clear()
         self._captured_phys_topk.clear()
 
-        # Direct eager model forward (`set_forward_context` with empty prefill or runner helper)
-        from vllm.forward_context import set_forward_context
+        # Run a REAL single-request prefill via vLLM V1 `worker.execute_model` so all 42 layers
+        # build real attention metadata (SWA + Sparse MLA + Indexer) instead of dummy profile mode.
+        from vllm.config import set_current_vllm_config
+        from vllm.sampling_params import SamplingParams
+        from vllm.v1.core.sched.output import NewRequestData, SchedulerOutput
+        from vllm.v1.worker.gpu.warmup import (
+            _WarmupBlockIds,
+            _run_step,
+            _warmup_block_counter,
+        )
 
-        vcfg = self.worker.vllm_config
-        with set_forward_context(None, vcfg):
-            _ = self.lang_model(input_ids=token_ids_1d, positions=positions)
+        runner = self.worker.model_runner
+        kv_groups = runner.kv_cache_config.kv_cache_groups
+        block_counter = _warmup_block_counter(runner)
+        block_counts = [block_counter(seq_len, g) for g in kv_groups]
+        blocks = _WarmupBlockIds(runner)
+        blocks.ensure(1, block_counts)
+        tok_list = [int(x) for x in token_ids_1d.tolist()]
+        req_id = f"cpt_{self._step_counter}"
+        self._step_counter += 1
+        packed_blocks = blocks.alloc(block_counts)
+        sp = SamplingParams(max_tokens=1, temperature=0.0)
+        sched_out = SchedulerOutput.make_empty()
+        sched_out.scheduled_new_reqs = [
+            NewRequestData(
+                req_id=req_id,
+                prompt_token_ids=tok_list,
+                mm_features=[],
+                sampling_params=sp,
+                pooling_params=None,
+                packed_block_ids=packed_blocks,
+                num_computed_tokens=0,
+                lora_request=None,
+                prefill_token_ids=tok_list,
+            )
+        ]
+        sched_out.num_scheduled_tokens = {req_id: seq_len}
+        sched_out.total_num_scheduled_tokens = seq_len
 
-        assert self._captured_prenorm is not None and self._captured_postnorm is not None
+        cleanup_out = SchedulerOutput.make_empty()
+        cleanup_out.finished_req_ids = {req_id}
+
+        with set_current_vllm_config(self._vllm_config):
+            _run_step(self.worker.execute_model, self.worker.sample_tokens, sched_out)
+
+        cap_prenorm = self._captured_prenorm
+        cap_postnorm = self._captured_postnorm
+        cap_attn_in = dict(self._captured_attn_in)
+        cap_phys_topk = dict(self._captured_phys_topk)
+
+        with set_current_vllm_config(self._vllm_config):
+            _run_step(self.worker.execute_model, None, cleanup_out)
+
+        assert cap_prenorm is not None and cap_postnorm is not None
+        self._captured_prenorm = cap_prenorm
+        self._captured_postnorm = cap_postnorm
+        self._captured_attn_in = cap_attn_in
+        self._captured_phys_topk = cap_phys_topk
         cos_seq, sin_seq = self.rotary(positions.unsqueeze(0), self.device)  # [1, L, 64]
 
         paired_ckv_kpe: list[torch.Tensor] = []
@@ -1813,6 +1977,20 @@ class VllmTP2TargetFeatureExtractor:
             cnt = min(pos_i + 1, k_top)
             start_p = pos_i + 1 - cnt
             dense_idx[pos_i, :cnt] = torch.arange(start_p, pos_i + 1, dtype=torch.int32, device=self.device)
+
+        # Map physical KV slot -> logical token position for contiguous blocks [b0, b0+1, ...]
+        sparse_slot_base = 0
+        for g_idx, grp in enumerate(kv_groups):
+            if g_idx < len(packed_blocks) and len(packed_blocks[g_idx]) > 0:
+                specs = getattr(grp, "kv_cache_specs", None)
+                first_spec = (
+                    next(iter(specs.values()), None)
+                    if isinstance(specs, dict)
+                    else (specs[0] if specs else None)
+                )
+                if grp.block_size >= 64 and getattr(first_spec, "sliding_window", None) is None:
+                    sparse_slot_base = int(packed_blocks[g_idx][0]) * int(grp.block_size)
+                    break
 
         for lid in self.dfly_cfg.target_kv_layers:
             attn_mod = self.inner_model.layers[lid].self_attn
@@ -1830,15 +2008,27 @@ class VllmTP2TargetFeatureExtractor:
 
             # Use indexer scores if available when seq_len > k_top, else exact causal dense_idx
             idx_buf = self._captured_phys_topk.get(lid)
+            used_indexer = False
             if (
                 seq_len > k_top
                 and isinstance(idx_buf, torch.Tensor)
                 and idx_buf.shape[0] >= seq_len
-                and int((idx_buf[:seq_len] >= 0).sum().item()) > 0
-                and int(idx_buf[:seq_len].max().item()) < seq_len
             ):
-                paired_topk_idx.append(idx_buf[:seq_len, :k_top].to(torch.int32).clone())
-            else:
+                raw_idx = idx_buf[:seq_len, :k_top].to(torch.int32)
+                valid = raw_idx >= 0
+                if bool(valid.any().item()):
+                    max_v = int(raw_idx[valid].max().item())
+                    if max_v < seq_len:
+                        paired_topk_idx.append(raw_idx.clone())
+                        used_indexer = True
+                    elif sparse_slot_base > 0 and max_v < sparse_slot_base + seq_len:
+                        logical_idx = torch.where(
+                            valid, raw_idx - sparse_slot_base, torch.full_like(raw_idx, -1)
+                        )
+                        if int(logical_idx[valid].min().item()) >= 0:
+                            paired_topk_idx.append(logical_idx)
+                            used_indexer = True
+            if not used_indexer:
                 paired_topk_idx.append(dense_idx.clone())
 
         return {

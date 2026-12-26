@@ -40,6 +40,10 @@ SPARK_HY41_DFLY_OVERRIDE_STRICT="${SPARK_HY41_DFLY_OVERRIDE_STRICT:-1}"
 MODEL="${MODEL:-$HOME/models/Xylolabs-Hy4.1-flash-NVFP4}"
 CACHE_DIR="${CACHE_DIR:-$HOME/.cache/spark-hy41-jit}"
 NAME="${CONTAINER_NAME:-hy41-tp2}"
+MODEL="${MODEL/#\~/$HOME}"
+CACHE_DIR="${CACHE_DIR/#\~/$HOME}"
+WEIGHTLESS_STEER_PATH="${WEIGHTLESS_STEER_PATH/#\~/$HOME}"
+DFLY_OVERRIDE_PATH="${DFLY_OVERRIDE_PATH/#\~/$HOME}"
 
 _QCFG_PTPC_DEFAULT='{"targets":{"language_model.model.layers.*.self_attn.fused_qkv_a_proj":"fp8_per_channel","language_model.model.layers.*.self_attn.q_b_proj":"fp8_per_channel","language_model.model.layers.*.self_attn.linear_gate":"fp8_per_channel","language_model.model.layers.*.self_attn.o_proj":"fp8_per_channel","language_model.model.layers.0.mlp.gate_up_proj":"fp8_per_channel","language_model.model.layers.0.mlp.down_proj":"fp8_per_channel","language_model.model.layers.*.mlp.routed_expert_down_proj":"fp8_per_channel","language_model.model.layers.*.mlp.routed_expert_up_proj":"fp8_per_channel","language_model.model.layers.*.mlp.shared_experts.gate_up_proj":"fp8_per_channel","language_model.model.layers.*.mlp.shared_experts.down_proj":"fp8_per_channel"}}'
 _KCFG_HUMMING_DEFAULT='{"linear_backend_per_quant":{"fp8_w8a8":"humming"}}'
@@ -173,6 +177,7 @@ SPARK_HY41_PREFILL_SP="${SPARK_HY41_PREFILL_SP:-$_DEF_PREFILL_SP}"
 SPARK_HY41_PREFILL_SP_MIN_M="${SPARK_HY41_PREFILL_SP_MIN_M:-512}"
 SPARK_HY41_SWA_SP_FULL_HEADS="${SPARK_HY41_SWA_SP_FULL_HEADS:-$_DEF_SWA_SP_FULL_HEADS}"
 SPARK_HY41_SPARSE_SP_FULL_HEADS="${SPARK_HY41_SPARSE_SP_FULL_HEADS:-$_DEF_SPARSE_SP_FULL_HEADS}"
+SPARK_HY41_SPARSE_SP_QUARTER_MIN_M="${SPARK_HY41_SPARSE_SP_QUARTER_MIN_M:-512}"
 SPARK_HY41_MOE_SP_LOCAL_LATENT="${SPARK_HY41_MOE_SP_LOCAL_LATENT:-$_DEF_MOE_SP_LOCAL_LATENT}"
 SPARK_HY41_MOE_SP_FULL_SHARED="${SPARK_HY41_MOE_SP_FULL_SHARED:-1}"
 SPARK_HY41_ASYNC_DIRECT_MESH_RS="${SPARK_HY41_ASYNC_DIRECT_MESH_RS:-$_DEF_ASYNC_DIRECT_MESH_RS}"
@@ -239,7 +244,7 @@ MEMGUARD_STEADY_INTERVAL="${MEMGUARD_STEADY_INTERVAL:-2}"
 MEMGUARD_WARN_GIB="${MEMGUARD_WARN_GIB:-0}"
 WAIT_HEALTH_SECONDS="${WAIT_HEALTH_SECONDS:-600}"
 WAIT_HEALTH_POLL_INTERVAL="${WAIT_HEALTH_POLL_INTERVAL:-0.5}"
-# auto: retain hot Python/CUDA .so page cache (~4.5 GiB) when MemAvailable >= DEFRAG_DROP_CACHES_BELOW_GIB (still compacts memory); 1: force drop_caches=3; 0: skip
+# auto: drop page cache when MemFree < DEFRAG_DROP_CACHES_BELOW_GIB (prevents GB10 UMA prefill reclaim stalls) and compact memory; 1: force drop_caches=3; 0: skip
 DEFRAG_BEFORE_START="${DEFRAG_BEFORE_START:-auto}"
 DEFRAG_DROP_CACHES_BELOW_GIB="${DEFRAG_DROP_CACHES_BELOW_GIB:-116}"
 
@@ -270,7 +275,7 @@ VLLM_FLASHINFER_AUTOTUNE_SKIP_OPS="${VLLM_FLASHINFER_AUTOTUNE_SKIP_OPS:-trtllm_f
 # Note: Do NOT set max_split_size_mb in PYTORCH_CUDA_ALLOC_CONF on GB10 UMA; forbidding >=256 MiB block splits balloons CUDACachingAllocator across size regimes.
 PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-garbage_collection_threshold:0.80}"
 KV_CACHE_MAX_BYTES="${KV_CACHE_MAX_BYTES:-16642998272}"   # 15.50 GiB (~1.91M tokens = 1.82x 1M context, 0-swap post-128K MemAvailable >=9.5 GiB)
-HY41_NON_KV_RSS_GIB="${HY41_NON_KV_RSS_GIB:-89.6}"
+HY41_NON_KV_RSS_GIB="${HY41_NON_KV_RSS_GIB:-90.0}"
 MIN_STEADY_HEADROOM_GIB="${MIN_STEADY_HEADROOM_GIB:-7.2}"
 COLD_JIT_KV_RESERVE_BYTES="${COLD_JIT_KV_RESERVE_BYTES:-536870912}" # 0.50 GiB cold TileLang JIT margin
 GPU_MEM_UTIL="${GPU_MEM_UTIL:-0.89}"
@@ -356,6 +361,7 @@ env_args=(
   -e "SPARK_HY41_PREFILL_SP_MIN_M=${SPARK_HY41_PREFILL_SP_MIN_M}"
   -e "SPARK_HY41_SWA_SP_FULL_HEADS=${SPARK_HY41_SWA_SP_FULL_HEADS}"
   -e "SPARK_HY41_SPARSE_SP_FULL_HEADS=${SPARK_HY41_SPARSE_SP_FULL_HEADS}"
+  -e "SPARK_HY41_SPARSE_SP_QUARTER_MIN_M=${SPARK_HY41_SPARSE_SP_QUARTER_MIN_M}"
   -e "SPARK_HY41_MOE_SP_LOCAL_LATENT=${SPARK_HY41_MOE_SP_LOCAL_LATENT}"
   -e "SPARK_HY41_MOE_SP_FULL_SHARED=${SPARK_HY41_MOE_SP_FULL_SHARED}"
   -e "SPARK_HY41_ASYNC_DIRECT_MESH_RS=${SPARK_HY41_ASYNC_DIRECT_MESH_RS}"
@@ -637,10 +643,17 @@ case "${1:-}" in
 
     eff_cap_bytes="$KV_CACHE_MAX_BYTES"
     if [ "$eff_cap_bytes" -gt 0 ] && [ "$COLD_JIT_KV_RESERVE_BYTES" -gt 0 ]; then
-      warm_cubins="$(ssh "$HEAD" "find \"$CACHE_DIR\" -name '*.cubin' 2>/dev/null | head -n 4 | wc -l" || echo 0)"
+      head_cubins="$(ssh -o LogLevel=ERROR "$HEAD" "find \"$CACHE_DIR\" -name '*.cubin' 2>/dev/null | head -n 4 | grep -c '\\.cubin\$' || true" 2>/dev/null || echo 0)"
+      worker_cubins="$(ssh -o LogLevel=ERROR "$WORKER" "find \"$CACHE_DIR\" -name '*.cubin' 2>/dev/null | head -n 4 | grep -c '\\.cubin\$' || true" 2>/dev/null || echo 0)"
+      head_cubins="${head_cubins##*$'\n'}"
+      worker_cubins="${worker_cubins##*$'\n'}"
+      [[ "$head_cubins" =~ ^[0-9]+$ ]] || head_cubins=0
+      [[ "$worker_cubins" =~ ^[0-9]+$ ]] || worker_cubins=0
+      warm_cubins=$(( head_cubins < worker_cubins ? head_cubins : worker_cubins ))
       if [ "${warm_cubins:-0}" -lt 4 ] && [ "$eff_cap_bytes" -gt "$COLD_JIT_KV_RESERVE_BYTES" ]; then
         eff_cap_bytes=$((eff_cap_bytes - COLD_JIT_KV_RESERVE_BYTES))
-        echo "INFO: cold TileLang cache (<4 cubins) -> reserving 1.50 GiB JIT headroom (eff_cap_bytes=${eff_cap_bytes})" >&2
+        reserve_gib="$(awk -v b="$COLD_JIT_KV_RESERVE_BYTES" 'BEGIN { printf "%.2f", b / 1073741824.0 }')"
+        echo "INFO: cold TileLang cache (<4 cubins on HEAD/WORKER) -> reserving ${reserve_gib} GiB JIT headroom (eff_cap_bytes=${eff_cap_bytes})" >&2
       fi
     fi
 

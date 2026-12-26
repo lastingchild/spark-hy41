@@ -290,6 +290,52 @@ def test_bottleneck2_complementary_quarter_split_and_snapshots() -> None:
         assert torch.equal(snap_r0[:64], expected_snap)
         assert torch.equal(snap_r1[:64], expected_snap)
 
+        # 3b. Verify width-mismatch resilience (topk_w=36 > snap_w=32 and topk_w=28 < snap_w=32)
+        wide_r0 = torch.cat([r0_topk, torch.full((m_half, 4), 777, dtype=torch.int32)], dim=1)
+        wide_r1 = torch.cat([r1_topk, torch.full((m_half, 4), 777, dtype=torch.int32)], dim=1)
+        snap_w32 = torch.full((snap_cap, topk_w), -9, dtype=torch.int32)
+        sim_ag_w32 = torch.cat(
+            [
+                wide_r0[:, :topk_w].contiguous().index_select(0, idx_r0).view(torch.bfloat16),
+                wide_r1[:, :topk_w].contiguous().index_select(0, idx_r1).view(torch.bfloat16),
+            ],
+            dim=0,
+        )
+        with patch.object(ops, "sp_allgather_bf16", return_value=sim_ag_w32):
+            ops._sync_long_seq_topk_snapshot_sp(
+                SimpleNamespace(topk_snapshot=snap_w32),
+                wide_r0,
+                qsl,
+                num_reqs,
+                full_m,
+                m_half,
+                rank=0,
+            )
+        assert torch.equal(snap_w32[:64], expected_snap)
+
+        narrow_r0 = r0_topk[:, :28].contiguous()
+        narrow_r1 = r1_topk[:, :28].contiguous()
+        snap_pad = torch.full((snap_cap, topk_w), 999, dtype=torch.int32)
+        sim_ag_n28 = torch.cat(
+            [
+                narrow_r0.index_select(0, idx_r0).view(torch.bfloat16),
+                narrow_r1.index_select(0, idx_r1).view(torch.bfloat16),
+            ],
+            dim=0,
+        )
+        with patch.object(ops, "sp_allgather_bf16", return_value=sim_ag_n28):
+            ops._sync_long_seq_topk_snapshot_sp(
+                SimpleNamespace(topk_snapshot=snap_pad),
+                narrow_r0,
+                qsl,
+                num_reqs,
+                full_m,
+                m_half,
+                rank=0,
+            )
+        assert torch.equal(snap_pad[:64, :28], expected_snap[:, :28])
+        assert (snap_pad[:64, 28:] == -1).all()
+
     # 4. Short-sequence analytical topk_snapshot (seq <= 2048)
     logical = torch.arange(600, dtype=torch.int64)
     live = torch.ones(600, dtype=torch.bool)
@@ -340,6 +386,9 @@ def test_bottleneck3_moe_sfa_preload_and_smem_budget() -> None:
     w4a8_body = m_w4a8.group(0)
     assert "smSFA_all[64][K_OUTER]" in w4a8_body
     assert "smSFA[" not in w4a8_body, "Residual synchronous smSFA[stg] found in W4A8!"
+    assert "const int bt = static_cast<int>(blockIdx.x);" in w4a4_body
+    assert "const int bt = static_cast<int>(blockIdx.x);" in w4a8_body
+    assert "dim3(static_cast<unsigned int>(max_tiles), 12u)" in cu_text
 
     # Verify SM121 2-CTA/SM static shared memory budget (<= 99 KiB / 2 = 50,688 B per CTA)
     sm121_2cta_limit = (99 * 1024) // 2
@@ -447,6 +496,11 @@ def test_bottleneck4_prefill_warmup_and_av_cache_key() -> None:
             dummy_calls.append(kwargs)
 
     mr = DummyRunner()
+    with patch.dict(os.environ, {"SPARK_HY41_PREFILL_WARMUP": "0"}, clear=False):
+        assert sa.maybe_warmup_prefill_kernels_hy41(mr) is False
+        assert not getattr(mr, "_hy41_prefill_warmed", False), (
+            "Disabled warmup must not poison _hy41_prefill_warmed"
+        )
     with (
         patch.dict(
             os.environ,
@@ -469,6 +523,15 @@ def test_bottleneck4_prefill_warmup_and_av_cache_key() -> None:
             dummy_calls[1]["num_tokens"] == 2560
             and dummy_calls[1]["context_len"] == 2560
             and dummy_calls[1]["randomize_inputs"] is True
+        )
+
+        # At max_model_len=4096, eff_ctx must stay > 2048 so 5B long-seq is warmed
+        dummy_calls.clear()
+        mr_4k = DummyRunner()
+        mr_4k.max_model_len = 4096
+        assert sa.maybe_warmup_prefill_kernels_hy41(mr_4k) is True
+        assert dummy_calls[-1]["context_len"] >= 2049, (
+            f"Expected eff_ctx >= 2049 at max_model_len=4096, got {dummy_calls[-1]}"
         )
 
     # Verify AV cache key invalidates when Sparse SP, Subchunk M, or DFly sidecar changes
@@ -518,12 +581,47 @@ def test_bottleneck4_prefill_warmup_and_av_cache_key() -> None:
     )
 
 
+def test_wave14_static_invariants() -> None:
+    hooks_text = (REPO_ROOT / "patches" / "apply_hy41_hooks.py").read_text(encoding="utf-8")
+    ops_text = (
+        REPO_ROOT / "overlay" / "vllm" / "models" / "hy_v4_flash" / "nvidia" / "sm121_ops.py"
+    ).read_text(encoding="utf-8")
+
+    # Warmup must run pre-capture in gpu_worker.py, not inside self.kv_connector.reset_capture_state()
+    assert "if maybe_warmup_prefill_kernels_hy41(self.model_runner):" in hooks_text
+    assert "self.kv_connector.reset_capture_state()" not in hooks_text
+
+    # Slab compaction must plan sp_uk32/sp_uv32 and deduplicate shared modules (_hy41_slab_packed)
+    assert 'elif stag in ("sp_uk32", "sp_uv32"):' in ops_text
+    assert "_hy41_slab_packed" in ops_text
+    assert "rope_pos.ndim == 1" in ops_text
+    assert "chunk_rows = max(8, ((64 * 1024 * 1024) // max(row_bytes, 2)) & ~7)" in ops_text
+
+    glp_text = (
+        REPO_ROOT / "overlay" / "vllm" / "models" / "hy_v4_flash" / "glp.py"
+    ).read_text(encoding="utf-8")
+    assert "tp_grp.broadcast_object(slot, src=0)" in glp_text
+
+    spd_text = (
+        REPO_ROOT
+        / "overlay"
+        / "vllm"
+        / "models"
+        / "hy_v4_flash"
+        / "nvidia"
+        / "sparse_prob_draft.py"
+    ).read_text(encoding="utf-8")
+    assert "accepted = target_logprob > (tl.log(u) + draft_logprob)" in spd_text
+    print("[PASS] Wave 14 static hook, 2D M-RoPE, RoCE 16B chunking, GLP lockstep, and slab-compaction invariants")
+
+
 def main() -> None:
     test_bottleneck1_subchunk_1024_bit_exact()
     test_bottleneck2_complementary_quarter_split_and_snapshots()
     test_bottleneck3_moe_sfa_preload_and_smem_budget()
     test_bottleneck4_prefill_warmup_and_av_cache_key()
-    print("ALL WAVE 14 PREFILL TESTS PASSED (4/4).")
+    test_wave14_static_invariants()
+    print("ALL WAVE 14 PREFILL TESTS PASSED (5/5).")
 
 
 if __name__ == "__main__":

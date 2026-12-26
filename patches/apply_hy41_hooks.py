@@ -249,6 +249,58 @@ def patch_entrypoints(vllm_root: Path) -> None:
         "        model_name = self._served_model_name(request, lora_request)",
     )
 
+    # 4. OpenAIServingResponses & ServingTokenization (fail-safe when present in rootfs)
+    p_resp = vllm_root / "entrypoints" / "openai" / "responses" / "serving.py"
+    if p_resp.is_file():
+        r_txt = p_resp.read_text(encoding="utf-8")
+        if "serves_steered_model = True" not in r_txt:
+            t_cls = "class OpenAIServingResponses("
+            t_mn = "        lora_request = self._maybe_get_adapters(request)\n        model_name = self.models.model_name(lora_request)"
+            t_sp = (
+                "            sampling_params = request.to_sampling_params(\n"
+                "                default_max_tokens, self.default_sampling_params\n"
+                "            )\n"
+            )
+            if t_cls in r_txt and t_mn in r_txt and t_sp in r_txt:
+                idx_nl = r_txt.find("\n", r_txt.find(t_cls))
+                if idx_nl != -1:
+                    r_txt = (
+                        r_txt[: idx_nl + 1]
+                        + "    serves_steered_model = True\n"
+                        + r_txt[idx_nl + 1 :]
+                    )
+                    r_txt = r_txt.replace(
+                        t_mn,
+                        "        lora_request = self._maybe_get_adapters(request)\n"
+                        "        model_name = self._served_model_name(request, lora_request)",
+                        1,
+                    )
+                    r_txt = r_txt.replace(
+                        t_sp,
+                        "            sampling_params = request.to_sampling_params(\n"
+                        "                default_max_tokens, self._default_sampling_params_for(request)\n"
+                        "            )\n"
+                        "            self._mark_steering(request, sampling_params)\n",
+                        1,
+                    )
+                    p_resp.write_text(r_txt, encoding="utf-8")
+                    print(f"[ok] patched: {p_resp}")
+
+    p_tok = vllm_root / "entrypoints" / "serve" / "tokenize" / "serving.py"
+    if p_tok.is_file():
+        t_txt = p_tok.read_text(encoding="utf-8")
+        if (
+            "serves_steered_model = True" not in t_txt
+            and "class ServingTokenization(BaseServing):\n" in t_txt
+        ):
+            t_txt = t_txt.replace(
+                "class ServingTokenization(BaseServing):\n",
+                "class ServingTokenization(BaseServing):\n    serves_steered_model = True\n",
+                1,
+            )
+            p_tok.write_text(t_txt, encoding="utf-8")
+            print(f"[ok] patched: {p_tok}")
+
 
 def patch_cuda_communicator(vllm_root: Path) -> None:
     p = vllm_root / "distributed" / "device_communicators" / "cuda_communicator.py"
@@ -644,6 +696,12 @@ def patch_uma_and_cpu_affinity(vllm_root: Path) -> None:
         "            # A workspace resize after capture frees what the graphs point at.\n"
         "            warmup_kernels(self.model_runner, self.execute_model, self.sample_tokens)\n"
         "            gc.collect()\n"
+        "            torch.accelerator.empty_cache()\n"
+        "        from vllm.models.hy_v4_flash.nvidia.startup_accel import (\n"
+        "            maybe_warmup_prefill_kernels_hy41,\n"
+        "        )\n"
+        "        if maybe_warmup_prefill_kernels_hy41(self.model_runner):\n"
+        "            gc.collect()\n"
         "            torch.accelerator.empty_cache()",
     )
     _patch_once(
@@ -833,19 +891,25 @@ def patch_dfly(vllm_root: Path) -> None:
         "def _refresh_dfly_mla_views_if_needed(model: nn.Module) -> None:\n"
         "    for _n, mod in model.named_modules():\n"
         "        kv_b = getattr(mod, 'kv_b_proj', None)\n"
-        "        w_uk_t = getattr(mod, 'W_UK_T', None)\n"
-        "        w_uv = getattr(mod, 'W_UV', None)\n"
-        "        if kv_b is None or w_uk_t is None or w_uv is None:\n"
+        "        if kv_b is None:\n"
         "            continue\n"
         "        w = getattr(kv_b, 'weight', None)\n"
         "        if w is None or w.ndim != 2:\n"
         "            continue\n"
-        "        nh, nope_d, kv_r = int(w_uk_t.shape[0]), int(w_uk_t.shape[1]), int(w_uk_t.shape[2])\n"
-        "        v_d = int(w_uv.shape[2])\n"
-        "        if tuple(w.shape) == (nh * (nope_d + v_d), kv_r):\n"
-        "            wv = w.view(nh, nope_d + v_d, kv_r)\n"
-        "            w_uk_t.data.copy_(wv[:, :nope_d, :].contiguous().to(w_uk_t.dtype))\n"
-        "            w_uv.data.copy_(wv[:, nope_d:, :].transpose(1, 2).contiguous().to(w_uv.dtype))\n\n\n"
+        "        w_uk_t = getattr(mod, 'W_UK_T', None)\n"
+        "        w_uv = getattr(mod, 'W_UV', None)\n"
+        "        if w_uk_t is not None and w_uv is not None:\n"
+        "            nh, nope_d, kv_r = int(w_uk_t.shape[0]), int(w_uk_t.shape[1]), int(w_uk_t.shape[2])\n"
+        "            v_d = int(w_uv.shape[2])\n"
+        "            if tuple(w.shape) == (nh * (nope_d + v_d), kv_r):\n"
+        "                wv = w.view(nh, nope_d + v_d, kv_r)\n"
+        "                w_uk_t.data.copy_(wv[:, :nope_d, :].contiguous().to(w_uk_t.dtype))\n"
+        "                w_uv.data.copy_(wv[:, nope_d:, :].transpose(1, 2).contiguous().to(w_uv.dtype))\n"
+        "                if getattr(mod, '_hy41_w_uk_fp8', None) is not None:\n"
+        "                    from vllm.models.hy_v4_flash.nvidia.sm121_ops import maybe_quantize_mla_bmm_fp8\n"
+        "                    mod._hy41_w_uk_fp8 = None\n"
+        "                    mod._hy41_w_uv_fp8 = None\n"
+        "                    maybe_quantize_mla_bmm_fp8(mod)\n\n\n"
         "def _apply_dfly_weights_override(\n"
         "    dfly_causal_lm: nn.Module,\n"
         "    override_path: str,\n"
@@ -863,7 +927,8 @@ def patch_dfly(vllm_root: Path) -> None:
         "            f'SPARK_HY41_DFLY_WEIGHTS_OVERRIDE file not found: {override_path!r}'\n"
         "        )\n"
         "    inner = getattr(dfly_causal_lm, 'model', dfly_causal_lm)\n"
-        "    params_dict = dict(inner.named_parameters())\n"
+        "    params_dict: dict[str, Any] = dict(inner.named_buffers())\n"
+        "    params_dict.update(dict(inner.named_parameters()))\n"
         "    updated_params: set[str] = set()\n"
         "    unmatched_keys: list[str] = []\n"
         "    loaded_tensors = 0\n"
@@ -997,7 +1062,12 @@ def patch_dfly(vllm_root: Path) -> None:
         "            _strict_ov = os.environ.get('SPARK_HY41_DFLY_OVERRIDE_STRICT', '1').strip() != '0'\n"
         "            _ov_loaded = _apply_dfly_weights_override(self, _override_path, strict=_strict_ov)\n"
         "            if isinstance(loaded, set):\n"
-        "                loaded = loaded | {k for k in _ov_loaded if not k.startswith('model.')}\n"
+        "                _use_model_pfx = any(x.startswith('model.') for x in loaded)\n"
+        "                loaded = loaded | {\n"
+        "                    (f'model.{k}' if _use_model_pfx else k)\n"
+        "                    for k in _ov_loaded\n"
+        "                    if not k.startswith('model.')\n"
+        "                }\n"
         "        if self.model.quant_config is None and os.environ.get('SPARK_HY41_DFLY_ONLOAD_FP8', '0') == '1':\n"
         "            with set_current_vllm_config(self.model._vllm_config):\n"
         "                _quantize_dfly_linears_onload(self.model)\n"
@@ -2069,6 +2139,11 @@ def patch_hy41_models(vllm_root: Path) -> None:
         "            if self.glp_capture is not None\n"
         "            else -1\n"
         "        )\n"
+        "        cap_row = (\n"
+        "            self.glp_capture.resolve_capture_row(num_toks)\n"
+        "            if (cap_slot >= 0 and self.glp_capture is not None)\n"
+        "            else (num_toks - 1)\n"
+        "        )\n"
         "        cap_vecs: list[torch.Tensor] | None = [] if cap_slot >= 0 else None\n"
         "        is_last_rank = get_pp_group().is_last_rank\n"
         "        use_sp = (\n"
@@ -2144,7 +2219,7 @@ def patch_hy41_models(vllm_root: Path) -> None:
         "                    )\n"
         "                    if cap_vecs is not None and carry is not None:\n"
         "                        flush_pending_roce_oneshot_ihc()\n"
-        "                        cap_vecs.append(_capture_ihc_fold_mean(carry, num_toks - 1))\n"
+        "                        cap_vecs.append(_capture_ihc_fold_mean(carry, cap_row))\n"
         "                    if _glp_steers_mlp and carry is not None:\n"
         "                        flush_pending_roce_oneshot_ihc()\n"
         "                        self.glp.steer_ihc(\n"
@@ -2160,12 +2235,12 @@ def patch_hy41_models(vllm_root: Path) -> None:
         "                    )\n"
         "                    if cap_vecs is not None:\n"
         "                        cap_vecs.append(\n"
-        "                            layer.hc_attn_layer.prepare_input(hidden)[num_toks - 1]\n"
+        "                            layer.hc_attn_layer.prepare_input(hidden)[cap_row]\n"
         "                            .float()\n"
         "                            .mean(dim=0)\n"
         "                        )\n"
         "            if cap_vecs is not None and self.glp_capture is not None:\n"
-        "                self.glp_capture.commit_slot(cap_slot, num_toks, cap_vecs)\n"
+        "                self.glp_capture.commit_slot(cap_slot, cap_row + 1, cap_vecs)\n"
         "            if carry is not None:\n"
         "                output = (\n"
         "                    self.hc_head.fused_post(*carry, self.norm) if is_last_rank else None\n"
@@ -2247,8 +2322,12 @@ def patch_hy41_models(vllm_root: Path) -> None:
         "        hidden_states = self._deferred_reduce(hidden_states, use_ihc_sequence_parallel)\n"
         "        hidden_states = self.hc_mlp_layer.post(hidden_states, residual, post_gates)",
         "        hidden_states = self._deferred_reduce(hidden_states, use_ihc_sequence_parallel)\n"
+        "        _eff_steer_rows = steer_rows\n"
+        "        if glp is not None and use_ihc_sequence_parallel and steer_rows is not None:\n"
+        "            from vllm.models.hy_v4_flash.nvidia.sm121_ops import sp_shard_rows\n"
+        "            _eff_steer_rows = sp_shard_rows(steer_rows, pad_value=0)\n"
         "        if glp is not None:\n"
-        "            glp.steer_attn(self.layer_idx, hidden_states, steer_rows)\n"
+        "            glp.steer_attn(self.layer_idx, hidden_states, _eff_steer_rows)\n"
         "        hidden_states = self.hc_attn_layer.post(hidden_states, residual, post_gates)\n\n"
         "        hidden_states = self.hc_mlp_layer.prepare_input(hidden_states)\n"
         "        hidden_states, post_gates, residual = self.hc_mlp_layer.pre(hidden_states)\n"
@@ -2258,7 +2337,7 @@ def patch_hy41_models(vllm_root: Path) -> None:
         "        hidden_states = self.mlp(hidden_states)\n"
         "        hidden_states = self._deferred_reduce(hidden_states, use_ihc_sequence_parallel)\n"
         "        if glp is not None:\n"
-        "            glp.steer_ihc(self.layer_idx, hidden_states, residual, post_gates, steer_rows)\n"
+        "            glp.steer_ihc(self.layer_idx, hidden_states, residual, post_gates, _eff_steer_rows)\n"
         "        hidden_states = self.hc_mlp_layer.post(hidden_states, residual, post_gates)",
     )
     _patch_once(
@@ -2688,6 +2767,10 @@ def patch_sm121_layer_kernels(vllm_root: Path) -> None:
         "            )\n"
         "            if _ptpc_out is not None:\n"
         "                return _ptpc_out, None\n"
+        "            _w_deq = (\n"
+        "                self._hy41_w_row.to(torch.float32) * self._hy41_ws_row.view(-1, 1)\n"
+        "            ).to(x.dtype)\n"
+        "            return residual.addmm_(x.reshape(-1, x.shape[-1]), _w_deq.t()).view_as(residual), None\n"
         "        _k = getattr(self.quant_method, 'fp8_linear', None)\n"
         "        if (\n"
         "            getattr(_k, 'use_deep_gemm_e8m0', False)\n"
@@ -5636,6 +5719,9 @@ def patch_ytree_and_copy_drafter(vllm_root: Path) -> None:
         "            )\n"
         "        try:\n"
         "            if _hy41_can_sparse:\n"
+        "                _hy41_already_scaled = (not _hy41_only_temp) and bool(\n"
+        "                    np.any(self.sampler.needs_logits_processing[idx_mapping_np])\n"
+        "                )\n"
         "                sampled, num_sampled = rejection_sample_sparse_hy41(\n"
         "                    processed_logits,\n"
         "                    draft_sampled,\n"
@@ -5650,7 +5736,7 @@ def patch_ytree_and_copy_drafter(vllm_root: Path) -> None:
         "                    _hy41_spd,\n"
         "                    use_fp64=self.sampler.use_fp64_gumbel,\n"
         "                    skip_masked_vocab_blocks=_hy41_may_mask,\n"
-        "                    apply_temperature=_hy41_only_temp,\n"
+        "                    apply_temperature=not _hy41_already_scaled,\n"
         "                )\n"
         "            else:\n"
         "                sampled, num_sampled = rejection_sample(\n"
@@ -6200,17 +6286,6 @@ def patch_wave9c_startup_accel(vllm_root: Path) -> None:
 
     # 3. Persistent AdaptiveVerification cost-curve cache + live M=64 drift guard
     p_mr = vllm_root / "v1" / "worker" / "gpu" / "model_runner.py"
-    _patch_once(
-        p_mr,
-        "maybe_warmup_prefill_kernels_hy41",
-        "                    self.kv_connector.reset_capture_state()",
-        "                    from vllm.models.hy_v4_flash.nvidia.startup_accel import (\n"
-        "                        maybe_warmup_prefill_kernels_hy41,\n"
-        "                    )\n"
-        "                    maybe_warmup_prefill_kernels_hy41(self)\n"
-        "                    torch.accelerator.empty_cache()\n"
-        "                    self.kv_connector.reset_capture_state()",
-    )
     _patch_once(
         p_mr,
         "run_profile_adaptive_verification_hy41",

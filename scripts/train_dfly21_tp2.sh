@@ -11,7 +11,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 [ -f "$ROOT/.env.local" ] && source "$ROOT/.env.local"
 
 REV="$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo wave13)"
-IMAGE="${IMAGE_NAME:-spark-hy41}:${REV}"
+IMAGE="${IMAGE:-${IMAGE_NAME:-spark-hy41}:${REV}}"
 
 HEAD="${HEAD:-spark-f124}"
 WORKER="${WORKER:-spark-ab5b}"
@@ -159,7 +159,7 @@ case "$cmd" in
     stop_containers
 
     common_docker=(
-      --rm --network=host --ipc=host --gpus=all
+      --rm --entrypoint "" --network=host --ipc=host --gpus=all
       --device=/dev/infiniband:/dev/infiniband:rwm
       --cap-add=IPC_LOCK --ulimit=memlock=-1:-1 --shm-size=16g
       --security-opt=seccomp=unconfined
@@ -169,14 +169,36 @@ case "$cmd" in
       -v "$CACHE_DIR/dj:/root/.dj"
       -v "$CACHE_DIR/tilelang_home:/root/.tilelang"
       -v "$RUN_DIR:/workspace/dfly21"
+      -e NCCL_NET=IB
+      -e NCCL_NET_PLUGIN=none
       -e NCCL_IB_DISABLE=0
+      -e NCCL_IB_HCA==rocep1s0f0,roceP2p1s0f0
+      -e NCCL_IB_MERGE_NICS=1
+      -e NCCL_IB_GID_INDEX=3
+      -e NCCL_IB_ROCE_VERSION_NUM=2
+      -e NCCL_IB_ADDR_FAMILY=AF_INET
+      -e NCCL_IB_SUBNET_AWARE_ROUTING=1
+      -e NCCL_IB_SUBNET_PREFIX_LEN=24
+      -e NCCL_CROSS_NIC=1
+      -e NCCL_SOCKET_IFNAME=enp1s0f0np0
+      -e GLOO_SOCKET_IFNAME=enp1s0f0np0
+      -e TP_SOCKET_IFNAME=enp1s0f0np0
       -e NCCL_NET_GDR_LEVEL=SYS
       -e NCCL_P2P_DISABLE=1
       -e NCCL_SHM_DISABLE=1
       -e NCCL_NVLS_ENABLE=0
       -e NCCL_MNNVL_ENABLE=0
       -e NCCL_CUMEM_ENABLE=0
+      -e NCCL_CUMEM_HOST_ENABLE=0
       -e NCCL_IGNORE_CPU_AFFINITY=1
+      -e "SPARK_HY41_CPT_TARGET_FP8=${SPARK_HY41_CPT_TARGET_FP8:-1}"
+      -e SPARK_HY41_ENGRAM_ONLOAD_FP8=1
+      -e SPARK_HY41_NVFP4_MOE_MODE=w4a16
+      -e SPARK_HY41_MOE_BACKEND=humming
+      -e SPARK_HY41_PREFILL_SP=0
+      -e SPARK_HY41_SWA_SP_FULL_HEADS=0
+      -e SPARK_HY41_SPARSE_SP_FULL_HEADS=0
+      -e SPARK_HY41_MOE_SP_LOCAL_LATENT=0
       -e SPARK_HY41_DFLY_ONLOAD_FP8=0
       -e SPARK_HY41_SM121_SPARSE_MHA_PREFILL=0
     )
@@ -213,10 +235,33 @@ case "$cmd" in
     )
 
     echo "[3/4] Launching 2x DGX Spark TP=2 DFly2.1 CPT (Stage=${STAGE}, Opt=${OPTIMIZER}, T=${TEMPERATURE}, eta=${LK_ETA}, dpace=${DPACE_ALPHA}, e2e_tv=${E2E_TV_WEIGHT})..."
+    _cleanup_train_containers() {
+      for _n in "$WORKER" "$HEAD"; do
+        ssh "$_n" "docker rm -f ${TRAIN_CONTAINER} >/dev/null 2>&1 || true" &
+      done
+      wait || true
+    }
+    trap _cleanup_train_containers INT TERM EXIT
     ssh "$WORKER" "docker run --name ${TRAIN_CONTAINER} -e VLLM_HOST_IP=${WORKER_SYNC_IP} $(printf '%q ' "${common_docker[@]}") $(printf '%q' "$IMAGE") $(printf '%q ' "${train_cli[@]}") --node_rank=1 $(printf '%q ' "${script_cli[@]}")" &
     worker_pid=$!
-    ssh "$HEAD" "docker run --name ${TRAIN_CONTAINER} -e VLLM_HOST_IP=${MASTER} $(printf '%q ' "${common_docker[@]}") $(printf '%q' "$IMAGE") $(printf '%q ' "${train_cli[@]}") --node_rank=0 $(printf '%q ' "${script_cli[@]}")"
-    wait "$worker_pid"
+    ssh "$HEAD" "docker run --name ${TRAIN_CONTAINER} -e VLLM_HOST_IP=${MASTER} $(printf '%q ' "${common_docker[@]}") $(printf '%q' "$IMAGE") $(printf '%q ' "${train_cli[@]}") --node_rank=0 $(printf '%q ' "${script_cli[@]}")" &
+    head_pid=$!
+    first_rc=0
+    wait -n "$worker_pid" "$head_pid" || first_rc=$?
+    if [ "$first_rc" -ne 0 ]; then
+      _cleanup_train_containers
+      kill "$worker_pid" "$head_pid" 2>/dev/null || true
+      wait "$worker_pid" "$head_pid" 2>/dev/null || true
+      exit "$first_rc"
+    fi
+    second_rc=0
+    wait "$worker_pid" || second_rc=$?
+    wait "$head_pid" || second_rc=$?
+    if [ "$second_rc" -ne 0 ]; then
+      _cleanup_train_containers
+      exit "$second_rc"
+    fi
+    trap - INT TERM EXIT
 
     echo "[4/4] Syncing consolidated sidecar (${SIDECAR_OUT}) from $HEAD to local & $WORKER..."
     mkdir -p "$(dirname "$SIDECAR_OUT")"

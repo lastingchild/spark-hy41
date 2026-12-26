@@ -263,13 +263,21 @@ def _propose_ytree_hy41_kernel(
     m5 = tl.load(margins_ptr + req * margin_stride + 5) * inv_t
     m6 = tl.load(margins_ptr + req * margin_stride + 6) * inv_t
 
-    q0 = step_mass / (1.0 + tl.math.exp(-tl.clamp(m0, -20.0, 20.0)))
-    q1 = step_mass / (1.0 + tl.math.exp(-tl.clamp(m1, -20.0, 20.0)))
-    q2 = step_mass / (1.0 + tl.math.exp(-tl.clamp(m2, -20.0, 20.0)))
-    q3 = step_mass / (1.0 + tl.math.exp(-tl.clamp(m3, -20.0, 20.0)))
-    q4 = step_mass / (1.0 + tl.math.exp(-tl.clamp(m4, -20.0, 20.0)))
-    q5 = step_mass / (1.0 + tl.math.exp(-tl.clamp(m5, -20.0, 20.0)))
-    q6 = step_mass / (1.0 + tl.math.exp(-tl.clamp(m6, -20.0, 20.0)))
+    t0 = tl.load(draft_tokens_ptr + req * draft_stride + 0)
+    t1 = tl.load(draft_tokens_ptr + req * draft_stride + 1)
+    t2 = tl.load(draft_tokens_ptr + req * draft_stride + 2)
+    t3 = tl.load(draft_tokens_ptr + req * draft_stride + 3)
+    t4 = tl.load(draft_tokens_ptr + req * draft_stride + 4)
+    t5 = tl.load(draft_tokens_ptr + req * draft_stride + 5)
+    t6 = tl.load(draft_tokens_ptr + req * draft_stride + 6)
+
+    q0 = tl.where(t0 >= 0, step_mass / (1.0 + tl.math.exp(-tl.clamp(m0, -20.0, 20.0))), 0.0)
+    q1 = tl.where(t1 >= 0, step_mass / (1.0 + tl.math.exp(-tl.clamp(m1, -20.0, 20.0))), 0.0)
+    q2 = tl.where(t2 >= 0, step_mass / (1.0 + tl.math.exp(-tl.clamp(m2, -20.0, 20.0))), 0.0)
+    q3 = tl.where(t3 >= 0, step_mass / (1.0 + tl.math.exp(-tl.clamp(m3, -20.0, 20.0))), 0.0)
+    q4 = tl.where(t4 >= 0, step_mass / (1.0 + tl.math.exp(-tl.clamp(m4, -20.0, 20.0))), 0.0)
+    q5 = tl.where(t5 >= 0, step_mass / (1.0 + tl.math.exp(-tl.clamp(m5, -20.0, 20.0))), 0.0)
+    q6 = tl.where(t6 >= 0, step_mass / (1.0 + tl.math.exp(-tl.clamp(m6, -20.0, 20.0))), 0.0)
 
     s0 = q0
     s1 = s0 * q1
@@ -309,6 +317,7 @@ def _propose_ytree_hy41_kernel(
         cand_ok = (
             (chosen_d < 0)
             & pool_ok
+            & (tok_d >= 0)
             & (ru_d >= 0)
             & (ru_d != tok_d)
             & tl.where(use_temp_cal, p1_d < tau_split, md_raw < logit_tau_split)
@@ -1526,16 +1535,26 @@ def _ytree_stochastic_gumbel_reduce_kernel(
     num_sampled_ptr,
     block_max_ptr,
     block_arg_ptr,
+    mask_tok0_ptr,
+    mask_tok1_ptr,
     vocab_num_blocks,
     PADDED_BLOCKS: tl.constexpr,
 ):
     offs = tl.arange(0, PADDED_BLOCKS)
     m = offs < vocab_num_blocks
     vals = tl.load(block_max_ptr + offs, mask=m, other=-float("inf"))
+    vals = tl.where(vals != vals, -float("inf"), vals)
+    best_val = tl.max(vals, axis=0)
     best_blk = tl.argmax(vals, axis=0)
     tok = tl.load(block_arg_ptr + best_blk).to(tl.int64)
+    if best_val == -float("inf"):
+        m1 = tl.load(mask_tok1_ptr + 0).to(tl.int64)
+        m0 = tl.load(mask_tok0_ptr + 0).to(tl.int64)
+        fb = tl.where(m1 >= 0, m1, m0)
+        tok = tl.where(fb >= 0, fb, 0)
     acc = tl.load(num_sampled_ptr + 0) - 1
-    tl.store(sampled_ptr + acc, tok)
+    if acc >= 0:
+        tl.store(sampled_ptr + acc, tok)
 
 
 @triton.jit
@@ -1731,6 +1750,7 @@ class Hy41YTreeManager:
         self.req_disallow_tree_np = np.zeros(max_num_reqs, dtype=np.bool_)
         self.req_allow_local_greedy_np = np.zeros(max_num_reqs, dtype=np.bool_)
         self.req_allow_local_stochastic_np = np.zeros(max_num_reqs, dtype=np.bool_)
+        self.req_temp_np = np.zeros(max_num_reqs, dtype=np.float32)
         self._pending_clears: list[int] = []
         self._pending_disallow_writes: dict[int, int] = {}
         self._pending_tree_slots: set[int] = set()
@@ -1937,9 +1957,11 @@ class Hy41YTreeManager:
         disallow = sampling_params_disallow_ytree(sampling_params)
         allow_greedy = sampling_params_allow_tp_local_greedy(sampling_params)
         allow_stoch = sampling_params_allow_tp_local_stochastic(sampling_params)
+        temp_val = float(getattr(sampling_params, "temperature", 0.0) or 0.0)
         self.req_disallow_tree_np[req_idx] = disallow
         self.req_allow_local_greedy_np[req_idx] = allow_greedy
         self.req_allow_local_stochastic_np[req_idx] = allow_stoch
+        self.req_temp_np[req_idx] = temp_val
         self._pending_clears.append(req_idx)
         self._pending_disallow_writes[req_idx] = 1 if disallow else 0
         self._pending_tree_slots.discard(req_idx)
@@ -2091,6 +2113,11 @@ class Hy41YTreeManager:
         )
         _sp_state = get_active_sparse_prob_draft_state()
         prob_draft_active = bool(_sp_state is not None and _sp_state.enabled)
+        if prob_draft_active and idx_mapping_np is not None:
+            valid_slots = [int(s) for s in idx_mapping_np if int(s) >= 0]
+            if valid_slots and all(self.req_temp_np[si] > 0.0 for si in valid_slots):
+                self.clear_batch_trees(idx_mapping, idx_mapping_np)
+                return
         has_copy_state = copy_int_state is not None
         _propose_ytree_hy41_kernel[(1,)](
             draft_tokens,
@@ -2122,10 +2149,18 @@ class Hy41YTreeManager:
         if idx_mapping_np is not None:
             for s in idx_mapping_np:
                 si = int(s)
-                if si >= 0 and not self.req_disallow_tree_np[si]:
+                if (
+                    si >= 0
+                    and not self.req_disallow_tree_np[si]
+                    and not (prob_draft_active and self.req_temp_np[si] > 0.0)
+                ):
                     self._pending_tree_slots.add(si)
         else:
-            self._pending_tree_slots.update(range(self.max_num_reqs))
+            for si in range(self.max_num_reqs):
+                if not self.req_disallow_tree_np[si] and not (
+                    prob_draft_active and self.req_temp_np[si] > 0.0
+                ):
+                    self._pending_tree_slots.add(si)
 
     def mask_copy_overrides(
         self,
@@ -2163,6 +2198,17 @@ class Hy41YTreeManager:
 
         num_reqs = int(input_batch.num_reqs)
         idx_np = getattr(input_batch, "idx_mapping_np", None)
+        from vllm.models.hy_v4_flash.nvidia.sparse_prob_draft import (
+            get_active_sparse_prob_draft_state,
+        )
+
+        _sp_state = get_active_sparse_prob_draft_state()
+        prob_draft_active = bool(_sp_state is not None and _sp_state.enabled)
+        slot0 = (
+            int(idx_np[0])
+            if (idx_np is not None and idx_np.size > 0)
+            else -1
+        )
         if (
             num_reqs != 1
             or input_batch.has_prefill
@@ -2170,6 +2216,8 @@ class Hy41YTreeManager:
             or int(input_batch.num_tokens_after_padding) > YTREE_MAX_Q
             or bool(getattr(input_batch, "has_structured_output_reqs", False))
             or (idx_np is not None and self.any_disallowed(idx_np))
+            or (slot0 >= 0 and slot0 not in self._pending_tree_slots)
+            or (prob_draft_active and slot0 >= 0 and self.req_temp_np[slot0] > 0.0)
         ):
             self.step_state.zero_()
             if num_reqs > 0:
@@ -2694,6 +2742,8 @@ class Hy41YTreeManager:
             num_sampled,
             self._stoch_blk_max,
             self._stoch_blk_arg,
+            self._stoch_mask0,
+            self._stoch_mask1,
             num_blocks,
             PADDED_BLOCKS=triton.next_power_of_2(num_blocks),
         )

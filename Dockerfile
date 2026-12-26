@@ -373,6 +373,8 @@ for op_name in (
     "clamped_swiglu_nvfp4_quant_bf16_hy41",
     "unswizzle_humming_active_experts_fp4_hy41",
     "moe_l2_combine_cast_zero_f32_bf16_hy41",
+    "moe_prefill_w4a4_hy41",
+    "moe_prefill_w4a8_hy41",
     "roce_oneshot_allreduce_rmsnorm_ihc_boundary_h3072_hc4_bf16",
     "router_gemm_topk16_512_bf16",
     "dfly_lc_dual_rmsnorm_cat_bf16",
@@ -393,6 +395,7 @@ import vllm.models.hy_v4_flash.nvidia.prefill_moe_fp4 as hy_pf_moe
 import vllm.models.hy_v4_flash.nvidia.ytree_hy41 as hy_ytree
 import vllm.models.hy_v4_flash.nvidia.copy_hy41 as hy_copy
 import vllm.models.hy_v4_flash.nvidia.sparse_prob_draft as hy_sp_draft
+import vllm.models.hy_v4_flash.nvidia.startup_accel as hy_startup
 from vllm.models.deepseek_v41.nvidia.model_state import DeepseekV41ModelState
 from vllm.models.hy_v4_flash.nvidia.model_state import HYV4FlashModelState
 assert issubclass(HYV4FlashModelState, DeepseekV41ModelState)

@@ -772,7 +772,14 @@ def _try_run_tilelang_packed_fp4_window(
     )
 
     # 2. Unswizzle experts once per layer (all 512 when rows >= 1024 so multi-window reuse is 0-cost)
-    if sc["staged_layer_id"] != id(routed_exp):
+    exp_stage_key = (
+        id(routed_exp),
+        int(routed_exp.w13_weight.data_ptr()),
+        int(getattr(routed_exp.w13_weight, "_version", 0)),
+        int(routed_exp.w2_weight.data_ptr()),
+        int(getattr(routed_exp.w2_weight, "_version", 0)),
+    )
+    if sc["staged_layer_id"] != exp_stage_key:
         m13: BijectiveHummingFp4Map = bmaps["w13"]
         m2: BijectiveHummingFp4Map = bmaps["w2"]
         full_layer_stage = rows >= 1024
@@ -797,7 +804,7 @@ def _try_run_tilelang_packed_fp4_window(
             sc["s2_u8"].view(512, -1),
             m2.w_nib_swap,
         )
-        sc["staged_layer_id"] = id(routed_exp) if full_layer_stage else -1
+        sc["staged_layer_id"] = exp_stage_key if full_layer_stage else None
 
     # 3. Quantize unique window tokens [rows, 1536] ONCE (16x less work than [rows*16, 1536])
     torch.ops.hy41_sm121.nvfp4_quant_bf16_hy41(
@@ -871,7 +878,8 @@ def _get_direct_sm121_moe_scratch(
     device: torch.device, win_cap: int, mode: str
 ) -> list[torch.Tensor]:
     """Slice zero-net-UMA prefill MoE buffers from vLLM WorkspaceManager (with fallback cache)."""
-    max_tiles = (win_cap * 16 + 63) // 64 + 512
+    win_cap = (int(win_cap) + 3) & ~3
+    max_tiles = (((win_cap * 16 + 63) // 64 + 512) + 3) & ~3
     max_padded = max_tiles * 64
     if mode == "w4a4":
         specs: tuple[tuple[tuple[int, ...], torch.dtype], ...] = (
@@ -953,6 +961,13 @@ def _try_run_direct_sm121_prefill_moe_window(
         or x_win.dtype != torch.bfloat16
         or x_win.stride(1) != 1
         or (x_win.stride(0) & 7) != 0
+        or (int(x_win.data_ptr()) & 15) != 0
+        or out_win.ndim != 2
+        or out_win.shape != x_win.shape
+        or out_win.dtype != torch.bfloat16
+        or out_win.stride(1) != 1
+        or (out_win.stride(0) & 7) != 0
+        or (int(out_win.data_ptr()) & 15) != 0
         or topk_id_win.ndim != 2
         or int(topk_id_win.shape[1]) != 16
     ):
@@ -1116,6 +1131,7 @@ def run_routed_experts_window_hy41(
             and out_win.dtype == torch.bfloat16
             and out_win.stride(1) == 1
             and (out_win.stride(0) & 7) == 0
+            and (int(out_win.data_ptr()) & 15) == 0
         )
         target_out = out_win if can_inplace_out else torch.empty_like(x_win)
         assert target_out is not None
