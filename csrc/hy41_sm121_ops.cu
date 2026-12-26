@@ -6039,11 +6039,13 @@ __global__ void __launch_bounds__(256, 4) fused_mrope_norm_hy41_bf16_kernel(
     const PosT* __restrict__ pos_ptr,                // [M] contiguous
     const CacheT* __restrict__ cos_sin_ptr,          // [cache_rows, 64]
     __nv_bfloat16* __restrict__ q_out_ptr,           // [M, 1536] contiguous
-    __nv_bfloat16* __restrict__ kv_out_ptr,          // [M, 512] contiguous
-    __nv_bfloat16* __restrict__ k_pe_out_ptr,        // [M, 1, 64] contiguous
+    __nv_bfloat16* __restrict__ kv_out_ptr,          // [M, 512] strided/contiguous
+    __nv_bfloat16* __restrict__ k_pe_out_ptr,        // [M, 1, 64] strided/contiguous
     int64_t q_c_stride0,
     int64_t kv_lora_stride0,
     int64_t cos_sin_stride0,
+    int64_t kv_out_stride0,
+    int64_t kpe_out_stride0,
     int64_t cache_rows,
     float q_eps,
     float kv_eps) {
@@ -6095,7 +6097,7 @@ __global__ void __launch_bounds__(256, 4) fused_mrope_norm_hy41_bf16_kernel(
       const float x2 = __bfloat162float(kpe_src[1]);
       const float r1 = x1 * c - x2 * s;
       const float r2 = x2 * c + x1 * s;
-      __nv_bfloat16* kpe_dst = k_pe_out_ptr + tok * 64 + lane * 2;
+      __nv_bfloat16* kpe_dst = k_pe_out_ptr + tok * kpe_out_stride0 + lane * 2;
       *reinterpret_cast<__nv_bfloat162*>(kpe_dst) = __floats2bfloat162_rn(r1, r2);
     }
   }
@@ -6114,7 +6116,7 @@ __global__ void __launch_bounds__(256, 4) fused_mrope_norm_hy41_bf16_kernel(
     const int sub = tx - 192;
     const float rstd_kv = rsqrtf((smKV[0] + smKV[1]) * (1.0f / 512.0f) + kv_eps);
     store_bf16x8_f32(
-        kv_out_ptr + tok * 512 + sub * 8,
+        kv_out_ptr + tok * kv_out_stride0 + sub * 8,
         (v0 * rstd_kv) * w0, (v1 * rstd_kv) * w1,
         (v2 * rstd_kv) * w2, (v3 * rstd_kv) * w3,
         (v4 * rstd_kv) * w4, (v5 * rstd_kv) * w5,
@@ -6267,10 +6269,11 @@ void fused_mrope_norm_hy41_bf16(
   TORCH_CHECK(q_out.is_contiguous() && q_out.dim() == 2 &&
                   q_out.size(0) == M && q_out.size(1) == 1536 &&
                   q_out.scalar_type() == at::kBFloat16 &&
-                  kv_out.is_contiguous() && kv_out.dim() == 2 &&
-                  kv_out.size(0) == M && kv_out.size(1) == 512 &&
+                  kv_out.dim() == 2 && kv_out.size(0) == M && kv_out.size(1) == 512 &&
+                  kv_out.stride(1) == 1 && (kv_out.stride(0) & 7) == 0 &&
                   kv_out.scalar_type() == at::kBFloat16 &&
-                  k_pe_out.is_contiguous() && k_pe_out.numel() == M * 64 &&
+                  k_pe_out.numel() == M * 64 && k_pe_out.size(0) == M &&
+                  k_pe_out.stride(-1) == 1 && (k_pe_out.stride(0) & 7) == 0 &&
                   k_pe_out.scalar_type() == at::kBFloat16,
               "fused_mrope_norm_hy41_bf16 output tensor shape/dtype mismatch");
 
@@ -6297,6 +6300,8 @@ void fused_mrope_norm_hy41_bf16(
         q_c.stride(0),
         kv_lora.stride(0),
         cos_sin.stride(0),
+        kv_out.stride(0),
+        k_pe_out.stride(0),
         cache_rows,
         q_eps_f,
         kv_eps_f);
@@ -6878,19 +6883,19 @@ struct SwaMha32hSmem {
   uint4 smQ[64][32];   // 32,768 B (64 query rows x 256 BF16)
   uint4 smKV[32][32];  // 16,384 B (32 key/val rows x 256 BF16)
   int4 smReqInfo;      //     16 B (req_id, q_start, q_len, q_tile_start)
-  int2 smCtxInfo;      //      8 B (ctx_len, p_len)
+  int2 smCtxInfo;      //      8 B (p_len, q_tile_end)
 };  // Total = 49,176 B (48.02 KiB -> 2 CTAs/SM = 98,352 B <= 99.0 KiB SM121 SMEM!)
 
 __global__ void __launch_bounds__(128, 2) swa_sink_mha_prefill_bf16_32h_kernel(
-    const __nv_bfloat16* __restrict__ q_ptr,          // [M, 32, 256]
-    const __nv_bfloat16* __restrict__ q_kv_ptr,       // [M, 32, 448] (K_nope[192] | V[256])
-    const __nv_bfloat16* __restrict__ q_k_pe_ptr,     // [M, 64]
-    const __nv_bfloat16* __restrict__ prefix_kv_ptr,  // optional [num_reqs * prefix_cap, 32, 448]
+    const __nv_bfloat16* __restrict__ q_ptr,          // [M_q, H, 256]
+    const __nv_bfloat16* __restrict__ q_kv_ptr,       // [M_kv, H, 448] (K_nope[192] | V[256])
+    const __nv_bfloat16* __restrict__ q_k_pe_ptr,     // [M_kv, 64]
+    const __nv_bfloat16* __restrict__ prefix_kv_ptr,  // optional [num_reqs * prefix_cap, H, 448]
     const __nv_bfloat16* __restrict__ prefix_kpe_ptr, // optional [num_reqs * prefix_cap, 64]
     const int32_t* __restrict__ q_start_ptr,          // [num_reqs + 1]
     const int32_t* __restrict__ seq_lens_ptr,         // [>=num_reqs]
-    const float* __restrict__ sinks_ptr,              // [32] or nullptr
-    __nv_bfloat16* __restrict__ out_ptr,              // [M, 32, 256] contiguous
+    const float* __restrict__ sinks_ptr,              // [H] or nullptr
+    __nv_bfloat16* __restrict__ out_ptr,              // [M_q, H, 256] contiguous
     int64_t q_stride_row,
     int64_t q_stride_h,
     int64_t qkv_stride_row,
@@ -6902,6 +6907,10 @@ __global__ void __launch_bounds__(128, 2) swa_sink_mha_prefill_bf16_32h_kernel(
     int32_t num_reqs,
     int32_t window_minus_1,
     int32_t prefix_cap,
+    int32_t q_row_offset,
+    int32_t q_rows_avail,
+    int32_t kv_row_offset,
+    int32_t kv_rows_avail,
     float scale_log2) {
   extern __shared__ __align__(16) uint8_t smem_raw[];
   SwaMha32hSmem& sm = *reinterpret_cast<SwaMha32hSmem*>(smem_raw);
@@ -6920,31 +6929,39 @@ __global__ void __launch_bounds__(128, 2) swa_sink_mha_prefill_bf16_32h_kernel(
   if (tx == 0) {
     int acc_tiles = 0;
     int req_id = -1;
-    int q_start = 0, q_len = 0, q_tile_start = 0;
+    int q_start = 0, q_len = 0, q_tile_start = 0, q_tile_end = 0;
+    const int q_global_lo = q_row_offset;
+    const int q_global_hi = q_row_offset + q_rows_avail;
     for (int r = 0; r < num_reqs; ++r) {
       const int qs = q_start_ptr[r];
       const int qe = q_start_ptr[r + 1];
       const int ql = (qe > qs) ? (qe - qs) : 0;
-      const int rt = (ql + 63) >> 6;
+      const int g_lo = (qs > q_global_lo) ? qs : q_global_lo;
+      const int g_hi = (qe < q_global_hi) ? qe : q_global_hi;
+      const int my_ql = (g_hi > g_lo) ? (g_hi - g_lo) : 0;
+      const int rt = (my_ql + 63) >> 6;
       if (bx < acc_tiles + rt) {
         req_id = r;
         q_start = qs;
         q_len = ql;
-        q_tile_start = (bx - acc_tiles) << 6;
+        const int r_q_lo = g_lo - qs;
+        const int r_q_hi = g_hi - qs;
+        q_tile_start = r_q_lo + ((bx - acc_tiles) << 6);
+        q_tile_end = (q_tile_start + 64 < r_q_hi) ? (q_tile_start + 64) : r_q_hi;
         break;
       }
       acc_tiles += rt;
     }
-    int ctx_len = 0, p_len = 0;
+    int p_len = 0;
     if (req_id >= 0) {
       const int sl = seq_lens_ptr[req_id];
-      ctx_len = (sl > q_len) ? (sl - q_len) : 0;
+      const int ctx_len = (sl > q_len) ? (sl - q_len) : 0;
       if (prefix_kv_ptr != nullptr && prefix_kpe_ptr != nullptr && prefix_cap > 0) {
         p_len = (ctx_len < window_minus_1) ? ctx_len : window_minus_1;
       }
     }
     sm.smReqInfo = make_int4(req_id, q_start, q_len, q_tile_start);
-    sm.smCtxInfo = make_int2(ctx_len, p_len);
+    sm.smCtxInfo = make_int2(p_len, q_tile_end);
   }
   __syncthreads();
 
@@ -6954,10 +6971,10 @@ __global__ void __launch_bounds__(128, 2) swa_sink_mha_prefill_bf16_32h_kernel(
     return;
   }
   const int q_start = req_info.y;
-  const int q_len = req_info.z;
   const int q_tile_start = req_info.w;
-  const int p_len = sm.smCtxInfo.y;
-  const int q_tile_end = (q_tile_start + 64 < q_len) ? (q_tile_start + 64) : q_len;
+  const int2 ctx_info = sm.smCtxInfo;
+  const int p_len = ctx_info.x;
+  const int q_tile_end = ctx_info.y;
 
   // Stage 64 query rows for head h into smQ[64][32] with bank-conflict-free XOR swizzle
 #pragma unroll
@@ -6968,9 +6985,9 @@ __global__ void __launch_bounds__(128, 2) swa_sink_mha_prefill_bf16_32h_kernel(
     const int q_local = q_tile_start + qr;
     const uint32_t dst_s = static_cast<uint32_t>(
         __cvta_generic_to_shared(&sm.smQ[qr][vc ^ (qr & 7)]));
-    if (q_local < q_len) {
+    if (q_local < q_tile_end) {
       const __nv_bfloat16* gsrc =
-          q_ptr + static_cast<int64_t>(q_start + q_local) * q_stride_row +
+          q_ptr + static_cast<int64_t>((q_start + q_local) - q_row_offset) * q_stride_row +
           static_cast<int64_t>(h) * q_stride_h + vc * 8;
       cp_async_16b_pred(dst_s, gsrc, 16);
     } else {
@@ -6996,8 +7013,8 @@ __global__ void __launch_bounds__(128, 2) swa_sink_mha_prefill_bf16_32h_kernel(
 
   const int q_lo_local = q_tile_start + warp_id * 16 + grp;
   const int q_hi_local = q_lo_local + 8;
-  const bool q_lo_valid = (q_lo_local < q_len);
-  const bool q_hi_valid = (q_hi_local < q_len);
+  const bool q_lo_valid = (q_lo_local < q_tile_end);
+  const bool q_hi_valid = (q_hi_local < q_tile_end);
   const int q_rel_lo = p_len + q_lo_local;
   const int q_rel_hi = p_len + q_hi_local;
 
@@ -7018,7 +7035,9 @@ __global__ void __launch_bounds__(128, 2) swa_sink_mha_prefill_bf16_32h_kernel(
       const int k_idx = k_base + kr;
       const uint32_t dst_s = static_cast<uint32_t>(
           __cvta_generic_to_shared(&sm.smKV[kr][vc ^ (kr & 7)]));
-      if (k_idx < k_total) {
+      const int kv_local_row = (k_idx >= p_len) ? ((q_start + k_idx - p_len) - kv_row_offset) : 0;
+      const bool kv_ok = (k_idx < k_total) && ((k_idx < p_len) || (kv_local_row >= 0 && kv_local_row < kv_rows_avail));
+      if (kv_ok) {
         const __nv_bfloat16* gsrc;
         if (vc < 24) {
           if (k_idx < p_len) {
@@ -7027,7 +7046,7 @@ __global__ void __launch_bounds__(128, 2) swa_sink_mha_prefill_bf16_32h_kernel(
                    static_cast<int64_t>(h) * pkv_stride_h + vc * 8;
           } else {
             gsrc = q_kv_ptr +
-                   static_cast<int64_t>(q_start + k_idx - p_len) * qkv_stride_row +
+                   static_cast<int64_t>(kv_local_row) * qkv_stride_row +
                    static_cast<int64_t>(h) * qkv_stride_h + vc * 8;
           }
         } else {
@@ -7038,7 +7057,7 @@ __global__ void __launch_bounds__(128, 2) swa_sink_mha_prefill_bf16_32h_kernel(
                    pe_vc * 8;
           } else {
             gsrc = q_k_pe_ptr +
-                   static_cast<int64_t>(q_start + k_idx - p_len) * qkpe_stride_row +
+                   static_cast<int64_t>(kv_local_row) * qkpe_stride_row +
                    pe_vc * 8;
           }
         }
@@ -7193,14 +7212,16 @@ __global__ void __launch_bounds__(128, 2) swa_sink_mha_prefill_bf16_32h_kernel(
       const int k_idx = k_base + vr;
       const uint32_t dst_s = static_cast<uint32_t>(
           __cvta_generic_to_shared(&sm.smKV[vr][vc ^ (vr & 7)]));
-      if (k_idx < k_total) {
+      const int kv_local_row = (k_idx >= p_len) ? ((q_start + k_idx - p_len) - kv_row_offset) : 0;
+      const bool kv_ok = (k_idx < k_total) && ((k_idx < p_len) || (kv_local_row >= 0 && kv_local_row < kv_rows_avail));
+      if (kv_ok) {
         const __nv_bfloat16* gsrc =
             (k_idx < p_len)
                 ? (prefix_kv_ptr +
                    static_cast<int64_t>(req_id * prefix_cap + k_idx) * pkv_stride_row +
                    static_cast<int64_t>(h) * pkv_stride_h + 192 + vc * 8)
                 : (q_kv_ptr +
-                   static_cast<int64_t>(q_start + k_idx - p_len) * qkv_stride_row +
+                   static_cast<int64_t>(kv_local_row) * qkv_stride_row +
                    static_cast<int64_t>(h) * qkv_stride_h + 192 + vc * 8);
         cp_async_16b_pred(dst_s, gsrc, 16);
       } else {
@@ -7257,17 +7278,17 @@ __global__ void __launch_bounds__(128, 2) swa_sink_mha_prefill_bf16_32h_kernel(
 #pragma unroll
   for (int r = 0; r < 16; ++r) {
     const int q_local = q_tile_start + warp_id * 16 + r;
-    if (q_local < q_len) {
+    if (q_local < q_tile_end) {
       uint4* dst = reinterpret_cast<uint4*>(
-          out_ptr + (static_cast<int64_t>(q_start + q_local) * static_cast<int64_t>(gridDim.y) + h) * 256);
-      __stcs(dst + lane, sm.smQ[warp_id * 16 + r][lane]);
+          out_ptr + (static_cast<int64_t>((q_start + q_local) - q_row_offset) * static_cast<int64_t>(gridDim.y) + h) * 256);
+      dst[lane] = sm.smQ[warp_id * 16 + r][lane];
     }
   }
 }
 
 #undef HY41_SWA_32_TILES
 
-void swa_sink_mha_prefill_bf16(
+void swa_sink_mha_prefill_bf16_offset(
     const at::Tensor& q,
     const at::Tensor& q_kv_nope_v,
     const at::Tensor& q_k_pe,
@@ -7279,42 +7300,46 @@ void swa_sink_mha_prefill_bf16(
     at::Tensor& out,
     double sm_scale,
     int64_t window_size,
-    int64_t prefix_cap) {
-  const int64_t M = q.size(0);
+    int64_t prefix_cap,
+    int64_t q_row_offset,
+    int64_t kv_row_offset) {
+  const int64_t M_q = q.size(0);
+  const int64_t M_kv = q_kv_nope_v.size(0);
   const int64_t num_reqs = query_start_loc.numel() - 1;
-  if (M <= 0 || num_reqs <= 0) {
+  if (M_q <= 0 || M_kv <= 0 || num_reqs <= 0) {
     return;
   }
   const int64_t H = q.size(1);
   TORCH_CHECK(q.is_cuda() && q_kv_nope_v.is_cuda() && q_k_pe.is_cuda() &&
                   query_start_loc.is_cuda() && seq_lens.is_cuda() && out.is_cuda(),
               "swa_sink_mha_prefill_bf16 requires CUDA tensors");
-  TORCH_CHECK(q.dim() == 3 && (H == 32 || H == 16) && q.size(2) == 256 &&
+  TORCH_CHECK(q.dim() == 3 && (H == 64 || H == 32 || H == 16) && q.size(2) == 256 &&
                   q.stride(2) == 1 && q.scalar_type() == at::kBFloat16 &&
                   (q.stride(0) & 7) == 0 && (q.stride(1) & 7) == 0 &&
                   (reinterpret_cast<uintptr_t>(q.data_ptr()) & 15u) == 0u,
-              "swa_sink_mha_prefill_bf16 expects 16B-aligned BF16 q [M, 16|32, 256]");
-  TORCH_CHECK(q_kv_nope_v.dim() == 3 && q_kv_nope_v.size(0) == M &&
+              "swa_sink_mha_prefill_bf16 expects 16B-aligned BF16 q [M_q, 16|32|64, 256]");
+  TORCH_CHECK(q_kv_nope_v.dim() == 3 &&
                   q_kv_nope_v.size(1) == H && q_kv_nope_v.size(2) == 448 &&
                   q_kv_nope_v.stride(2) == 1 && q_kv_nope_v.scalar_type() == at::kBFloat16 &&
                   (q_kv_nope_v.stride(0) & 7) == 0 && (q_kv_nope_v.stride(1) & 7) == 0 &&
                   (reinterpret_cast<uintptr_t>(q_kv_nope_v.data_ptr()) & 15u) == 0u,
-              "swa_sink_mha_prefill_bf16 expects 16B-aligned BF16 q_kv_nope_v [M, H, 448]");
-  TORCH_CHECK(q_k_pe.dim() == 2 && q_k_pe.size(0) == M && q_k_pe.size(1) == 64 &&
+              "swa_sink_mha_prefill_bf16 expects 16B-aligned BF16 q_kv_nope_v [M_kv, H, 448]");
+  TORCH_CHECK(q_k_pe.dim() == 2 && q_k_pe.size(0) == M_kv && q_k_pe.size(1) == 64 &&
                   q_k_pe.stride(1) == 1 && q_k_pe.scalar_type() == at::kBFloat16 &&
                   (q_k_pe.stride(0) & 7) == 0 &&
                   (reinterpret_cast<uintptr_t>(q_k_pe.data_ptr()) & 15u) == 0u,
-              "swa_sink_mha_prefill_bf16 expects 16B-aligned BF16 q_k_pe [M, 64]");
+              "swa_sink_mha_prefill_bf16 expects 16B-aligned BF16 q_k_pe [M_kv, 64]");
   TORCH_CHECK(query_start_loc.is_contiguous() && query_start_loc.scalar_type() == at::kInt &&
                   seq_lens.is_contiguous() && seq_lens.scalar_type() == at::kInt &&
                   seq_lens.numel() >= num_reqs,
               "swa_sink_mha_prefill_bf16 expects contiguous int32 query_start_loc/seq_lens");
   TORCH_CHECK(out.is_contiguous() && out.dim() == 3 &&
-                  out.size(0) == M && out.size(1) == H && out.size(2) == 256 &&
+                  out.size(0) == M_q && out.size(1) == H && out.size(2) == 256 &&
                   out.scalar_type() == at::kBFloat16 &&
                   (reinterpret_cast<uintptr_t>(out.data_ptr()) & 15u) == 0u,
-              "swa_sink_mha_prefill_bf16 expects contiguous 16B-aligned BF16 out [M, H, 256]");
-  TORCH_CHECK(window_size >= 1, "swa_sink_mha_prefill_bf16 expects window_size >= 1");
+              "swa_sink_mha_prefill_bf16 expects contiguous 16B-aligned BF16 out [M_q, H, 256]");
+  TORCH_CHECK(window_size >= 1 && q_row_offset >= 0 && kv_row_offset >= 0,
+              "swa_sink_mha_prefill_bf16 expects window_size >= 1 and non-negative row offsets");
 
   const __nv_bfloat16* pkv_ptr = nullptr;
   const __nv_bfloat16* pkpe_ptr = nullptr;
@@ -7369,7 +7394,7 @@ void swa_sink_mha_prefill_bf16(
     attr_set_dev = dev;
   }
 
-  const unsigned int max_tiles = static_cast<unsigned int>(((M + 63) >> 6) + num_reqs);
+  const unsigned int max_tiles = static_cast<unsigned int>(((M_q + 63) >> 6) + num_reqs);
   const dim3 grid(max_tiles, static_cast<unsigned int>(H));
   const float scale_log2 = static_cast<float>(sm_scale * 1.4426950408889634);
   swa_sink_mha_prefill_bf16_32h_kernel<<<grid, 128, kDynSmem, stream>>>(
@@ -7393,7 +7418,161 @@ void swa_sink_mha_prefill_bf16(
       static_cast<int32_t>(num_reqs),
       static_cast<int32_t>(window_size - 1),
       static_cast<int32_t>(prefix_cap),
+      static_cast<int32_t>(q_row_offset),
+      static_cast<int32_t>(M_q),
+      static_cast<int32_t>(kv_row_offset),
+      static_cast<int32_t>(M_kv),
       scale_log2);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void swa_sink_mha_prefill_bf16(
+    const at::Tensor& q,
+    const at::Tensor& q_kv_nope_v,
+    const at::Tensor& q_k_pe,
+    const c10::optional<at::Tensor>& prefix_kv_nope_v,
+    const c10::optional<at::Tensor>& prefix_k_pe,
+    const at::Tensor& query_start_loc,
+    const at::Tensor& seq_lens,
+    const c10::optional<at::Tensor>& sinks,
+    at::Tensor& out,
+    double sm_scale,
+    int64_t window_size,
+    int64_t prefix_cap) {
+  TORCH_CHECK(q_kv_nope_v.size(0) == q.size(0),
+              "swa_sink_mha_prefill_bf16 expects M_kv == M_q");
+  swa_sink_mha_prefill_bf16_offset(
+      q,
+      q_kv_nope_v,
+      q_k_pe,
+      prefix_kv_nope_v,
+      prefix_k_pe,
+      query_start_loc,
+      seq_lens,
+      sinks,
+      out,
+      sm_scale,
+      window_size,
+      prefix_cap,
+      0,
+      0);
+}
+
+__global__ void __launch_bounds__(256, 4) pack_moe_sp_latent_route_hy41_kernel(
+    const __nv_bfloat16* __restrict__ latent_ptr,  // [M, 1536] strided (16B aligned)
+    const uint4* __restrict__ topk_w_vec,          // [M, 4] uint4 (16 FP32)
+    const uint4* __restrict__ topk_id_vec,         // [M, 4] uint4 (16 int32)
+    uint4* __restrict__ pack_out_vec,              // [M, 200] uint4 (1600 BF16 = 3200 B)
+    int64_t latent_stride0) {
+  const int64_t row = static_cast<int64_t>(blockIdx.x);
+  const int tx = static_cast<int>(threadIdx.x);
+  uint4* dst = pack_out_vec + row * 200;
+  if (tx < 192) {
+    const uint4* src_lat = reinterpret_cast<const uint4*>(latent_ptr + row * latent_stride0);
+    dst[tx] = src_lat[tx];
+  } else if (tx < 196) {
+    dst[tx] = topk_w_vec[row * 4 + (tx - 192)];
+  } else if (tx < 200) {
+    dst[tx] = topk_id_vec[row * 4 + (tx - 196)];
+  }
+}
+
+__global__ void __launch_bounds__(256, 4) unpack_moe_sp_latent_route_hy41_kernel(
+    const uint4* __restrict__ pack_in_vec,  // [M, 200] uint4 (stride0 in uint4)
+    uint4* __restrict__ latent_out_vec,     // [M, 192] uint4
+    uint4* __restrict__ topk_w_out_vec,     // [M, 4] uint4
+    uint4* __restrict__ topk_id_out_vec,    // [M, 4] uint4
+    int64_t pack_stride0_vec) {
+  const int64_t row = static_cast<int64_t>(blockIdx.x);
+  const int tx = static_cast<int>(threadIdx.x);
+  const uint4* src = pack_in_vec + row * pack_stride0_vec;
+  if (tx < 192) {
+    latent_out_vec[row * 192 + tx] = src[tx];
+  } else if (tx < 196) {
+    topk_w_out_vec[row * 4 + (tx - 192)] = src[tx];
+  } else if (tx < 200) {
+    topk_id_out_vec[row * 4 + (tx - 196)] = src[tx];
+  }
+}
+
+void pack_moe_sp_latent_route_hy41(
+    const at::Tensor& latent_bf16,
+    const at::Tensor& topk_weights_f32,
+    const at::Tensor& topk_ids_i32,
+    at::Tensor& pack_out_bf16) {
+  const int64_t M = latent_bf16.size(0);
+  if (M <= 0) {
+    return;
+  }
+  TORCH_CHECK(latent_bf16.is_cuda() && topk_weights_f32.is_cuda() &&
+                  topk_ids_i32.is_cuda() && pack_out_bf16.is_cuda(),
+              "pack_moe_sp_latent_route_hy41 requires CUDA tensors");
+  TORCH_CHECK(latent_bf16.dim() == 2 && latent_bf16.size(1) == 1536 &&
+                  latent_bf16.stride(1) == 1 && (latent_bf16.stride(0) & 7) == 0 &&
+                  latent_bf16.scalar_type() == at::kBFloat16 &&
+                  (reinterpret_cast<uintptr_t>(latent_bf16.data_ptr()) & 15u) == 0u,
+              "pack_moe_sp_latent_route_hy41 expects 16B-aligned BF16 latent [M, 1536]");
+  TORCH_CHECK(topk_weights_f32.is_contiguous() && topk_weights_f32.dim() == 2 &&
+                  topk_weights_f32.size(0) == M && topk_weights_f32.size(1) == 16 &&
+                  topk_weights_f32.scalar_type() == at::kFloat &&
+                  topk_ids_i32.is_contiguous() && topk_ids_i32.dim() == 2 &&
+                  topk_ids_i32.size(0) == M && topk_ids_i32.size(1) == 16 &&
+                  topk_ids_i32.scalar_type() == at::kInt &&
+                  pack_out_bf16.is_contiguous() && pack_out_bf16.dim() == 2 &&
+                  pack_out_bf16.size(0) == M && pack_out_bf16.size(1) == 1600 &&
+                  pack_out_bf16.scalar_type() == at::kBFloat16 &&
+                  ((reinterpret_cast<uintptr_t>(topk_weights_f32.data_ptr()) |
+                    reinterpret_cast<uintptr_t>(topk_ids_i32.data_ptr()) |
+                    reinterpret_cast<uintptr_t>(pack_out_bf16.data_ptr())) & 15u) == 0u,
+              "pack_moe_sp_latent_route_hy41 tensor shape/alignment mismatch");
+  const c10::cuda::CUDAGuard guard(latent_bf16.device());
+  cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
+  pack_moe_sp_latent_route_hy41_kernel<<<static_cast<unsigned int>(M), 256, 0, stream>>>(
+      reinterpret_cast<const __nv_bfloat16*>(latent_bf16.data_ptr()),
+      reinterpret_cast<const uint4*>(topk_weights_f32.data_ptr()),
+      reinterpret_cast<const uint4*>(topk_ids_i32.data_ptr()),
+      reinterpret_cast<uint4*>(pack_out_bf16.data_ptr()),
+      latent_bf16.stride(0));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void unpack_moe_sp_latent_route_hy41(
+    const at::Tensor& pack_in_bf16,
+    at::Tensor& latent_out_bf16,
+    at::Tensor& topk_weights_out_f32,
+    at::Tensor& topk_ids_out_i32) {
+  const int64_t M = pack_in_bf16.size(0);
+  if (M <= 0) {
+    return;
+  }
+  TORCH_CHECK(pack_in_bf16.is_cuda() && latent_out_bf16.is_cuda() &&
+                  topk_weights_out_f32.is_cuda() && topk_ids_out_i32.is_cuda(),
+              "unpack_moe_sp_latent_route_hy41 requires CUDA tensors");
+  TORCH_CHECK(pack_in_bf16.dim() == 2 && pack_in_bf16.size(1) == 1600 &&
+                  pack_in_bf16.stride(1) == 1 && (pack_in_bf16.stride(0) & 7) == 0 &&
+                  pack_in_bf16.scalar_type() == at::kBFloat16 &&
+                  latent_out_bf16.is_contiguous() && latent_out_bf16.dim() == 2 &&
+                  latent_out_bf16.size(0) == M && latent_out_bf16.size(1) == 1536 &&
+                  latent_out_bf16.scalar_type() == at::kBFloat16 &&
+                  topk_weights_out_f32.is_contiguous() && topk_weights_out_f32.dim() == 2 &&
+                  topk_weights_out_f32.size(0) == M && topk_weights_out_f32.size(1) == 16 &&
+                  topk_weights_out_f32.scalar_type() == at::kFloat &&
+                  topk_ids_out_i32.is_contiguous() && topk_ids_out_i32.dim() == 2 &&
+                  topk_ids_out_i32.size(0) == M && topk_ids_out_i32.size(1) == 16 &&
+                  topk_ids_out_i32.scalar_type() == at::kInt &&
+                  ((reinterpret_cast<uintptr_t>(pack_in_bf16.data_ptr()) |
+                    reinterpret_cast<uintptr_t>(latent_out_bf16.data_ptr()) |
+                    reinterpret_cast<uintptr_t>(topk_weights_out_f32.data_ptr()) |
+                    reinterpret_cast<uintptr_t>(topk_ids_out_i32.data_ptr())) & 15u) == 0u,
+              "unpack_moe_sp_latent_route_hy41 tensor shape/alignment mismatch");
+  const c10::cuda::CUDAGuard guard(pack_in_bf16.device());
+  cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
+  unpack_moe_sp_latent_route_hy41_kernel<<<static_cast<unsigned int>(M), 256, 0, stream>>>(
+      reinterpret_cast<const uint4*>(pack_in_bf16.data_ptr()),
+      reinterpret_cast<uint4*>(latent_out_bf16.data_ptr()),
+      reinterpret_cast<uint4*>(topk_weights_out_f32.data_ptr()),
+      reinterpret_cast<uint4*>(topk_ids_out_i32.data_ptr()),
+      pack_in_bf16.stride(0) >> 3);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -8972,6 +9151,9 @@ TORCH_LIBRARY(hy41_sm121, m) {
   m.def("fused_sigmoid_gate_mul_fp8_quant_bf16(Tensor x, Tensor gate, Tensor(a!) out_fp8, Tensor(b!) scale_out) -> ()");
   m.def("unpack_swa_prefix_fp8_ds_mla_bf16(Tensor kv_rows, Tensor block_table, Tensor query_start_loc, Tensor seq_lens, Tensor(a!) out_kv_c, Tensor(b!) out_k_pe, int block_size, int block_stride_rows, int prefix_cap, int window_minus_1) -> ()");
   m.def("swa_sink_mha_prefill_bf16(Tensor q, Tensor q_kv_nope_v, Tensor q_k_pe, Tensor? prefix_kv_nope_v, Tensor? prefix_k_pe, Tensor query_start_loc, Tensor seq_lens, Tensor? sinks, Tensor(a!) out, float sm_scale, int window_size, int prefix_cap) -> ()");
+  m.def("swa_sink_mha_prefill_bf16_offset(Tensor q, Tensor q_kv_nope_v, Tensor q_k_pe, Tensor? prefix_kv_nope_v, Tensor? prefix_k_pe, Tensor query_start_loc, Tensor seq_lens, Tensor? sinks, Tensor(a!) out, float sm_scale, int window_size, int prefix_cap, int q_row_offset, int kv_row_offset) -> ()");
+  m.def("pack_moe_sp_latent_route_hy41(Tensor latent_bf16, Tensor topk_weights_f32, Tensor topk_ids_i32, Tensor(a!) pack_out_bf16) -> ()");
+  m.def("unpack_moe_sp_latent_route_hy41(Tensor pack_in_bf16, Tensor(a!) latent_out_bf16, Tensor(b!) topk_weights_out_f32, Tensor(c!) topk_ids_out_i32) -> ()");
   m.def("roce_split_allgather_bf16(Tensor inp, Tensor(a!) out, Tensor(b!) counters, int region_base, int recv_off, int flag_off, int send_off, int ctrl_off, int slot_bytes, int stage_index, int tail_index, int rung_index, int arrival_index, int grid_x, int world_size, int rank, int slots, int flag_stride, int hca_count, int neighbor_lanes, bool ring4, int single_lane_max_bytes) -> ()");
   m.def("roce_split_reducescatter_rmsnorm_bf16(Tensor inp, Tensor? weight, Tensor(a!) out, Tensor(b!) counters, int region_base, int recv_off, int flag_off, int send_off, int ctrl_off, int slot_bytes, int stage_index, int tail_index, int rung_index, int arrival_index, int grid_x, int world_size, int rank, int slots, int flag_stride, int hca_count, int neighbor_lanes, bool ring4, int single_lane_max_bytes, float eps) -> ()");
 }
@@ -9009,6 +9191,9 @@ TORCH_LIBRARY_IMPL(hy41_sm121, CUDA, m) {
   m.impl("fused_sigmoid_gate_mul_fp8_quant_bf16", &fused_sigmoid_gate_mul_fp8_quant_bf16);
   m.impl("unpack_swa_prefix_fp8_ds_mla_bf16", &unpack_swa_prefix_fp8_ds_mla_bf16);
   m.impl("swa_sink_mha_prefill_bf16", &swa_sink_mha_prefill_bf16);
+  m.impl("swa_sink_mha_prefill_bf16_offset", &swa_sink_mha_prefill_bf16_offset);
+  m.impl("pack_moe_sp_latent_route_hy41", &pack_moe_sp_latent_route_hy41);
+  m.impl("unpack_moe_sp_latent_route_hy41", &unpack_moe_sp_latent_route_hy41);
   m.impl("roce_split_allgather_bf16", &roce_split_allgather_bf16);
   m.impl("roce_split_reducescatter_rmsnorm_bf16", &roce_split_reducescatter_rmsnorm_bf16);
 }
