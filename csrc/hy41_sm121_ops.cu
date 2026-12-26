@@ -12321,7 +12321,7 @@ TORCH_LIBRARY(hy41_sm121, m) {
   m.def("dfly_lc_dual_rmsnorm_cat_bf16(Tensor hidden, Tensor prev_embed, Tensor h_weight, Tensor e_weight, float h_eps, float e_eps, Tensor(a!) out_cat) -> ()");
   m.def("dfly_conf_survival_gate_f32(Tensor conf_probs, Tensor active, Tensor(a!) cum_surv_buf, Tensor(b!) alive_flag_out, int step, int min_keep_steps, float min_survival) -> ()");
   m.def("dfly_out_proj_add_top2_ptpc_bf16(Tensor low, Tensor? slot_scale, int step, Tensor w_fp8, Tensor w_scale, Tensor? bias, Tensor local_base, Tensor? alive_flag, Tensor(a!) cta_scratch, Tensor(b!) done_cnt, int vocab_start, int valid_vocab, Tensor(c!) pack_out) -> ()");
-  m.def("set_stream_l2_persisting_hy41(int base_ptr, int num_bytes) -> ()");
+  m.def("set_stream_l2_persisting_hy41(int base_ptr, int num_bytes) -> ()", &set_stream_l2_persisting_hy41);
 }
 
 TORCH_LIBRARY_IMPL(hy41_sm121, CUDA, m) {
@@ -12376,5 +12376,4 @@ TORCH_LIBRARY_IMPL(hy41_sm121, CUDA, m) {
   m.impl("dfly_lc_dual_rmsnorm_cat_bf16", &dfly_lc_dual_rmsnorm_cat_bf16);
   m.impl("dfly_conf_survival_gate_f32", &dfly_conf_survival_gate_f32);
   m.impl("dfly_out_proj_add_top2_ptpc_bf16", &dfly_out_proj_add_top2_ptpc_bf16);
-  m.impl("set_stream_l2_persisting_hy41", &set_stream_l2_persisting_hy41);
 }
