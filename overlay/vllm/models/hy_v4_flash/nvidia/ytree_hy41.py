@@ -120,6 +120,10 @@ def spark_hy41_ytree_min_alt_utility_t1() -> float:
     return float(os.environ.get("SPARK_HY41_YTREE_MIN_ALT_UTILITY_T1", "0.105"))
 
 
+def spark_hy41_ytree_temp_calib_beta() -> float:
+    return float(os.environ.get("SPARK_HY41_YTREE_TEMP_BETA", "0.12"))
+
+
 def sampling_params_disallow_ytree(sampling_params: Any) -> bool:
     if sampling_params is None:
         return False
@@ -216,8 +220,10 @@ def _propose_ytree_hy41_kernel(
     req_alt_token_ptr,      # int64 [max_reqs] (out)
     req_insert_pos_ptr,     # int32 [max_reqs] (out)
     logit_tau_split,        # float32
+    tau_split,              # float32
     tau_util_t0,            # float32
     tau_util_t1,            # float32
+    temp_beta,              # float32
     HAS_COPY_STATE: tl.constexpr,
 ):
     req = tl.program_id(0)
@@ -233,7 +239,10 @@ def _propose_ytree_hy41_kernel(
             return
 
     next_prefix_len = tl.load(next_prefix_len_ptr + state)
-    temp = tl.load(temperature_ptr + state)
+    temp = tl.load(temperature_ptr + state).to(tl.float32)
+    use_temp_cal = (temp > 0.0) & (temp_beta > 0.0)
+    inv_t = tl.where(use_temp_cal, 1.0 / tl.maximum(temp, 1e-4), 1.0)
+    step_mass = tl.where(use_temp_cal, 1.0 / (1.0 + temp_beta * temp), 1.0)
     tau_util = tl.where(temp == 0.0, tau_util_t0, tau_util_t1)
 
     # Derive trunk survivals S_0 .. S_6 strictly from AllGathered Top-2 logit
@@ -241,21 +250,21 @@ def _propose_ytree_hy41_kernel(
     # This guarantees:
     #   1) 100% bit-identical (has_tree, split_d, alt_token, insert_pos) across TP=2 ranks.
     #   2) 0 perturbation of AdaptiveVerification's 2-step confidence_head ring buffer.
-    m0 = tl.load(margins_ptr + req * margin_stride + 0)
-    m1 = tl.load(margins_ptr + req * margin_stride + 1)
-    m2 = tl.load(margins_ptr + req * margin_stride + 2)
-    m3 = tl.load(margins_ptr + req * margin_stride + 3)
-    m4 = tl.load(margins_ptr + req * margin_stride + 4)
-    m5 = tl.load(margins_ptr + req * margin_stride + 5)
-    m6 = tl.load(margins_ptr + req * margin_stride + 6)
+    m0 = tl.load(margins_ptr + req * margin_stride + 0) * inv_t
+    m1 = tl.load(margins_ptr + req * margin_stride + 1) * inv_t
+    m2 = tl.load(margins_ptr + req * margin_stride + 2) * inv_t
+    m3 = tl.load(margins_ptr + req * margin_stride + 3) * inv_t
+    m4 = tl.load(margins_ptr + req * margin_stride + 4) * inv_t
+    m5 = tl.load(margins_ptr + req * margin_stride + 5) * inv_t
+    m6 = tl.load(margins_ptr + req * margin_stride + 6) * inv_t
 
-    q0 = 1.0 / (1.0 + tl.math.exp(-tl.clamp(m0, -20.0, 20.0)))
-    q1 = 1.0 / (1.0 + tl.math.exp(-tl.clamp(m1, -20.0, 20.0)))
-    q2 = 1.0 / (1.0 + tl.math.exp(-tl.clamp(m2, -20.0, 20.0)))
-    q3 = 1.0 / (1.0 + tl.math.exp(-tl.clamp(m3, -20.0, 20.0)))
-    q4 = 1.0 / (1.0 + tl.math.exp(-tl.clamp(m4, -20.0, 20.0)))
-    q5 = 1.0 / (1.0 + tl.math.exp(-tl.clamp(m5, -20.0, 20.0)))
-    q6 = 1.0 / (1.0 + tl.math.exp(-tl.clamp(m6, -20.0, 20.0)))
+    q0 = step_mass / (1.0 + tl.math.exp(-tl.clamp(m0, -20.0, 20.0)))
+    q1 = step_mass / (1.0 + tl.math.exp(-tl.clamp(m1, -20.0, 20.0)))
+    q2 = step_mass / (1.0 + tl.math.exp(-tl.clamp(m2, -20.0, 20.0)))
+    q3 = step_mass / (1.0 + tl.math.exp(-tl.clamp(m3, -20.0, 20.0)))
+    q4 = step_mass / (1.0 + tl.math.exp(-tl.clamp(m4, -20.0, 20.0)))
+    q5 = step_mass / (1.0 + tl.math.exp(-tl.clamp(m5, -20.0, 20.0)))
+    q6 = step_mass / (1.0 + tl.math.exp(-tl.clamp(m6, -20.0, 20.0)))
 
     s0 = q0
     s1 = s0 * q1
@@ -273,9 +282,11 @@ def _propose_ytree_hy41_kernel(
     for d in tl.static_range(0, 6):
         tok_d = tl.load(draft_tokens_ptr + req * draft_stride + d)
         ru_d = tl.load(runner_up_ptr + req * ru_stride + d)
-        md = tl.load(margins_ptr + req * margin_stride + d)
-        p1_d = 1.0 / (1.0 + tl.math.exp(-tl.clamp(md, -20.0, 20.0)))
-        p2_d = 1.0 - p1_d
+        md_raw = tl.load(margins_ptr + req * margin_stride + d)
+        md = md_raw * inv_t
+        sig_d = 1.0 / (1.0 + tl.math.exp(-tl.clamp(md, -20.0, 20.0)))
+        p1_d = step_mass * sig_d
+        p2_d = step_mass * (1.0 - sig_d)
         s_prev = tl.where(
             d == 0,
             1.0,
@@ -295,7 +306,7 @@ def _propose_ytree_hy41_kernel(
             & pool_ok
             & (ru_d >= 0)
             & (ru_d != tok_d)
-            & (md < logit_tau_split)
+            & tl.where(use_temp_cal, p1_d < tau_split, md_raw < logit_tau_split)
             & (u_d >= tau_util)
             & (u_d > s6)
         )
@@ -1892,8 +1903,10 @@ class Hy41YTreeManager:
             self.req_alt_token,
             self.req_insert_pos,
             float(logit_tau),
+            float(tau_s),
             float(spark_hy41_ytree_min_alt_utility_t0()),
             float(spark_hy41_ytree_min_alt_utility_t1()),
+            float(spark_hy41_ytree_temp_calib_beta()),
             HAS_COPY_STATE=has_copy_state,
         )
         if idx_mapping_np is not None:
