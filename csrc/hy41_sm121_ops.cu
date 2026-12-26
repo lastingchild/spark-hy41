@@ -8784,8 +8784,11 @@ __global__ void __launch_bounds__(256, 4) unswizzle_humming_active_experts_fp4_h
     const int32_t* __restrict__ counts_ptr,
     uint8_t* __restrict__ out_w_ptr,
     uint8_t* __restrict__ out_sf_ptr,
-    int32_t w_bytes_per_exp,
-    int32_t sf_bytes_per_exp,
+    int32_t hum_w_stride,
+    int32_t hum_sf_stride,
+    int32_t out_w_bytes_per_exp,
+    int32_t out_sf_bytes_per_exp,
+    bool nibble_mode,
     bool nib_swap) {
   const int exp_id = static_cast<int>(blockIdx.y);
   if (counts_ptr[exp_id] <= 0) {
@@ -8793,18 +8796,28 @@ __global__ void __launch_bounds__(256, 4) unswizzle_humming_active_experts_fp4_h
   }
   const int32_t tid = static_cast<int32_t>(blockIdx.x) * 256 + static_cast<int32_t>(threadIdx.x);
   const int32_t stride = static_cast<int32_t>(gridDim.x) * 256;
-  const uint8_t* hw = hum_w_ptr + static_cast<int64_t>(exp_id) * w_bytes_per_exp;
-  uint8_t* ow = out_w_ptr + static_cast<int64_t>(exp_id) * w_bytes_per_exp;
-  for (int32_t i = tid; i < w_bytes_per_exp; i += stride) {
-    uint8_t b = hw[w_idx_ptr[i]];
-    if (nib_swap) {
-      b = static_cast<uint8_t>(((b & 0x0Fu) << 4) | ((b >> 4) & 0x0Fu));
+  const uint8_t* hw = hum_w_ptr + static_cast<int64_t>(exp_id) * hum_w_stride;
+  uint8_t* ow = out_w_ptr + static_cast<int64_t>(exp_id) * out_w_bytes_per_exp;
+  if (nibble_mode) {
+    const int2* w_nib_pairs = reinterpret_cast<const int2*>(w_idx_ptr);
+    for (int32_t i = tid; i < out_w_bytes_per_exp; i += stride) {
+      const int2 np = w_nib_pairs[i];
+      const uint8_t vlo = (hw[np.x >> 1] >> ((np.x & 1) << 2)) & 0x0Fu;
+      const uint8_t vhi = (hw[np.y >> 1] >> ((np.y & 1) << 2)) & 0x0Fu;
+      ow[i] = static_cast<uint8_t>(vlo | (vhi << 4));
     }
-    ow[i] = b;
+  } else {
+    for (int32_t i = tid; i < out_w_bytes_per_exp; i += stride) {
+      uint8_t b = hw[w_idx_ptr[i]];
+      if (nib_swap) {
+        b = static_cast<uint8_t>(((b & 0x0Fu) << 4) | ((b >> 4) & 0x0Fu));
+      }
+      ow[i] = b;
+    }
   }
-  const uint8_t* hs = hum_sf_ptr + static_cast<int64_t>(exp_id) * sf_bytes_per_exp;
-  uint8_t* os = out_sf_ptr + static_cast<int64_t>(exp_id) * sf_bytes_per_exp;
-  for (int32_t i = tid; i < sf_bytes_per_exp; i += stride) {
+  const uint8_t* hs = hum_sf_ptr + static_cast<int64_t>(exp_id) * hum_sf_stride;
+  uint8_t* os = out_sf_ptr + static_cast<int64_t>(exp_id) * out_sf_bytes_per_exp;
+  for (int32_t i = tid; i < out_sf_bytes_per_exp; i += stride) {
     os[i] = hs[sf_idx_ptr[i]];
   }
 }
@@ -8822,21 +8835,25 @@ void unswizzle_humming_active_experts_fp4_hy41(
   if (E <= 0) {
     return;
   }
-  const int64_t wb = hum_w.size(1);
-  const int64_t sb = hum_sf.size(1);
+  const int64_t hum_wb = hum_w.size(1);
+  const int64_t hum_sb = hum_sf.size(1);
+  const int64_t out_wb = out_w.size(1);
+  const int64_t out_sb = out_sf.size(1);
   TORCH_CHECK(hum_w.is_cuda() && hum_sf.is_cuda() && w_byte_idx.is_cuda() &&
                   sf_byte_idx.is_cuda() && counts.is_cuda() && out_w.is_cuda() && out_sf.is_cuda(),
               "unswizzle_humming_active_experts_fp4_hy41 requires CUDA tensors");
+  const bool nibble_mode = (w_byte_idx.numel() == 2 * out_wb);
   TORCH_CHECK(hum_w.is_contiguous() && hum_sf.is_contiguous() &&
                   w_byte_idx.is_contiguous() && sf_byte_idx.is_contiguous() &&
                   counts.is_contiguous() && out_w.is_contiguous() && out_sf.is_contiguous() &&
-                  w_byte_idx.numel() == wb && sf_byte_idx.numel() == sb &&
-                  counts.numel() >= E && out_w.sizes() == hum_w.sizes() &&
-                  out_sf.sizes() == hum_sf.sizes(),
+                  (nibble_mode || w_byte_idx.numel() == out_wb) &&
+                  sf_byte_idx.numel() == out_sb &&
+                  counts.numel() >= E && out_w.size(0) == E && out_sf.size(0) == E &&
+                  (!nibble_mode || (reinterpret_cast<uintptr_t>(w_byte_idx.data_ptr()) & 7u) == 0u),
               "unswizzle_humming_active_experts_fp4_hy41 tensor shape mismatch");
   const c10::cuda::CUDAGuard guard(hum_w.device());
   cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
-  const unsigned int bx = static_cast<unsigned int>(std::min<int64_t>(32, (wb + 255) >> 8));
+  const unsigned int bx = static_cast<unsigned int>(std::min<int64_t>(32, (out_wb + 255) >> 8));
   const dim3 grid(bx, static_cast<unsigned int>(E));
   unswizzle_humming_active_experts_fp4_hy41_kernel<<<grid, 256, 0, stream>>>(
       hum_w.data_ptr<uint8_t>(),
@@ -8846,8 +8863,11 @@ void unswizzle_humming_active_experts_fp4_hy41(
       counts.data_ptr<int32_t>(),
       out_w.data_ptr<uint8_t>(),
       out_sf.data_ptr<uint8_t>(),
-      static_cast<int32_t>(wb),
-      static_cast<int32_t>(sb),
+      static_cast<int32_t>(hum_wb),
+      static_cast<int32_t>(hum_sb),
+      static_cast<int32_t>(out_wb),
+      static_cast<int32_t>(out_sb),
+      nibble_mode,
       nib_swap);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }

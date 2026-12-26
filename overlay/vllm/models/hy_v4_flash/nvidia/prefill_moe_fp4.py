@@ -91,15 +91,14 @@ def _probe_zero_copy_humming_input_schema(
 ) -> tuple[Any, Any] | None:
     """Test on 1 expert (<2 MiB) if Humming W4A4 or W4A8 shares exact byte layout with W4A16."""
     try:
-        from vllm.utils.humming import (
-            HummingInputSchema,
-            prepare_layer_config,
-            transform_humming_tensors,
-        )
+        from humming.transform import prepare_layer_config, transform_humming_tensors
+        from vllm.utils.humming import HummingInputSchema
     except Exception:
         return None
 
+    dev = sample_1e["weight"].device
     try:
+        base_t = {k: v.clone() for k, v in sample_1e.items()}
         base_cfg_1 = prepare_layer_config(
             shape_n=shape_n,
             shape_k=shape_k,
@@ -110,10 +109,10 @@ def _probe_zero_copy_humming_input_schema(
             has_bias=has_bias,
             num_experts=1,
             torch_dtype=param_dtype,
+            device=dev,
+            tensors=base_t,
         )
-        t_base = transform_humming_tensors(
-            base_cfg_1, {k: v.clone() for k, v in sample_1e.items()}
-        )
+        t_base = transform_humming_tensors(base_cfg_1, base_t)
     except Exception:
         return None
 
@@ -135,6 +134,7 @@ def _probe_zero_copy_humming_input_schema(
                 param_dtype=param_dtype,
                 num_experts=1,
             )
+            cand_t = {k: v.clone() for k, v in sample_1e.items()}
             cand_cfg_1 = prepare_layer_config(
                 shape_n=shape_n,
                 shape_k=shape_k,
@@ -145,10 +145,10 @@ def _probe_zero_copy_humming_input_schema(
                 has_bias=has_bias,
                 num_experts=1,
                 torch_dtype=param_dtype,
+                device=dev,
+                tensors=cand_t,
             )
-            t_cand = transform_humming_tensors(
-                cand_cfg_1, {k: v.clone() for k, v in sample_1e.items()}
-            )
+            t_cand = transform_humming_tensors(cand_cfg_1, cand_t)
             same = set(t_base.keys()) == set(t_cand.keys()) and all(
                 t_base[k].shape == t_cand[k].shape
                 and t_base[k].element_size() == t_cand[k].element_size()
@@ -174,7 +174,7 @@ def _probe_bijective_fp4_unswizzle_map(
     param_dtype: torch.dtype,
     sample_1e: dict[str, torch.Tensor],
 ) -> BijectiveHummingFp4Map | None:
-    """Recover & verify 1-expert inverse byte/scale map for Humming W4A16 -> canonical NVFP4."""
+    """Recover & verify 1-expert nibble-level inverse map for Humming W4A16 -> canonical NVFP4."""
     w_raw = sample_1e.get("weight")
     sf_raw = sample_1e.get("weight_scale")
     if w_raw is None or sf_raw is None or not w_raw.is_cuda or not sf_raw.is_cuda:
@@ -185,8 +185,10 @@ def _probe_bijective_fp4_unswizzle_map(
         return _BIJECTIVE_MAP_CACHE[cache_key]
 
     try:
-        from vllm.utils.humming import prepare_layer_config, transform_humming_tensors
+        from humming.transform import prepare_layer_config, transform_humming_tensors
 
+        device = w_raw.device
+        cfg_t = {k: v.clone() for k, v in sample_1e.items()}
         cfg_1 = prepare_layer_config(
             shape_n=shape_n,
             shape_k=shape_k,
@@ -197,8 +199,11 @@ def _probe_bijective_fp4_unswizzle_map(
             has_bias=has_bias,
             num_experts=1,
             torch_dtype=param_dtype,
+            device=device,
+            tensors=cfg_t,
         )
         raw_w_bytes = shape_n * (shape_k // 2)
+        raw_w_nibs = raw_w_bytes * 2
         raw_sf_bytes = shape_n * (shape_k // 16)
         if w_raw.numel() * w_raw.element_size() != raw_w_bytes:
             _BIJECTIVE_MAP_CACHE[cache_key] = None
@@ -207,12 +212,11 @@ def _probe_bijective_fp4_unswizzle_map(
             _BIJECTIVE_MAP_CACHE[cache_key] = None
             return None
 
-        device = w_raw.device
-        # Probe byte bijection using 7 base-8 passes of positive E2M1 pairs (low=1..7, high=0..6)
-        # avoiding -0 (0x8) so even value-preserving FP4->FP32->FP4 transforms stay bijective.
-        w_ids = torch.arange(raw_w_bytes, device=device, dtype=torch.int64)
+        # 8 passes of 3-bit octal digits (0..7, avoiding -0 = 0x8) encode up to 8^8 = 16,777,216
+        # individual 4-bit nibbles (> 2,359,296 nibbles in 1536x1536), recovering ANY arbitrary
+        # sub-byte/lop3/row/col nibble permutation in Humming's W4A16 repack_weight!
+        nib_ids = torch.arange(raw_w_nibs, device=device, dtype=torch.int64)
         sf_ids = torch.arange(raw_sf_bytes, device=device, dtype=torch.int64)
-        # 8 distinct positive exact E4M3 scale bytes: exponents 4..11, mantissa 0 -> (e << 3)
         e4m3_palette = torch.tensor(
             [0x20, 0x28, 0x30, 0x38, 0x40, 0x48, 0x50, 0x58],
             device=device,
@@ -222,31 +226,14 @@ def _probe_bijective_fp4_unswizzle_map(
         for d in range(8):
             inv_e4m3[int(e4m3_palette[d].item())] = d
 
-        hum_w_acc = None
-        hum_sf_acc = None
-        nib_swapped = False
-
-        # Test nibble orientation on pass 0: (lo=1, hi=2) -> 0x21 vs swapped 0x12
-        t_orient = {k: v.clone() for k, v in sample_1e.items()}
-        t_orient["weight"].view(torch.uint8).fill_(0x21)
-        t_orient["weight_scale"].view(torch.uint8).fill_(0x38)
-        out_orient = transform_humming_tensors(cfg_1, t_orient)
-        orient_bytes = out_orient["weight"].contiguous().view(torch.uint8)
-        if bool((orient_bytes == 0x12).all().item()):
-            nib_swapped = True
-        elif not bool((orient_bytes == 0x21).all().item()):
-            # Mixed sub-byte nibble transpose across rows: fall back cleanly to Tier 1/3.
-            _BIJECTIVE_MAP_CACHE[cache_key] = None
-            return None
-
-        # 4 base-64 byte passes (64^4 = 16,777,216 > 1,179,648 bytes) using non-negative nibbles 0..7
-        for p in range(4):
-            digits64 = (w_ids >> (6 * p)) & 0x3F
-            lo_nib = (digits64 & 0x7).to(torch.uint8)
-            hi_nib = ((digits64 >> 3) & 0x7).to(torch.uint8)
-            probe_w_u8 = (lo_nib | (hi_nib << 4)).view_as(w_raw.view(torch.uint8))
-
-            s_dig = (sf_ids >> (3 * p)) & 0x7 if p < 4 else torch.zeros_like(sf_ids)
+        hum_nib_acc: torch.Tensor | None = None
+        hum_sf_acc: torch.Tensor | None = None
+        for p in range(8):
+            w_dig = ((nib_ids >> (3 * p)) & 0x7).to(torch.uint8)
+            probe_w_u8 = (w_dig[0::2] | (w_dig[1::2] << 4)).view_as(
+                w_raw.view(torch.uint8)
+            )
+            s_dig = (sf_ids >> (3 * p)) & 0x7 if p < 6 else torch.zeros_like(sf_ids)
             probe_sf_u8 = e4m3_palette[s_dig].view_as(sf_raw.view(torch.uint8))
 
             tp = {k: v.clone() for k, v in sample_1e.items()}
@@ -254,74 +241,87 @@ def _probe_bijective_fp4_unswizzle_map(
             tp["weight_scale"].view(torch.uint8).copy_(probe_sf_u8)
             out_p = transform_humming_tensors(cfg_1, tp)
 
-            hw = out_p["weight"].contiguous().view(torch.uint8).view(-1)
-            if nib_swapped:
-                hw = ((hw & 0x0F) << 4) | ((hw >> 4) & 0x0F)
-            rec_d64 = (hw & 0x07).to(torch.int64) | (((hw >> 4) & 0x07).to(torch.int64) << 3)
-            hum_w_acc = rec_d64 if hum_w_acc is None else (hum_w_acc | (rec_d64 << (6 * p)))
-
-            hs = out_p["weight_scale"].contiguous().view(torch.uint8).view(-1)
-            rec_sd = inv_e4m3[hs.to(torch.int64)]
-            hum_sf_acc = rec_sd if hum_sf_acc is None else (hum_sf_acc | (rec_sd << (3 * p)))
-
-        # Remaining 2 passes for 18-bit sf_ids (8^6 = 262,144 > 147,456)
-        for p in range(4, 6):
-            s_dig = (sf_ids >> (3 * p)) & 0x7
-            tp = {k: v.clone() for k, v in sample_1e.items()}
-            tp["weight"].view(torch.uint8).fill_(0x11)
-            tp["weight_scale"].view(torch.uint8).copy_(
-                e4m3_palette[s_dig].view_as(sf_raw.view(torch.uint8))
+            hw_u8 = out_p["weight"].contiguous().view(torch.uint8).view(-1)
+            hw_nibs = torch.empty(hw_u8.numel() * 2, device=device, dtype=torch.int64)
+            hw_nibs[0::2] = (hw_u8 & 0x07).to(torch.int64)
+            hw_nibs[1::2] = ((hw_u8 >> 4) & 0x07).to(torch.int64)
+            hum_nib_acc = (
+                hw_nibs if hum_nib_acc is None else (hum_nib_acc | (hw_nibs << (3 * p)))
             )
-            out_p = transform_humming_tensors(cfg_1, tp)
-            hs = out_p["weight_scale"].contiguous().view(torch.uint8).view(-1)
-            rec_sd = inv_e4m3[hs.to(torch.int64)]
-            assert hum_sf_acc is not None
-            hum_sf_acc = hum_sf_acc | (rec_sd << (3 * p))
 
-        assert hum_w_acc is not None and hum_sf_acc is not None
-        if (
-            hum_w_acc.numel() != raw_w_bytes
-            or hum_sf_acc.numel() != raw_sf_bytes
-            or int(hum_w_acc.min().item()) < 0
-            or int(hum_w_acc.max().item()) >= raw_w_bytes
-            or int(hum_sf_acc.min().item()) < 0
-            or int(hum_sf_acc.max().item()) >= raw_sf_bytes
-        ):
+            if p < 6:
+                hs = out_p["weight_scale"].contiguous().view(torch.uint8).view(-1)
+                rec_sd = inv_e4m3[hs.to(torch.int64)]
+                hum_sf_acc = (
+                    rec_sd if hum_sf_acc is None else (hum_sf_acc | (rec_sd << (3 * p)))
+                )
+
+        assert hum_nib_acc is not None and hum_sf_acc is not None
+        valid_nib = (hum_nib_acc >= 0) & (hum_nib_acc < raw_w_nibs)
+        valid_sf = (hum_sf_acc >= 0) & (hum_sf_acc < raw_sf_bytes)
+        w_nib_idx = torch.full((raw_w_nibs,), -1, device=device, dtype=torch.int32)
+        h_nib_arange = torch.arange(hum_nib_acc.numel(), device=device, dtype=torch.int32)
+        w_nib_idx[hum_nib_acc[valid_nib]] = h_nib_arange[valid_nib]
+
+        sf_byte_idx = torch.full((raw_sf_bytes,), -1, device=device, dtype=torch.int32)
+        h_sf_arange = torch.arange(hum_sf_acc.numel(), device=device, dtype=torch.int32)
+        sf_byte_idx[hum_sf_acc[valid_sf]] = h_sf_arange[valid_sf]
+
+        if int(w_nib_idx.min().item()) < 0 or int(sf_byte_idx.min().item()) < 0:
             _BIJECTIVE_MAP_CACHE[cache_key] = None
             return None
 
-        w_byte_idx = torch.empty(raw_w_bytes, device=device, dtype=torch.int32)
-        w_byte_idx[hum_w_acc] = torch.arange(
-            raw_w_bytes, device=device, dtype=torch.int32
-        )
-        sf_byte_idx = torch.empty(raw_sf_bytes, device=device, dtype=torch.int32)
-        sf_byte_idx[hum_sf_acc] = torch.arange(
-            raw_sf_bytes, device=device, dtype=torch.int32
-        )
-
-        # Fail-closed verification on real sample_1e expert 0!
-        real_hum = transform_humming_tensors(
-            cfg_1, {k: v.clone() for k, v in sample_1e.items()}
-        )
-        rec_w = real_hum["weight"].contiguous().view(torch.uint8).view(-1)[w_byte_idx]
-        if nib_swapped:
-            rec_w = ((rec_w & 0x0F) << 4) | ((rec_w >> 4) & 0x0F)
-        rec_sf = (
-            real_hum["weight_scale"].contiguous().view(torch.uint8).view(-1)[sf_byte_idx]
-        )
-        if not (
-            torch.equal(rec_w, w_raw.contiguous().view(torch.uint8).view(-1))
-            and torch.equal(rec_sf, sf_raw.contiguous().view(torch.uint8).view(-1))
-        ):
-            _BIJECTIVE_MAP_CACHE[cache_key] = None
-            return None
+        # Fail-closed verification on BOTH real sample_1e expert 0 AND full 16-code signed E2M1!
+        for check_mode in range(2):
+            tc = {k: v.clone() for k, v in sample_1e.items()}
+            if check_mode == 1:
+                gen = torch.Generator(device="cpu")
+                gen.manual_seed(20261226)
+                rnd_w = torch.randint(
+                    0, 256, (raw_w_bytes,), generator=gen, dtype=torch.uint8
+                ).to(device)
+                # Replace only -0 nibbles (0x8) with +0 (0x0) if repack canonicalizes -0 -> +0
+                rnd_lo = rnd_w & 0x0F
+                rnd_hi = (rnd_w >> 4) & 0x0F
+                rnd_lo = torch.where(rnd_lo == 0x08, torch.zeros_like(rnd_lo), rnd_lo)
+                rnd_hi = torch.where(rnd_hi == 0x08, torch.zeros_like(rnd_hi), rnd_hi)
+                tc["weight"].view(torch.uint8).view(-1).copy_(rnd_lo | (rnd_hi << 4))
+            ref_w_u8 = tc["weight"].contiguous().view(torch.uint8).view(-1).clone()
+            ref_sf_u8 = tc["weight_scale"].contiguous().view(torch.uint8).view(-1).clone()
+            real_hum = transform_humming_tensors(cfg_1, tc)
+            hw_real = real_hum["weight"].contiguous().view(torch.uint8).view(-1)
+            lo_src = w_nib_idx[0::2]
+            hi_src = w_nib_idx[1::2]
+            rec_lo = (hw_real[lo_src >> 1] >> ((lo_src & 1) * 4)) & 0x0F
+            rec_hi = (hw_real[hi_src >> 1] >> ((hi_src & 1) * 4)) & 0x0F
+            rec_w = rec_lo | (rec_hi << 4)
+            rec_sf = (
+                real_hum["weight_scale"]
+                .contiguous()
+                .view(torch.uint8)
+                .view(-1)[sf_byte_idx]
+            )
+            # Allow canonicalized -0 (0x8) == +0 (0x0) on real checkpoint weights
+            ref_lo = ref_w_u8 & 0x0F
+            ref_hi = (ref_w_u8 >> 4) & 0x0F
+            rec_lo_c = torch.where(rec_lo == 0x08, torch.zeros_like(rec_lo), rec_lo)
+            rec_hi_c = torch.where(rec_hi == 0x08, torch.zeros_like(rec_hi), rec_hi)
+            ref_lo_c = torch.where(ref_lo == 0x08, torch.zeros_like(ref_lo), ref_lo)
+            ref_hi_c = torch.where(ref_hi == 0x08, torch.zeros_like(ref_hi), ref_hi)
+            if not (
+                torch.equal(rec_lo_c, ref_lo_c)
+                and torch.equal(rec_hi_c, ref_hi_c)
+                and torch.equal(rec_sf, ref_sf_u8)
+            ):
+                _BIJECTIVE_MAP_CACHE[cache_key] = None
+                return None
 
         bmap = BijectiveHummingFp4Map(
             shape_n=shape_n,
             shape_k=shape_k,
-            w_byte_idx=w_byte_idx,
-            w_nib_swap=nib_swapped,
-            sf_byte_idx=sf_byte_idx,
+            w_byte_idx=w_nib_idx.contiguous(),
+            w_nib_swap=False,
+            sf_byte_idx=sf_byte_idx.contiguous(),
         )
         _BIJECTIVE_MAP_CACHE[cache_key] = bmap
         return bmap
@@ -400,17 +400,19 @@ def finalize_humming_prefill_moe_setup(layer: Any) -> None:
     if not isinstance(zc_map, dict) or "w13" not in zc_map or "w2" not in zc_map:
         return
     try:
+        from humming.transform import prepare_layer_config
         from vllm.model_executor.layers.fused_moe.experts.fused_humming_moe import (
             HummingGroupedExperts,
             HummingIndexedExperts,
         )
-        from vllm.model_executor.layers.quantization.utils.humming_utils import (
+        from vllm.model_executor.layers.quantization.utils.humming.moe import (
             get_humming_moe_quant_config,
-            input_schema_to_quant_key,
             make_humming_moe_kernel,
+        )
+        from vllm.model_executor.layers.quantization.utils.humming.schema import (
+            input_schema_to_quant_key,
             weight_schema_to_quant_key,
         )
-        from vllm.utils.humming import prepare_layer_config
 
         in_w13, n13, k13, ws13 = zc_map["w13"]
         in_w2, n2, k2, ws2 = zc_map["w2"]
@@ -419,6 +421,7 @@ def finalize_humming_prefill_moe_setup(layer: Any) -> None:
         num_experts = int(layer.moe_config.num_local_experts)
         has_bias = bool(layer.moe_config.has_bias)
         param_dtype = layer.params_dtype
+        dev = layer.w13_weight.device
 
         cfg_w13 = prepare_layer_config(
             shape_n=n13,
@@ -430,6 +433,7 @@ def finalize_humming_prefill_moe_setup(layer: Any) -> None:
             has_bias=has_bias,
             num_experts=num_experts,
             torch_dtype=param_dtype,
+            device=dev,
         )
         cfg_w2 = prepare_layer_config(
             shape_n=n2,
@@ -441,6 +445,7 @@ def finalize_humming_prefill_moe_setup(layer: Any) -> None:
             has_bias=has_bias,
             num_experts=num_experts,
             torch_dtype=param_dtype,
+            device=dev,
         )
         saved_in = layer.input_schemas
         try:

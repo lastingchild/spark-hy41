@@ -2370,13 +2370,17 @@ def patch_sm121_layer_kernels(vllm_root: Path) -> None:
         / "layers"
         / "quantization"
         / "utils"
-        / "humming_utils.py"
+        / "humming"
+        / "moe.py"
     )
     _patch_once(
         p_hutils,
         "inspect_humming_sublayer_pre_transform",
-        "    # Step 3: Prepare layer metadata and transform weights\n"
+        "        allow_fp8_sm100=False,\n"
+        "    )\n"
         "    config = _prepare_and_transform_sublayer(",
+        "        allow_fp8_sm100=False,\n"
+        "    )\n"
         "    from vllm.models.hy_v4_flash.nvidia.prefill_moe_fp4 import (\n"
         "        inspect_humming_sublayer_pre_transform,\n"
         "    )\n"
@@ -2391,7 +2395,6 @@ def patch_sm121_layer_kernels(vllm_root: Path) -> None:
         "        param_dtype=param_dtype,\n"
         "        sublayer_tensors=_extract_sublayer_tensors(layer, sublayer_name),\n"
         "    )\n"
-        "    # Step 3: Prepare layer metadata and transform weights\n"
         "    config = _prepare_and_transform_sublayer(",
     )
     _patch_once(
