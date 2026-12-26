@@ -57,6 +57,7 @@ LK_ETA="${DFLY21_LK_ETA:-3.0}"
 DPACE_ALPHA="${DFLY21_DPACE_ALPHA:-0.60}"
 E2E_TV_WEIGHT="${DFLY21_E2E_TV_WEIGHT:-0.5}"
 CONF_WEIGHT="${DFLY21_CONF_WEIGHT:-0.15}"
+FREEZE_CONFIDENCE_HEAD="${DFLY21_FREEZE_CONFIDENCE_HEAD:-1}" # 1 = keep Stock T=0 confidence_head for PROFILE=fast AdaptiveVerification
 VAL_ANCHORS="${DFLY21_VAL_ANCHORS:-24}"
 EVAL_EVERY="${DFLY21_EVAL_EVERY:-30}"
 NUM_PROMPTS="${DFLY21_NUM_PROMPTS:-8000}"
@@ -206,12 +207,17 @@ case "$cmd" in
       --nnodes=2 --nproc_per_node=1
       --master_addr="$MASTER" --master_port="$TRAIN_PORT"
     )
+    _conf_args=(--freeze-confidence-head)
+    if [ "$FREEZE_CONFIDENCE_HEAD" = "0" ]; then
+      _conf_args=(--train-confidence-head)
+    fi
     script_cli=(
       /workspace/dfly21/work/train_dfly21_cpt.py
       --mode online-vllm
       --model /models/hy41
       --rollouts "/workspace/dfly21/$(basename "$ROLLOUT_JSONL")"
       "${_val_args[@]}"
+      "${_conf_args[@]}"
       --output "/workspace/dfly21/$(basename "$SIDECAR_OUT")"
       --stage "$STAGE"
       --objective "$OBJECTIVE"

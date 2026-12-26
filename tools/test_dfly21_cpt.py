@@ -1169,6 +1169,81 @@ class TestDFly21CPTPipeline(unittest.TestCase):
         self.assertGreater(val_after["serve_slot0_p1"], val_before["serve_slot0_p1"] + 0.1)
         self.assertLess(val_after["conf_mae"], val_before["conf_mae"])
 
+    def test_11_freeze_confidence_head_preserves_91_key_strict_sidecar(self) -> None:
+        from safetensors.torch import load_file
+
+        torch.manual_seed(109)
+        cfg = _mini_config()
+        model = cpt.TrainableDFly21Model(cfg, dtype=torch.float32, gradient_checkpointing=False)
+        emb_w = torch.randn((cfg.vocab_size, cfg.hidden_size), dtype=torch.float32) * 0.08
+        lm_w = torch.randn((cfg.vocab_size, cfg.hidden_size), dtype=torch.float32) * 0.08
+        model.bind_frozen_target_heads(embed_weight=emb_w, lm_head_local_weight=lm_w)
+
+        conf_w_before = model.confidence_head.proj.weight.detach().clone()
+        conf_b_before = model.confidence_head.proj.bias.detach().clone()
+        trainable_n, total_n = model.configure_stage(2, freeze_confidence_head=True)
+        self.assertLess(trainable_n, total_n)
+        self.assertFalse(model.confidence_head.proj.weight.requires_grad)
+        self.assertFalse(model.confidence_head.proj.bias.requires_grad)
+
+        opt = cpt.HeadwiseMuonAdamW(
+            model,
+            lr=1.0e-3,
+            min_lr=1.0e-3,
+            total_steps=2,
+            warmup_ratio=0.0,
+            optimizer_type="adamw",
+        )
+        self.assertNotIn("confidence_head.proj.weight", opt.param_names)
+        self.assertNotIn("confidence_head.proj.bias", opt.param_names)
+
+        loss_fn = cpt.DFly21AcceptanceLoss(
+            objective="serving-greedy",
+            temperature=0.9,
+            kl_temperature=1.0,
+            reverse_kl_weight=0.0,
+            topk=16,
+            conf_loss_weight=0.0,
+            tp_size=1,
+        )
+        seq_len = 48
+        toks = torch.randint(8, cfg.vocab_size, (seq_len,), dtype=torch.long)
+        t_pre = torch.randn((seq_len, cfg.hidden_size), dtype=torch.float32) * 0.2
+        t_post = torch.nn.functional.normalize(t_pre, dim=-1) * (cfg.hidden_size ** 0.5)
+        p_kv = [
+            torch.randn((seq_len, cfg.kv_lora_rank + cfg.qk_rope_head_dim), dtype=torch.float32) * 0.2
+            for _ in range(cfg.num_hidden_layers)
+        ]
+        p_idx = [
+            torch.arange(cfg.target_index_topk, dtype=torch.int32).unsqueeze(0).expand(seq_len, -1).clone()
+            for _ in range(cfg.num_hidden_layers)
+        ]
+        batch = cpt.build_anchor_batch_tensors(
+            token_ids=toks,
+            anchors=[18, 26],
+            target_prenorm=t_pre,
+            target_postnorm=t_post,
+            paired_ckv_kpe=p_kv,
+            paired_topk_idx=p_idx,
+            num_slots=cfg.logit_correction_num_slots,
+        )
+        opt.zero_grad()
+        cpt.train_step_on_sequence_features(
+            model, loss_fn, batch, anchor_chunk=2, grad_accum_scale=1.0, global_step=0
+        )
+        opt.step()
+
+        self.assertTrue(torch.equal(model.confidence_head.proj.weight, conf_w_before))
+        self.assertTrue(torch.equal(model.confidence_head.proj.bias, conf_b_before))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sidecar = Path(tmp) / "frozen_conf.safetensors"
+            cpt.export_dfly21_sidecar_safetensors(model, sidecar, only_trainable=False)
+            sd = load_file(str(sidecar))
+            self.assertEqual(set(sd.keys()), set(cfg.expected_serving_shapes().keys()))
+            self.assertIn("model.dfly_layers.confidence_head.proj.weight", sd)
+            self.assertIn("model.dfly_layers.confidence_head.proj.bias", sd)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

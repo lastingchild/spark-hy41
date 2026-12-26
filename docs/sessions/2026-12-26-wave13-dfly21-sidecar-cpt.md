@@ -49,3 +49,21 @@ Wave 13 implements the proven **Tencent AngelSpec (`arXiv:2607.25852v1`) + DFly2
     ./scripts/train_dfly21_tp2.sh train     # 2) run TP=2 CPT on HEAD+WORKER & sync consolidated BF16 sidecar
     ./scripts/train_dfly21_tp2.sh serve     # 3) relaunch tp2.sh with DFLY_OVERRIDE_PATH mounted :ro
     ```
+
+## 4. CPT v3 Retraining (`3.33M` Tokens), `confidence_head` Calibration & Y-Tree `k=1` Fix (2026-12-27)
+
+- **Corpus & Disjoint Holdout (`val80`)**:
+  - Merged `1,151` deduplicated `Hy4.1-flash` (`T=0.9, top_p=1.0`) trajectories (`3,332,815` response tokens: `330 reasoning_math_swe`, `312 ko_prose`, `302 en_prose`, `207 code_structured`; `803 high / 348 no_think`) with `0` prompt overlap against `val80_rollouts.jsonl` (`80` trajectories, `221,579` response tokens, `1,920` fixed blocks = `13,440` draft slots).
+- **Serving-Greedy Marginal Forward KL (`--objective serving-greedy`, `T_kl=1.0, rev_kl=0.0, topk=1024`)**:
+  - Because `DFly2.1` drafts `[x_a, MASK, ..., MASK]` in parallel without observing intermediate draft tokens $x_{a+1..a+k-1}$, pure `T_kl=1.0` Forward KL recovers the exact arithmetic marginal posterior $\mathbb{E}[P_T(\cdot \mid x_{\le a+k})]$ that maximizes greedy draft acceptance on Slots `1..6`, whereas Reverse KL collapses onto geometric-mean zero-avoidance.
+  - Across `240` scale-aware `AdamW` steps (`lr=3.0e-6 -> 5.0e-7` trunk, `2.5x` heads, `0.25x` 1-D norms, `0.05x` `gate1`/`gate2`), unseen `val80` climbed monotonically: `serve_E[tok/step]` `3.5748 -> 3.5945 (+0.0197)`, `p0` `72.46% -> 73.66% (+1.20%p)`, `ytree_p0` `82.09% -> 82.87% (+0.78%p)`, `ko_prose p0` `68.9% -> 72.4% (+3.5%p)`, `en_prose p0` `65.0% -> 66.9% (+1.9%p)`.
+- **Two Critical Live-Serving Discoveries & Fixes**:
+  1. **`--freeze-confidence-head` Default (`train_dfly21_cpt.py`, `train_dfly21_tp2.sh`)**: `PROFILE=fast` `AdaptiveVerification` (`SPARK_HY41_AV_VERIFY_COST_SCALE=2.6`, `MIN_SURVIVAL=0.08`) is calibrated to Stock `DFly2.1`'s `T=0` `confidence_head` (`~0.75`). Training `confidence_head` against `T=0.9` `serve_p1` shifted `confidence_head.proj.bias` by `150.8%` and truncated `61.3%` of steps to `k=1` (`q_len=2`). Keeping `confidence_head` frozen at Stock `T=0` weights (while still exporting all `91` tensors for `SPARK_HY41_DFLY_OVERRIDE_STRICT=1`, `sha256=fb19acd9db6601ec...`) restores optimal draft-depth selection.
+  2. **`ytree_hy41.py` `k=1` (`q_len=2`) Slot-0 Drop Bug (`overlay/vllm/models/hy_v4_flash/nvidia/ytree_hy41.py:406`)**: `_prepare_ytree_hy41_batch_kernel` gated `is_pure_decode` on `q_len >= 3` instead of `q_len >= 2` (needed only for `use_tree`), setting `p_tok = -1` and forcing `0%` Slot-0 acceptance on every step where `AdaptiveVerification` chose `num_drafts = 1` (`23.6%` of steps even on Stock!). Relaxing `is_pure_decode` to `q_len >= 2` while keeping `(q_len >= 3)` inside `use_tree` lifts live Slot-0 `acc/ver` from `48.61%` (Stock) -> `55.91%` (Sidecar) -> `60.42%` (Sidecar + `ytree` fix) and `mean_acc_len` from `2.2830 -> 2.4172 -> 2.4597` (`+7.74%`).
+- **Live TP=2 `PROFILE=fast` DecodeBench (`C=1`, `T=0.9, top_p=1.0`, `max_tokens=2048`, `n=4` per cell, `avg / med tok/s`)**:
+  - `prose` (`thinking=False`): `34.12 / 34.14` (Stock) -> `36.99 / 36.95` (Sidecar, `+8.4%`) -> **`38.57 / 38.53`** (Sidecar + `ytree`, **`+13.0% / +12.9%`**)
+  - `prose` (`thinking=True`): `34.87 / 34.83` (Stock) -> `35.77 / 36.08` (Sidecar, `+2.6% / +3.6%`) -> **`38.05 / 38.07`** (Sidecar + `ytree`, **`+9.1% / +9.3%`**)
+  - `code` (`thinking=False`): `78.10 / 78.31` (Stock) -> `83.51 / 82.05` (Sidecar, `+6.9% / +4.8%`) -> **`84.39 / 85.27`** (Sidecar + `ytree`, **`+8.1% / +8.9%`**)
+  - `structured` (`thinking=True`): `75.50 / 72.18` (Stock) -> `76.75 / 75.87` (Sidecar, `+1.7% / +5.1%`) -> **`80.02 / 80.73`** (Sidecar + `ytree`, **`+6.0% / +11.8%`**)
+  - `structured` (`thinking=False`): `140.24 / 140.28` (Stock) -> `140.73 / 140.55` (Sidecar) -> `139.68 / 139.68` (Sidecar + `ytree`, parity within `0.5 sd`)
+  - `code` (`thinking=True`): `44.01 / 44.49` (`sd=3.35`, Stock) -> `43.31 / 43.10` (`sd=1.33`, Sidecar) -> `42.27 / 42.80` (`sd=1.9`, Sidecar + `ytree`, within `0.5 sd` of Stock `<think>` length variance)

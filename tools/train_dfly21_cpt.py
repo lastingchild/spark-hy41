@@ -778,16 +778,26 @@ class TrainableDFly21Model(nn.Module):
         assert self.frozen_embed_weight is not None
         return F.embedding(token_ids, self.frozen_embed_weight)
 
-    def configure_stage(self, stage: int) -> tuple[int, int]:
-        """Stage 1 = heads/fusion only (~65M); Stage 2 = full 5L + heads (~0.85B)."""
+    def configure_stage(
+        self, stage: int, *, freeze_confidence_head: bool = False
+    ) -> tuple[int, int]:
+        """Stage 1 = heads/fusion only (~65M); Stage 2 = full 5L + heads (~0.85B).
+
+        When `freeze_confidence_head=True`, `confidence_head.proj.{weight,bias}` stay frozen at
+        Stock `T=0` calibration so live `PROFILE=fast` `AdaptiveVerification` (`VERIFY_COST_SCALE=2.6`)
+        and `dfly_conf_survival_gate` retain their exact Stock draft-depth distribution, while
+        `export_dfly21_sidecar_safetensors(..., only_trainable=False)` still exports all 91 keys.
+        """
         if stage not in (1, 2):
             raise ValueError(f"stage must be 1 or 2, got {stage}")
         train_trunk = stage == 2
         for p in self.layers.parameters():
             p.requires_grad = train_trunk
-        for mod in (self.mtp_fusion, self.final_norm, self.logit_correction, self.confidence_head):
+        for mod in (self.mtp_fusion, self.final_norm, self.logit_correction):
             for p in mod.parameters():
                 p.requires_grad = True
+        for p in self.confidence_head.parameters():
+            p.requires_grad = not bool(freeze_confidence_head)
         trainable = sum(p.numel() for p in self.parameters() if p.requires_grad)
         total = sum(p.numel() for p in self.parameters())
         return trainable, total
@@ -2675,6 +2685,20 @@ def run_training_cli(argv: list[str] | None = None) -> int:
     ap.add_argument("--loss-blend", choices=("convex", "additive"), default="convex")
     ap.add_argument("--e2e-warmup-steps", type=int, default=0)
     ap.add_argument("--conf-loss-weight", type=float, default=0.15)
+    conf_grp = ap.add_mutually_exclusive_group()
+    conf_grp.add_argument(
+        "--freeze-confidence-head",
+        dest="freeze_confidence_head",
+        action="store_true",
+        default=True,
+        help="Keep confidence_head frozen at Stock T=0 calibration for PROFILE=fast AdaptiveVerification (default)",
+    )
+    conf_grp.add_argument(
+        "--train-confidence-head",
+        dest="freeze_confidence_head",
+        action="store_false",
+        help="Recalibrate confidence_head to T=0.9 serve_p1 (requires re-tuning VERIFY_COST_SCALE in tp2.sh)",
+    )
     ap.add_argument("--vocab-chunk", type=int, default=8192)
     ap.add_argument("--kv-cache-memory-bytes", type=int, default=4 * (1024 ** 3))
     ap.add_argument("--save-every", type=int, default=100)
@@ -2723,7 +2747,10 @@ def run_training_cli(argv: list[str] | None = None) -> int:
             embed_weight=emb_w,
             lm_head_local_weight=lm_w[model.vocab_start : model.vocab_end].contiguous(),
         )
-        trainable_n, total_n = model.configure_stage(args.stage)
+        trainable_n, total_n = model.configure_stage(
+            args.stage, freeze_confidence_head=args.freeze_confidence_head
+        )
+        eff_conf_w = 0.0 if args.freeze_confidence_head else args.conf_loss_weight
         steps = args.max_steps or 10
         opt = HeadwiseMuonAdamW(
             model,
@@ -2743,7 +2770,7 @@ def run_training_cli(argv: list[str] | None = None) -> int:
             dpace_alpha=args.dpace_alpha,
             e2e_tv_weight=args.e2e_tv_weight,
             loss_blend=args.loss_blend,
-            conf_loss_weight=args.conf_loss_weight,
+            conf_loss_weight=eff_conf_w,
             tp_size=world_size,
             tp_group=tp_group,
         )
@@ -2870,7 +2897,10 @@ def run_training_cli(argv: list[str] | None = None) -> int:
             model, args.model, load_frozen_heads=True, resume_override=args.resume_override
         )
 
-    trainable_n, total_n = model.configure_stage(args.stage)
+    trainable_n, total_n = model.configure_stage(
+        args.stage, freeze_confidence_head=args.freeze_confidence_head
+    )
+    eff_conf_w = 0.0 if args.freeze_confidence_head else args.conf_loss_weight
 
     if args.mode == "train-cache":
         if args.cache_dir is None:
@@ -2915,7 +2945,7 @@ def run_training_cli(argv: list[str] | None = None) -> int:
         e2e_tv_weight=args.e2e_tv_weight,
         loss_blend=args.loss_blend,
         e2e_warmup_steps=args.e2e_warmup_steps,
-        conf_loss_weight=args.conf_loss_weight,
+        conf_loss_weight=eff_conf_w,
         vocab_chunk=args.vocab_chunk,
         tp_size=world_size,
         tp_group=tp_group,
@@ -2926,7 +2956,8 @@ def run_training_cli(argv: list[str] | None = None) -> int:
             f"[DFly2.1 CPT] mode={args.mode} obj={args.objective} stage={args.stage} tp={world_size} "
             f"trainable={trainable_n:,}/{total_n:,} opt={args.optimizer} lr={args.lr:g}->{args.min_lr:g} "
             f"T={args.temperature} T_kl={args.kl_temperature} rev_kl={args.reverse_kl_weight} "
-            f"topk={args.topk} dpace={args.dpace_alpha} conf_w={args.conf_loss_weight} "
+            f"topk={args.topk} dpace={args.dpace_alpha} conf_w={eff_conf_w} "
+            f"freeze_conf={args.freeze_confidence_head} "
             f"samples={len(dataset_items)} opt_steps={est_opt_steps}",
             flush=True,
         )
@@ -3011,6 +3042,7 @@ def run_training_cli(argv: list[str] | None = None) -> int:
             "reverse_kl_weight": str(args.reverse_kl_weight),
             "topk": str(args.topk),
             "dpace_alpha": str(args.dpace_alpha),
+            "freeze_confidence_head": str(args.freeze_confidence_head),
         }
         if val_res is not None:
             md["val_serve_tok_per_step"] = f"{val_res['serve_tok_per_step']:.5f}"
