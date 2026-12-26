@@ -49,7 +49,7 @@ _ROCE_SPLIT_MIN_ROWS: int = max(
     16, _parse_int("SPARK_HY41_SM121_ROCE_SPLIT_MIN_ROWS", 89)
 )
 _ENABLE_ROUTER_TOPK: bool = _parse_flag("SPARK_HY41_SM121_ROUTER_TOPK")
-_ENABLE_FUSED_ROUTER: bool = _parse_flag("SPARK_HY41_SM121_FUSED_ROUTER", "1")
+_ENABLE_FUSED_ROUTER: bool = _parse_flag("SPARK_HY41_SM121_FUSED_ROUTER", "0")
 _FUSED_ROUTER_MAX_M: int = max(
     1, min(64, _parse_int("SPARK_HY41_SM121_FUSED_ROUTER_MAX_M", 64))
 )
@@ -90,10 +90,13 @@ _ENABLE_W8A16_BLOCK: bool = _parse_flag("SPARK_HY41_SM121_W8A16_BLOCK", "1")
 _W8A16_BLOCK_MAX_M: int = max(0, _parse_int("SPARK_HY41_SM121_W8A16_MAX_M", 64))
 _ENABLE_UNIFIED_PTPC_FP8: bool = _parse_flag("SPARK_HY41_UNIFIED_PTPC_FP8", "1")
 _ENABLE_PTPC_DECODE_PAIR: bool = _parse_flag("SPARK_HY41_PTPC_DECODE_PAIR", "1")
-_ENABLE_PTPC_GATED_O_PROJ: bool = _parse_flag("SPARK_HY41_PTPC_GATED_O_PROJ", "1")
+_ENABLE_PTPC_GATED_O_PROJ: bool = _parse_flag("SPARK_HY41_PTPC_GATED_O_PROJ", "0")
 _ENABLE_DFLY_FUSED_LC: bool = _parse_flag("SPARK_HY41_DFLY_FUSED_LC", "1")
 _ENABLE_DFLY_SURVIVAL_GATE: bool = _parse_flag("SPARK_HY41_DFLY_SURVIVAL_GATE", "0")
-_ENABLE_DFLY_L2_PERSIST: bool = _parse_flag("SPARK_HY41_DFLY_L2_PERSIST", "1")
+_ENABLE_DFLY_L2_PERSIST: bool = _parse_flag("SPARK_HY41_DFLY_L2_PERSIST", "0")
+_DFLY_FUSED_OUT_PROJ_MAX_B: int = max(
+    0, _parse_int("SPARK_HY41_DFLY_FUSED_OUT_PROJ_MAX_B", 1)
+)
 _DFLY_SURVIVAL_MIN_KEEP: int = max(
     2, _parse_int("SPARK_HY41_AV_MIN_DRAFTS", 0)
 )
@@ -4474,7 +4477,7 @@ def try_dfly_out_proj_add_top2_ptpc_bf16(
         or low.shape[1] != 128
         or low.stride(1) != 1
         or int(low.shape[0]) <= 0
-        or int(low.shape[0]) > 64
+        or int(low.shape[0]) > min(64, _DFLY_FUSED_OUT_PROJ_MAX_B)
         or w_row.dtype != torch.float8_e4m3fn
         or not w_row.is_contiguous()
         or w_row.ndim != 2

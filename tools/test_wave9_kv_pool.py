@@ -238,6 +238,7 @@ def test_encoder_budget_and_shard_fadvise() -> None:
     )
 
     os.environ["SPARK_HY41_RELEASE_SHARD_PAGECACHE"] = "1"
+    prev_rolling = os.environ.get("SPARK_HY41_ROLLING_PREFETCH")
     fadvise_modes: list[int] = []
     orig_fadvise = getattr(os, "posix_fadvise", None)
     if orig_fadvise is not None:
@@ -252,6 +253,9 @@ def test_encoder_budget_and_shard_fadvise() -> None:
             sf2 = os.path.join(td, "model-00002-of-00002.safetensors")
             save_file({"w1": torch.arange(1024, dtype=torch.float32)}, sf1)
             save_file({"w2": torch.arange(512, dtype=torch.float32)}, sf2)
+
+            # 1. Non-rolling `safe_open` path: evicts shard 1 upon advancing to shard 2
+            os.environ["SPARK_HY41_ROLLING_PREFETCH"] = "0"
             it = safetensors_weights_iterator([sf1, sf2], use_tqdm_on_load=False)
             n1, t1 = next(it)
             assert n1 == "w1" and t1.numel() == 1024
@@ -269,7 +273,30 @@ def test_encoder_budget_and_shard_fadvise() -> None:
                     os.POSIX_FADV_DONTNEED,
                     os.POSIX_FADV_DONTNEED,
                 ], f"Expected 2 DONTNEED calls, got {fadvise_modes}"
+
+            # 2. Default Wave 9c rolling `preadv` prefetcher path: evicts both shards
+            fadvise_modes.clear()
+            os.environ["SPARK_HY41_ROLLING_PREFETCH"] = "1"
+            got_rolling = [
+                (k, v.numel())
+                for k, v in safetensors_weights_iterator(
+                    [sf1, sf2], use_tqdm_on_load=False
+                )
+            ]
+            assert got_rolling == [("w1", 1024), ("w2", 512)]
+            if orig_fadvise is not None:
+                dontneed_calls = [
+                    m for m in fadvise_modes if m == os.POSIX_FADV_DONTNEED
+                ]
+                assert dontneed_calls == [
+                    os.POSIX_FADV_DONTNEED,
+                    os.POSIX_FADV_DONTNEED,
+                ], f"Expected 2 rolling DONTNEED calls, got {fadvise_modes}"
     finally:
+        if prev_rolling is None:
+            os.environ.pop("SPARK_HY41_ROLLING_PREFETCH", None)
+        else:
+            os.environ["SPARK_HY41_ROLLING_PREFETCH"] = prev_rolling
         if orig_fadvise is not None:
             os.posix_fadvise = orig_fadvise  # type: ignore[assignment]
     print(
