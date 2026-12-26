@@ -257,6 +257,17 @@ SPARK_HY41_PACK_SWA_STATE_BUCKETS="${SPARK_HY41_PACK_SWA_STATE_BUCKETS:-$_DEF_PA
 SPARK_HY41_COMPACT_DFLY_BUFFERS="${SPARK_HY41_COMPACT_DFLY_BUFFERS:-$_DEF_COMPACT_DFLY}"
 SPARK_HY41_RELEASE_SHARD_PAGECACHE="${SPARK_HY41_RELEASE_SHARD_PAGECACHE:-1}"
 SPARK_HY41_MM_ENCODER_CACHE_TOKENS="${SPARK_HY41_MM_ENCODER_CACHE_TOKENS:-4096}"
+SPARK_HY41_ROLLING_PREFETCH="${SPARK_HY41_ROLLING_PREFETCH:-1}"
+SPARK_HY41_PREFETCH_THREADS="${SPARK_HY41_PREFETCH_THREADS:-4}"
+SPARK_HY41_PREFETCH_MAX_SHARD_MB="${SPARK_HY41_PREFETCH_MAX_SHARD_MB:-4096}"
+SPARK_HY41_PREFETCH_MIN_HEADROOM_GIB="${SPARK_HY41_PREFETCH_MIN_HEADROOM_GIB:-8.0}"
+SPARK_HY41_AV_CURVE_CACHE="${SPARK_HY41_AV_CURVE_CACHE:-1}"
+SPARK_HY41_AV_FAST_PROFILE="${SPARK_HY41_AV_FAST_PROFILE:-1}"
+SPARK_HY41_AV_PROFILE_MAX_TOKENS="${SPARK_HY41_AV_PROFILE_MAX_TOKENS:-2048}"
+SPARK_HY41_AV_PROFILE_GRAPH_REPLAYS="${SPARK_HY41_AV_PROFILE_GRAPH_REPLAYS:-3}"
+SPARK_HY41_AV_PROFILE_TAIL_REPLAYS="${SPARK_HY41_AV_PROFILE_TAIL_REPLAYS:-2}"
+SPARK_HY41_AV_CACHE_VALIDATE_TOL="${SPARK_HY41_AV_CACHE_VALIDATE_TOL:-0.20}"
+SPARK_HY41_SKIP_FIXED_KV_PROFILE_RUN="${SPARK_HY41_SKIP_FIXED_KV_PROFILE_RUN:-1}"
 
 SPEC_CONFIG="${SPEC_CONFIG-$_DEF_SPEC_CONFIG}"
 MEMGUARD_DIR="${MEMGUARD_DIR:-$HOME/.local/libexec/spark-hy41}"
@@ -268,7 +279,10 @@ MEMGUARD_STEADY_GIB="${MEMGUARD_STEADY_GIB:-3}"
 MEMGUARD_STEADY_INTERVAL="${MEMGUARD_STEADY_INTERVAL:-2}"
 MEMGUARD_WARN_GIB="${MEMGUARD_WARN_GIB:-0}"
 WAIT_HEALTH_SECONDS="${WAIT_HEALTH_SECONDS:-600}"
-DEFRAG_BEFORE_START="${DEFRAG_BEFORE_START:-1}"
+WAIT_HEALTH_POLL_INTERVAL="${WAIT_HEALTH_POLL_INTERVAL:-0.5}"
+# auto: retain hot Python/CUDA .so page cache (~4.5 GiB) when MemAvailable >= DEFRAG_DROP_CACHES_BELOW_GIB (still compacts memory); 1: force drop_caches=3; 0: skip
+DEFRAG_BEFORE_START="${DEFRAG_BEFORE_START:-auto}"
+DEFRAG_DROP_CACHES_BELOW_GIB="${DEFRAG_DROP_CACHES_BELOW_GIB:-110}"
 
 # SparkNet v0.9.4 Zero-SM DirectMesh + RoCE-only defaults (saves ~3.4 GiB/rank UMA & avoids GB10 PyNCCL cuMem Xid 43)
 VLLM_DISABLE_PYNCCL="${VLLM_DISABLE_PYNCCL:-1}"
@@ -401,6 +415,17 @@ env_args=(
   -e "SPARK_HY41_COMPACT_DFLY_BUFFERS=${SPARK_HY41_COMPACT_DFLY_BUFFERS}"
   -e "SPARK_HY41_RELEASE_SHARD_PAGECACHE=${SPARK_HY41_RELEASE_SHARD_PAGECACHE}"
   -e "SPARK_HY41_MM_ENCODER_CACHE_TOKENS=${SPARK_HY41_MM_ENCODER_CACHE_TOKENS}"
+  -e "SPARK_HY41_ROLLING_PREFETCH=${SPARK_HY41_ROLLING_PREFETCH}"
+  -e "SPARK_HY41_PREFETCH_THREADS=${SPARK_HY41_PREFETCH_THREADS}"
+  -e "SPARK_HY41_PREFETCH_MAX_SHARD_MB=${SPARK_HY41_PREFETCH_MAX_SHARD_MB}"
+  -e "SPARK_HY41_PREFETCH_MIN_HEADROOM_GIB=${SPARK_HY41_PREFETCH_MIN_HEADROOM_GIB}"
+  -e "SPARK_HY41_AV_CURVE_CACHE=${SPARK_HY41_AV_CURVE_CACHE}"
+  -e "SPARK_HY41_AV_FAST_PROFILE=${SPARK_HY41_AV_FAST_PROFILE}"
+  -e "SPARK_HY41_AV_PROFILE_MAX_TOKENS=${SPARK_HY41_AV_PROFILE_MAX_TOKENS}"
+  -e "SPARK_HY41_AV_PROFILE_GRAPH_REPLAYS=${SPARK_HY41_AV_PROFILE_GRAPH_REPLAYS}"
+  -e "SPARK_HY41_AV_PROFILE_TAIL_REPLAYS=${SPARK_HY41_AV_PROFILE_TAIL_REPLAYS}"
+  -e "SPARK_HY41_AV_CACHE_VALIDATE_TOL=${SPARK_HY41_AV_CACHE_VALIDATE_TOL}"
+  -e "SPARK_HY41_SKIP_FIXED_KV_PROFILE_RUN=${SPARK_HY41_SKIP_FIXED_KV_PROFILE_RUN}"
   -e "VLLM_DISABLE_PYNCCL=${VLLM_DISABLE_PYNCCL}"
   -e "VLLM_ROCE_ALLREDUCE=${VLLM_ROCE_ALLREDUCE}"
   -e "VLLM_ROCE_CPU_AFFINITY=${VLLM_ROCE_CPU_AFFINITY}"
@@ -498,10 +523,15 @@ fi
 q() { printf '%q ' "$@"; }
 
 sync_memguard() {
+  local pids=()
   for node in "$HEAD" "$WORKER"; do
-    tar -C "$ROOT/scripts" -cf - memguard.sh memguard-start.sh \
-      | ssh "$node" "mkdir -p \"$MEMGUARD_DIR\" && tar -xf - -C \"$MEMGUARD_DIR\" && chmod 755 \"$MEMGUARD_DIR/memguard.sh\" \"$MEMGUARD_DIR/memguard-start.sh\""
+    (
+      tar -C "$ROOT/scripts" -cf - memguard.sh memguard-start.sh \
+        | ssh "$node" "mkdir -p \"$MEMGUARD_DIR\" && tar -xf - -C \"$MEMGUARD_DIR\" && chmod 755 \"$MEMGUARD_DIR/memguard.sh\" \"$MEMGUARD_DIR/memguard-start.sh\""
+    ) &
+    pids+=("$!")
   done
+  for pid in "${pids[@]}"; do wait "$pid"; done
 }
 
 arm_memguard() {
@@ -563,7 +593,7 @@ wait_for_health() {
       done
     fi
     tick=$((tick + 1))
-    sleep 2
+    sleep "$WAIT_HEALTH_POLL_INTERVAL"
   done
   echo "Timed out after ${WAIT_HEALTH_SECONDS}s waiting for API health" >&2
   return 1
@@ -578,19 +608,39 @@ case "${1:-}" in
     else
       image="$DEFAULT_IMAGE"
     fi
-    for node in "$HEAD" "$WORKER"; do
-      ssh "$node" "docker image inspect $image >/dev/null && test -f $MODEL/config.json" \
-        || { echo "$node: missing $image or $MODEL" >&2; exit 1; }
-      if [ -n "${WEIGHTLESS_STEER_PATH:-}" ]; then
-        ssh "$node" "test -f $(printf '%q' "$WEIGHTLESS_STEER_PATH")" || { echo "$node: missing WEIGHTLESS_STEER_PATH=$WEIGHTLESS_STEER_PATH" >&2; exit 1; }
-      fi
-    done
+    prep_pids=()
     for node in "$WORKER" "$HEAD"; do
-      stop_memguard "$node"
-      ssh "$node" "sudo -n mkdir -p $(q "$CACHE_DIR/humming" "$CACHE_DIR/dj" "$CACHE_DIR/tilelang_home"); docker rm -f $NAME >/dev/null 2>&1 || true; sudo -n rm -f /dev/shm/psm_* /dev/shm/sem.mp-* 2>/dev/null || true"
-      if [ "$DEFRAG_BEFORE_START" = "1" ]; then
-        ssh "$node" "sudo -n sync && echo 3 | sudo -n tee /proc/sys/vm/drop_caches >/dev/null && echo 1 | sudo -n tee /proc/sys/vm/compact_memory >/dev/null && sleep 2"
-      fi
+      (
+        steer_chk="true"
+        if [ -n "${WEIGHTLESS_STEER_PATH:-}" ]; then
+          steer_chk="test -f $(printf '%q' "$WEIGHTLESS_STEER_PATH")"
+        fi
+        ssh "$node" "
+          set -e
+          docker image inspect $(printf '%q' "$image") >/dev/null
+          test -f $(printf '%q' "$MODEL/config.json")
+          $steer_chk
+          sudo -n systemctl stop ${NAME}-memguard.service >/dev/null 2>&1 || true
+          sudo -n systemctl reset-failed ${NAME}-memguard.service >/dev/null 2>&1 || true
+          sudo -n mkdir -p $(q "$CACHE_DIR/humming" "$CACHE_DIR/dj" "$CACHE_DIR/tilelang_home" "$CACHE_DIR/hy41_av_curves")
+          docker rm -f $(printf '%q' "$NAME") >/dev/null 2>&1 || true
+          sudo -n rm -f /dev/shm/psm_* /dev/shm/sem.mp-* 2>/dev/null || true
+          if [ $(printf '%q' "$DEFRAG_BEFORE_START") = '1' ]; then
+            sudo -n sync && echo 3 | sudo -n tee /proc/sys/vm/drop_caches >/dev/null && echo 1 | sudo -n tee /proc/sys/vm/compact_memory >/dev/null
+          elif [ $(printf '%q' "$DEFRAG_BEFORE_START") = 'auto' ]; then
+            avail_kb=\$(awk '/^MemAvailable:/ {print \$2}' /proc/meminfo)
+            min_kb=\$(( ${DEFRAG_DROP_CACHES_BELOW_GIB} * 1048576 ))
+            if [ \"\${avail_kb:-0}\" -lt \"\$min_kb\" ]; then
+              sudo -n sync && echo 3 | sudo -n tee /proc/sys/vm/drop_caches >/dev/null
+            fi
+            echo 1 | sudo -n tee /proc/sys/vm/compact_memory >/dev/null || true
+          fi
+        " || { echo "$node: pre-flight check or cleanup failed ($image / $MODEL)" >&2; exit 1; }
+      ) &
+      prep_pids+=("$!")
+    done
+    for pid in "${prep_pids[@]}"; do
+      wait "$pid" || exit 1
     done
 
     eff_cap_bytes="$KV_CACHE_MAX_BYTES"
@@ -627,8 +677,11 @@ case "${1:-}" in
 
     if [ "$MEMGUARD_ENABLE" = "1" ]; then
       sync_memguard
-      arm_memguard "$WORKER" startup prelaunch
-      arm_memguard "$HEAD" startup prelaunch
+      arm_memguard "$WORKER" startup prelaunch &
+      _mg_w=$!
+      arm_memguard "$HEAD" startup prelaunch &
+      _mg_h=$!
+      wait "$_mg_w" && wait "$_mg_h"
     fi
     head_host_ip="${HEAD_HOST_IP:-$MASTER}"
     worker_host_ip="${WORKER_HOST_IP:-${WORKER_SYNC_IP:-}}"
@@ -638,13 +691,19 @@ case "${1:-}" in
     worker_env_args=("${env_args[@]}")
     [ -n "$worker_host_ip" ] && worker_env_args+=(-e "VLLM_HOST_IP=$worker_host_ip")
     head_env_args=("${env_args[@]}" -e "VLLM_HOST_IP=$head_host_ip")
-    ssh "$WORKER" "docker run -d --name $NAME $(q "${run_args[@]}" "${worker_env_args[@]}" "$image" "${serve[@]}" "$@" --node-rank 1 --headless)"
-    ssh "$HEAD" "docker run -d --name $NAME $(q "${run_args[@]}" "${head_env_args[@]}" "$image" "${serve[@]}" "$@" --node-rank 0)"
+    ssh "$WORKER" "docker run -d --name $NAME $(q "${run_args[@]}" "${worker_env_args[@]}" "$image" "${serve[@]}" "$@" --node-rank 1 --headless)" &
+    _run_w=$!
+    ssh "$HEAD" "docker run -d --name $NAME $(q "${run_args[@]}" "${head_env_args[@]}" "$image" "${serve[@]}" "$@" --node-rank 0)" &
+    _run_h=$!
+    wait "$_run_w" && wait "$_run_h"
     if [ "${NO_WAIT:-0}" != "1" ]; then
       wait_for_health
       if [ "$MEMGUARD_ENABLE" = "1" ]; then
-        arm_memguard "$HEAD" steady running
-        arm_memguard "$WORKER" steady running
+        arm_memguard "$HEAD" steady running &
+        _smg_h=$!
+        arm_memguard "$WORKER" steady running &
+        _smg_w=$!
+        wait "$_smg_h" && wait "$_smg_w"
       fi
     fi
     ;;

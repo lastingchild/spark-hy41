@@ -5543,6 +5543,98 @@ def patch_wave9_kv_pool_and_uma(vllm_root: Path) -> None:
     )
 
 
+def patch_wave9c_startup_accel(vllm_root: Path) -> None:
+    # 1. Rolling 1-shard-ahead multi-threaded `os.preadv` safetensors prefetcher
+    #    (4 threads @ 5.21 GB/s vs 1.04 GB/s QD=1 mmap faults across 251,904 MoE keys;
+    #     bounded <=2 shards in page cache, skips >4 GiB FlashEngram shards).
+    p_wutils = vllm_root / "model_executor" / "model_loader" / "weight_utils.py"
+    _patch_once(
+        p_wutils,
+        "iter_safetensors_shards_rolling_hy41",
+        "    leftover_state_dict: dict[str, torch.Tensor] = {}\n"
+        "    for st_file in tqdm(",
+        "    if safetensors_load_strategy not in (\"eager\", \"torchao\"):\n"
+        "        from vllm.models.hy_v4_flash.nvidia.startup_accel import (\n"
+        "            iter_safetensors_shards_rolling_hy41,\n"
+        "        )\n"
+        "        _hy41_rolling_it = iter_safetensors_shards_rolling_hy41(\n"
+        "            sorted_files=sorted_files,\n"
+        "            loading_desc=loading_desc,\n"
+        "            enable_bar=enable_tqdm(use_tqdm_on_load),\n"
+        "            bar_format=_BAR_FORMAT,\n"
+        "            local_expert_ids=local_expert_ids,\n"
+        "            should_skip_weight_fn=should_skip_weight,\n"
+        "            release_page_cache_fn=_release_page_cache,\n"
+        "        )\n"
+        "        if _hy41_rolling_it is not None:\n"
+        "            yield from _hy41_rolling_it\n"
+        "            return\n"
+        "    leftover_state_dict: dict[str, torch.Tensor] = {}\n"
+        "    for st_file in tqdm(",
+    )
+
+    # 2. AdaptiveVerification fast M<=2048 tail schedule + curve capture for disk cache
+    p_av = vllm_root / "v1" / "worker" / "gpu" / "spec_decode" / "adaptive_verification.py"
+    _patch_once(
+        p_av,
+        "build_av_profile_batches_hy41",
+        "        max_num_tokens = self.req_states.max_num_batched_tokens\n"
+        "        size = self._cudagraph_limit = capture_sizes[-1] if capture_sizes else 0",
+        "        from vllm.models.hy_v4_flash.nvidia.startup_accel import (\n"
+        "            build_av_profile_batches_hy41,\n"
+        "        )\n"
+        "        _hy41_fast_batches = build_av_profile_batches_hy41(self, capture_sizes)\n"
+        "        if _hy41_fast_batches is not None:\n"
+        "            yield from _hy41_fast_batches\n"
+        "            return\n"
+        "        max_num_tokens = self.req_states.max_num_batched_tokens\n"
+        "        size = self._cudagraph_limit = capture_sizes[-1] if capture_sizes else 0",
+    )
+    _patch_once(
+        p_av,
+        "_hy41_last_verify_curve",
+        '        logger.info(\n'
+        '            "HY41 AdaptiveVerification profiled curves: draft=%s verify=%s",',
+        "        self._hy41_last_draft_curve = list(draft_curve)\n"
+        "        self._hy41_last_verify_curve = list(verify_curve)\n"
+        '        logger.info(\n'
+        '            "HY41 AdaptiveVerification profiled curves: draft=%s verify=%s",',
+    )
+
+    # 3. Persistent AdaptiveVerification cost-curve cache + live M=64 drift guard
+    p_mr = vllm_root / "v1" / "worker" / "gpu" / "model_runner.py"
+    _patch_once(
+        p_mr,
+        "run_profile_adaptive_verification_hy41",
+        "        # Pre-warm HAS_YTREE=True (<=8) and HAS_YTREE=False (>8) Triton kernels before timing",
+        "        from vllm.models.hy_v4_flash.nvidia.startup_accel import (\n"
+        "            run_profile_adaptive_verification_hy41,\n"
+        "        )\n"
+        "        if run_profile_adaptive_verification_hy41(self):\n"
+        "            return\n"
+        "        # Pre-warm HAS_YTREE=True (<=8) and HAS_YTREE=False (>8) Triton kernels before timing",
+    )
+
+    # 4. Skip redundant pre-KV 16,896-tok profile_run when kv_cache_memory_bytes is explicit
+    p_wk = vllm_root / "v1" / "worker" / "gpu_worker.py"
+    _patch_once(
+        p_wk,
+        "maybe_skip_fixed_kv_profile_run_hy41",
+        "                self.model_runner.profile_run(\n"
+        "                    randomize_inputs=self.randomize_dummy_inputs\n"
+        "                )\n"
+        "                self._reserve_dbo_workspaces()",
+        "                from vllm.models.hy_v4_flash.nvidia.startup_accel import (\n"
+        "                    maybe_skip_fixed_kv_profile_run_hy41,\n"
+        "                )\n"
+        "                if not maybe_skip_fixed_kv_profile_run_hy41(self):\n"
+        "                    self.model_runner.profile_run(\n"
+        "                        randomize_inputs=self.randomize_dummy_inputs\n"
+        "                    )\n"
+        "                self._reserve_dbo_workspaces()",
+    )
+
+
 def main() -> None:
     if len(sys.argv) != 2:
         raise SystemExit(f"usage: {sys.argv[0]} <path/to/vllm>")
@@ -5560,6 +5652,7 @@ def main() -> None:
     patch_sm121_layer_kernels(vllm_root)
     patch_ytree_and_copy_drafter(vllm_root)
     patch_wave9_kv_pool_and_uma(vllm_root)
+    patch_wave9c_startup_accel(vllm_root)
     print("All spark-hy41 hooks applied successfully.")
 
 
