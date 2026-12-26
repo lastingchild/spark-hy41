@@ -402,7 +402,12 @@ def test_clamped_swiglu_and_ihc(device: torch.device) -> None:
         assert ulps <= 1, f"clamped_swiglu_bf16_out ulps={ulps} inter={inter}"
     print("[PASS] clamped_swiglu_bf16_out (kFixedVecInter=96, vec8 & scalar, <=1 ULP)")
 
-    from vllm import _custom_ops as ops
+    try:
+        from vllm import _custom_ops as ops
+        _has_vllm_ihc = hasattr(ops, "ihc_boundary")
+    except Exception:
+        ops = None
+        _has_vllm_ihc = False
 
     for m in (1, 8, 97):
         res0 = torch.randn((m, 4, 3072), dtype=torch.bfloat16, device=device)
@@ -416,22 +421,28 @@ def test_clamped_swiglu_and_ihc(device: torch.device) -> None:
         norm_w = torch.randn((3072,), dtype=torch.bfloat16, device=device)
         mag = math.sqrt(12288.0)
 
-        ref_r, ref_h, ref_p, _ = ops.ihc_boundary(
-            res0.clone(),
-            x,
-            post,
-            weight,
-            hc_scale,
-            hc_base,
-            norm_w,
-            mag,
-            1e-6,
-            1e-6,
-            1e-20,
-            round_before_norm=False,
-            fp8_out=False,
-            post_eps=1e-6,
-        )
+        if _has_vllm_ihc:
+            ref_r, ref_h, ref_p, _ = ops.ihc_boundary(
+                res0.clone(),
+                x,
+                post,
+                weight,
+                hc_scale,
+                hc_base,
+                norm_w,
+                mag,
+                1e-6,
+                1e-6,
+                1e-20,
+                round_before_norm=False,
+                fp8_out=False,
+                post_eps=1e-6,
+            )
+        else:
+            ref_r = torch.addcmul(
+                res0.float(), post.unsqueeze(-1), x.float().unsqueeze(1)
+            ).to(torch.bfloat16)
+            ref_h = None
         # In-place residual_out == residual
         res_ip = res0.clone()
         h_out = torch.empty((m, 3072), dtype=torch.bfloat16, device=device)
@@ -476,26 +487,17 @@ def test_clamped_swiglu_and_ihc(device: torch.device) -> None:
         assert h_cos_exact > 0.99999 and h_err_exact <= 2e-2 and p_err_exact < 5e-5, (
             f"ihc exact FP64 M={m} cos={h_cos_exact} h_err={h_err_exact} p_err={p_err_exact}"
         )
-        h_err_ops = (h_out.float() - ref_h.float()).abs().max().item()
-        assert h_err_ops <= 2.5e-2, f"ihc vs ops M={m} h_err={h_err_ops}"
+        if ref_h is not None:
+            h_err_ops = (h_out.float() - ref_h.float()).abs().max().item()
+            assert h_err_ops <= 2.5e-2, f"ihc vs ops M={m} h_err={h_err_ops}"
 
         # round_before_norm=True with residual_out=None (head layer fused_post)
-        _, ref_h2, ref_p2, _ = ops.ihc_boundary(
-            res0,
-            x,
-            post,
-            weight,
-            hc_scale,
-            hc_base,
-            norm_w,
-            mag,
-            1e-6,
-            1e-6,
-            1e-20,
-            round_before_norm=True,
-            fp8_out=False,
-            post_eps=1e-6,
-        )
+        if _has_vllm_ihc:
+            ops.ihc_boundary(
+                res0, x, post, weight, hc_scale, hc_base, norm_w,
+                mag, 1e-6, 1e-6, 1e-20,
+                round_before_norm=True, fp8_out=False, post_eps=1e-6,
+            )
         h_out2 = torch.empty((m, 3072), dtype=torch.bfloat16, device=device)
         p_out2 = torch.empty((m, 4), dtype=torch.float32, device=device)
         torch.ops.hy41_sm121.ihc_boundary_h3072_hc4_bf16(
@@ -1077,6 +1079,202 @@ def test_wave7_roce_sp_collectives_loopback(device: torch.device) -> None:
     print("[PASS] roce_split_allgather_bf16 & roce_split_reducescatter_rmsnorm_bf16 (rank 0/1, 0-ULP)")
 
 
+def test_wave8_linear_w8a16_ptpc(device: torch.device) -> None:
+    torch.manual_seed(8081)
+    f8_max = float(torch.finfo(torch.float8_e4m3fn).max)
+    # Exercise BM=16 BN=32 (N=16, 24, 1536, 2112), BM=16 BN=64 (N=8192, M<=16), and BM=64 BN=64 (M>16, N=8192/2112)
+    for n_dim, k_dim in ((16, 128), (24, 256), (1536, 3072), (2112, 3072), (8192, 1536)):
+        w_f32 = torch.randn((n_dim, k_dim), dtype=torch.float32, device=device) * 0.08
+        sc = (w_f32.abs().amax(dim=-1) / f8_max).clamp(min=1e-12).contiguous()
+        w_fp8 = (w_f32 / sc.unsqueeze(-1)).clamp(-f8_max, f8_max).to(torch.float8_e4m3fn).contiguous()
+        bias = torch.randn((n_dim,), dtype=torch.bfloat16, device=device)
+
+        for m in (1, 8, 16, 29, 65):
+            x_pad = torch.randn((m, k_dim + 16), dtype=torch.bfloat16, device=device)
+            x = x_pad[:, :k_dim]  # strided 16B-aligned view
+            out = torch.empty((m, n_dim), dtype=torch.bfloat16, device=device)
+            torch.ops.hy41_sm121.linear_w8a16_ptpc_bf16(x, w_fp8, sc, bias, None, out)
+
+            ref = (torch.matmul(x.float(), w_fp8.float().t()) * sc.unsqueeze(0) + bias.float()).to(
+                torch.bfloat16
+            )
+            cos = torch.nn.functional.cosine_similarity(
+                out.flatten().float(), ref.flatten().float(), dim=0
+            ).item()
+            rel_err = (out.float() - ref.float()).abs().max().item() / max(
+                1.0, ref.float().abs().max().item()
+            )
+            assert cos > 0.99999 and rel_err < 0.01, (
+                f"linear_w8a16_ptpc N={n_dim} K={k_dim} M={m} cos={cos} rel_err={rel_err}"
+            )
+
+            # In-place fused residual test (bias=None, out == res)
+            res = torch.randn((m, n_dim), dtype=torch.bfloat16, device=device)
+            res_ip = res.clone()
+            torch.ops.hy41_sm121.linear_w8a16_ptpc_bf16(x, w_fp8, sc, None, res_ip, res_ip)
+            mm_nb = (torch.matmul(x.float(), w_fp8.float().t()) * sc.unsqueeze(0)).to(torch.bfloat16)
+            ref_res = (mm_nb.float() + res.float()).to(torch.bfloat16)
+            cos_r = torch.nn.functional.cosine_similarity(
+                res_ip.flatten().float(), ref_res.flatten().float(), dim=0
+            ).item()
+            assert cos_r > 0.99999, f"linear_w8a16_ptpc residual N={n_dim} M={m} cos={cos_r}"
+    print("[PASS] linear_w8a16_ptpc_bf16 (BM16xBN32, BM16xBN64, BM64xBN64 + tail N=16/24 + bias + in-place residual)")
+
+
+def test_wave8_engram_gated_update_carry(device: torch.device) -> None:
+    torch.manual_seed(8082)
+    t_cnt = 17
+    eps = torch.finfo(torch.float32).eps
+    proj = torch.randn((t_cnt, 5 * 3072), dtype=torch.bfloat16, device=device)
+    key_norm = torch.randn((4, 3072), dtype=torch.bfloat16, device=device)
+    query_norm = torch.randn((4, 3072), dtype=torch.bfloat16, device=device)
+    pre_gamma = torch.randn((3072,), dtype=torch.bfloat16, device=device)
+    hc_scales = torch.randn((4, 3072), dtype=torch.bfloat16, device=device)
+    hashes = torch.randint(-1, 40, (t_cnt, 16), dtype=torch.int32, device=device)
+    hashes[3, :] = -1
+    hashes[11, :] = -1
+
+    # 1. 2D -> 3D stream broadcast (stride_h = 0, mlp_out = None)
+    h2d = torch.randn((t_cnt, 3072), dtype=torch.bfloat16, device=device)
+    h_bcast = h2d.unsqueeze(1).expand(t_cnt, 4, 3072)
+    out_bcast = torch.empty((t_cnt, 4, 3072), dtype=torch.bfloat16, device=device)
+    torch.ops.hy41_sm121.engram_gated_update_carry_bf16(
+        h_bcast, None, None, proj, hashes, key_norm, query_norm, pre_gamma, hc_scales, eps, out_bcast
+    )
+    ref_bcast = torch.ops.hy41_sm121.engram_gated_update_bf16(
+        h2d.unsqueeze(1).repeat(1, 4, 1),
+        proj,
+        hashes,
+        key_norm,
+        query_norm,
+        pre_gamma,
+        hc_scales,
+        eps,
+    )
+    assert torch.equal(out_bcast, ref_bcast), "engram_gated_update_carry 2D broadcast 0-ULP mismatch"
+
+    # 2. In-place 3D IHCCarry fold + gated update (live & skipped rows)
+    res0 = torch.randn((t_cnt, 4, 3072), dtype=torch.bfloat16, device=device)
+    mlp_out = torch.randn((t_cnt, 3072), dtype=torch.bfloat16, device=device)
+    post_gates = torch.rand((t_cnt, 4), dtype=torch.float32, device=device)
+    res_ip = res0.clone()
+    torch.ops.hy41_sm121.engram_gated_update_carry_bf16(
+        res_ip,
+        mlp_out,
+        post_gates,
+        proj,
+        hashes,
+        key_norm,
+        query_norm,
+        pre_gamma,
+        hc_scales,
+        eps,
+        res_ip,
+    )
+    folded = (
+        res0.float() + post_gates.unsqueeze(-1) * mlp_out.float().unsqueeze(1)
+    ).to(torch.bfloat16)
+    ref_carry = torch.ops.hy41_sm121.engram_gated_update_bf16(
+        folded, proj, hashes, key_norm, query_norm, pre_gamma, hc_scales, eps
+    )
+    ulps = (res_ip.view(torch.int16) - ref_carry.view(torch.int16)).abs().max().item()
+    assert ulps == 0, f"engram_gated_update_carry 3D in-place carry fold ULP diff={ulps}"
+    print("[PASS] engram_gated_update_carry_bf16 (2D broadcast & 3D in-place IHCCarry fold, 0-ULP bit-exact)")
+
+
+def test_wave8_sparse_16h_sink_mha_and_copy_gate(device: torch.device) -> None:
+    torch.manual_seed(8083)
+    # 1. 16-head Sparse MLA (window_size=2048, prefix_cap=2048) parity
+    heads = 16
+    win = 2048
+    prefix_cap = 2048
+    q_lens = [75, 211]
+    ctx_lens = [0, 640]
+    num_reqs = 2
+    q_starts = [0, q_lens[0], q_lens[0] + q_lens[1]]
+    total_q = q_starts[-1]
+    q_start_t = torch.tensor(q_starts, dtype=torch.int32, device=device)
+    seq_lens_t = torch.tensor([c + q for c, q in zip(ctx_lens, q_lens)], dtype=torch.int32, device=device)
+
+    q = (torch.randn((total_q, heads, 256), dtype=torch.float32, device=device) * 0.35).to(torch.bfloat16)
+    q_kv = (torch.randn((total_q, heads, 448), dtype=torch.float32, device=device) * 0.35).to(torch.bfloat16)
+    q_kpe = (torch.randn((total_q, 64), dtype=torch.float32, device=device) * 0.35).to(torch.bfloat16)
+    p_kv = (torch.randn((num_reqs * prefix_cap, heads, 448), dtype=torch.float32, device=device) * 0.35).to(
+        torch.bfloat16
+    )
+    p_kpe = (torch.randn((num_reqs * prefix_cap, 64), dtype=torch.float32, device=device) * 0.35).to(
+        torch.bfloat16
+    )
+    sinks = torch.randn((heads,), dtype=torch.float32, device=device)
+    sm_scale = 256**-0.5
+
+    out = torch.empty((total_q, heads, 256), dtype=torch.bfloat16, device=device)
+    torch.ops.hy41_sm121.swa_sink_mha_prefill_bf16(
+        q, q_kv, q_kpe, p_kv, p_kpe, q_start_t, seq_lens_t, sinks, out, sm_scale, win, prefix_cap
+    )
+    for r in range(num_reqs):
+        qs, qe = q_starts[r], q_starts[r + 1]
+        ql = qe - qs
+        p_len = min(win - 1, ctx_lens[r])
+        kv_nv = (
+            torch.cat([p_kv[r * prefix_cap : r * prefix_cap + p_len], q_kv[qs:qe]], dim=0)
+            if p_len > 0
+            else q_kv[qs:qe]
+        )
+        kpe_all = (
+            torch.cat([p_kpe[r * prefix_cap : r * prefix_cap + p_len], q_kpe[qs:qe]], dim=0)
+            if p_len > 0
+            else q_kpe[qs:qe]
+        )
+        k_full = torch.cat([kv_nv[..., :192], kpe_all.unsqueeze(1).expand(-1, heads, -1)], dim=-1).float()
+        v_full = kv_nv[..., 192:].float()
+        scores = torch.einsum("qhd,khd->hqk", q[qs:qe].float(), k_full) * sm_scale
+        q_idx = torch.arange(ql, device=device)[:, None] + p_len
+        k_idx = torch.arange(p_len + ql, device=device)[None, :]
+        valid = (k_idx <= q_idx) & ((q_idx - k_idx) < win)
+        scores = scores.masked_fill(~valid.unsqueeze(0), float("-inf"))
+        probs = torch.softmax(torch.cat([scores, sinks[:, None, None].expand(heads, ql, 1)], dim=-1), dim=-1)[
+            ..., :-1
+        ]
+        ref_o = torch.einsum("hqk,khd->qhd", probs.to(torch.bfloat16).float(), v_full).to(torch.bfloat16)
+        cos = torch.nn.functional.cosine_similarity(out[qs:qe].flatten().float(), ref_o.flatten().float(), dim=0).item()
+        err = (out[qs:qe].float() - ref_o.float()).abs().max().item()
+        assert cos > 0.9999 and err < 2.5e-2, f"16h sparse sink MHA req={r} cos={cos} err={err}"
+
+    # 2. CopyDrafter anti-hijack gate test: unconfirmed 16/32-tok vs confirmed 32-tok & immediate 64-tok
+    idx_map = torch.tensor([0, 1, 2], dtype=torch.int32, device=device)
+    total_len = torch.tensor([200, 200, 200], dtype=torch.int32, device=device)
+    sources = torch.full((3, 32, 5), -1, dtype=torch.int32, device=device)
+    sources[0, 0, 0] = 31 + 120  # req0: unconfirmed 16-tok (level 0)
+    sources[1, 0, 1] = 31 + 120  # req1: unconfirmed 32-tok (level 1)
+    sources[2, 0, 2] = 31 + 120  # req2: 64-tok (level 2 -> instant 31)
+    zeros3 = torch.zeros(3, dtype=torch.int32, device=device)
+    int_state = torch.zeros((4, 2), dtype=torch.int32, device=device)
+    float_state = torch.zeros((4, 2), dtype=torch.float32, device=device)
+    chosen = torch.zeros((3, 3), dtype=torch.int32, device=device)
+    estimates = torch.zeros(3, dtype=torch.float32, device=device)
+    alloc = torch.zeros(3, dtype=torch.int32, device=device)
+
+    torch.ops.hy41_sm121.copy_alloc_hy41(
+        idx_map, total_len, sources, zeros3, zeros3, zeros3,
+        int_state, float_state, chosen, estimates, alloc, None, 31, 7, 8
+    )
+    assert int(alloc[0].item()) == 7 and int(chosen[0, 1].item()) == 7 and float(estimates[0].item()) <= 0.381
+    assert int(alloc[1].item()) == 7 and int(chosen[1, 1].item()) == 7 and float(estimates[1].item()) <= 0.581
+    assert int(alloc[2].item()) == 31 and int(chosen[2, 1].item()) == 31
+
+    # Confirm req1 with 7/7 accepted tokens -> next step promotes level 1 immediately to 31!
+    num_sampled = torch.tensor([1, 8, 1], dtype=torch.int32, device=device)
+    verified = torch.tensor([7, 7, 0], dtype=torch.int32, device=device)
+    torch.ops.hy41_sm121.copy_alloc_hy41(
+        idx_map, total_len, sources, num_sampled, verified, verified,
+        int_state, float_state, chosen, estimates, alloc, None, 31, 7, 8
+    )
+    assert int(alloc[0].item()) == 7  # req0 rejected (num_sampled=1 -> accepted=0) -> stays capped at 7
+    assert int(alloc[1].item()) == 31 and int(chosen[1, 1].item()) == 31  # req1 confirmed -> 31!
+    print("[PASS] 16h Sparse swa_sink_mha_prefill_bf16 (win=2048) & copy_alloc_hy41 anti-hijack gate")
+
+
 def main() -> None:
     so_arg = sys.argv[1] if len(sys.argv) > 1 else None
     _load_ops(so_arg)
@@ -1096,7 +1294,10 @@ def main() -> None:
     test_wave7_fp8_quant(dev)
     test_wave7_swa_sink_mha_prefill(dev)
     test_wave7_roce_sp_collectives_loopback(dev)
-    print("All 18 SM121 CUDA kernel numerical parity tests PASSED.")
+    test_wave8_linear_w8a16_ptpc(dev)
+    test_wave8_engram_gated_update_carry(dev)
+    test_wave8_sparse_16h_sink_mha_and_copy_gate(dev)
+    print("All 21 SM121 CUDA kernel numerical parity tests PASSED.")
 
 
 if __name__ == "__main__":

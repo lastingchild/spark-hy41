@@ -50,15 +50,27 @@ _ENABLE_IHC_BOUNDARY: bool = _parse_flag("SPARK_HY41_SM121_IHC_BOUNDARY", "1")
 _ENABLE_IHC_INPLACE: bool = _parse_flag("SPARK_HY41_SM121_IHC_INPLACE", "1")
 _IHC_MIN_ROWS: int = max(1, _parse_int("SPARK_HY41_SM121_IHC_MIN_ROWS", 1))
 _ENABLE_MLA_BMM_FP8: bool = _parse_flag("SPARK_HY41_MLA_BMM_FP8", "1")
-_MLA_BMM_W8A16_MAX_M: int = max(0, _parse_int("SPARK_HY41_MLA_BMM_W8A16_MAX_M", 0))
+_MLA_BMM_W8A16_MAX_M: int = max(0, _parse_int("SPARK_HY41_MLA_BMM_W8A16_MAX_M", 128))
 _MLA_DEQUANT_BUF_CACHE: dict[int, torch.Tensor] = {}
+_PTPC_DEQUANT_BUF_CACHE: dict[int, torch.Tensor] = {}
 _ENABLE_W8A16_BLOCK: bool = _parse_flag("SPARK_HY41_SM121_W8A16_BLOCK", "1")
 _W8A16_BLOCK_MAX_M: int = max(0, _parse_int("SPARK_HY41_SM121_W8A16_MAX_M", 64))
+_ENABLE_UNIFIED_PTPC_FP8: bool = _parse_flag("SPARK_HY41_UNIFIED_PTPC_FP8", "1")
+_W8A16_PTPC_DEQUANT_MIN_M: int = max(
+    0, _parse_int("SPARK_HY41_W8A16_PTPC_DEQUANT_MIN_M", 128)
+)
 _ENABLE_MROPE_NORM: bool = _parse_flag("SPARK_HY41_SM121_MROPE_NORM", "1")
 _ENABLE_MOE_MUL_SUM: bool = _parse_flag("SPARK_HY41_SM121_MOE_MUL_SUM", "1")
 _MOE_MUL_SUM_MAX_M: int = max(0, _parse_int("SPARK_HY41_SM121_MOE_MUL_SUM_MAX_M", 0))
 _ENABLE_SWA_MHA_PREFILL: bool = _parse_flag("SPARK_HY41_SM121_SWA_MHA_PREFILL", "1")
+_ENABLE_SPARSE_MHA_PREFILL: bool = _parse_flag(
+    "SPARK_HY41_SM121_SPARSE_MHA_PREFILL", "1"
+)
+_SPARSE_MHA_MAX_SEQ_LEN: int = max(
+    64, min(2048, _parse_int("SPARK_HY41_SM121_SPARSE_MHA_MAX_SEQ_LEN", 2048))
+)
 _SWA_MHA_MIN_M: int = max(16, _parse_int("SPARK_HY41_SM121_SWA_MHA_MIN_M", 65))
+_ENABLE_ENGRAM_CARRY: bool = _parse_flag("SPARK_HY41_SM121_ENGRAM_CARRY", "1")
 _ENABLE_PREFILL_DENSE_W8A8: bool = _parse_flag("SPARK_HY41_PREFILL_DENSE_W8A8", "0")
 _PREFILL_W8A8_MIN_M: int = max(32, _parse_int("SPARK_HY41_PREFILL_W8A8_MIN_M", 129))
 _PREFILL_W8A8_SUBCHUNK_M: int = max(
@@ -588,6 +600,118 @@ def try_engram_gated_update_bf16(
     )
 
 
+def can_engram_carry_fusion() -> bool:
+    return (
+        _ENABLE_ENGRAM
+        and _ENABLE_ENGRAM_CARRY
+        and has_sm121_op("engram_gated_update_carry_bf16")
+    )
+
+
+def try_engram_gated_update_carry_bf16(
+    hidden_or_res: torch.Tensor,
+    mlp_out: torch.Tensor | None,
+    post_gates: torch.Tensor | None,
+    proj: torch.Tensor,
+    hashes: torch.Tensor,
+    key_norm: torch.Tensor,
+    query_norm: torch.Tensor,
+    pre_gamma: torch.Tensor,
+    hc_scales: torch.Tensor,
+) -> torch.Tensor | None:
+    """Zero-spill SM121 FlashEngram gated update fused with iHC `carry` fold or 2D->3D broadcast."""
+    if not can_engram_carry_fusion():
+        return None
+    if not hidden_or_res.is_cuda or hidden_or_res.dtype != torch.bfloat16:
+        return None
+    if hidden_or_res.ndim == 2:
+        if (
+            mlp_out is not None
+            or hidden_or_res.shape[1] != 3072
+            or hidden_or_res.stride(1) != 1
+        ):
+            return None
+        num_tokens = int(hidden_or_res.shape[0])
+        hidden_3d = hidden_or_res.unsqueeze(1).expand(num_tokens, 4, 3072)
+        out = hidden_or_res.new_empty((num_tokens, 4, 3072))
+    elif hidden_or_res.ndim == 3:
+        if (
+            hidden_or_res.shape[1] != 4
+            or hidden_or_res.shape[2] != 3072
+            or hidden_or_res.stride(2) != 1
+            or hidden_or_res.stride(1) < 3072
+        ):
+            return None
+        num_tokens = int(hidden_or_res.shape[0])
+        hidden_3d = hidden_or_res
+        out = (
+            hidden_3d
+            if (_ENABLE_IHC_INPLACE and hidden_3d.is_contiguous())
+            else torch.empty_like(hidden_3d)
+        )
+    else:
+        return None
+
+    if mlp_out is not None:
+        if (
+            post_gates is None
+            or not mlp_out.is_cuda
+            or mlp_out.dtype != torch.bfloat16
+            or mlp_out.shape != (num_tokens, 3072)
+            or mlp_out.stride(1) != 1
+            or (mlp_out.stride(0) & 7) != 0
+            or (mlp_out.data_ptr() & 15) != 0
+            or not post_gates.is_cuda
+            or post_gates.dtype != torch.float32
+            or post_gates.shape != (num_tokens, 4)
+            or post_gates.stride(1) != 1
+        ):
+            return None
+
+    if (
+        not proj.is_cuda
+        or proj.shape != (num_tokens, 5 * 3072)
+        or proj.stride(1) != 1
+        or proj.dtype != torch.bfloat16
+        or not hashes.is_cuda
+        or hashes.ndim != 2
+        or hashes.shape[0] != num_tokens
+        or hashes.stride(1) != 1
+        or hashes.dtype != torch.int32
+    ):
+        return None
+    for w, numel in (
+        (key_norm, 4 * 3072),
+        (query_norm, 4 * 3072),
+        (pre_gamma, 3072),
+        (hc_scales, 4 * 3072),
+    ):
+        if (
+            not w.is_cuda
+            or w.dtype != torch.bfloat16
+            or not w.is_contiguous()
+            or w.numel() != numel
+            or (w.data_ptr() & 15) != 0
+        ):
+            return None
+    if num_tokens == 0:
+        return out
+    torch.ops.hy41_sm121.engram_gated_update_carry_bf16(
+        hidden_3d,
+        mlp_out,
+        post_gates if mlp_out is not None else None,
+        proj,
+        hashes,
+        key_norm,
+        query_norm,
+        pre_gamma,
+        hc_scales,
+        float(torch.finfo(torch.float32).eps),
+        out,
+    )
+    return out
+
+
 def try_clamped_swiglu_bf16_out(
     gate_up: torch.Tensor,
     out: torch.Tensor | None,
@@ -959,6 +1083,146 @@ def try_linear_w8a16_ue8m0_bf16(
         x_2d, weight_fp8, weight_scale_inv, bias, residual, out
     )
     return out
+
+
+def _get_ptpc_dequant_scratch(device: torch.device, numel: int) -> torch.Tensor:
+    dev_idx = -1 if device.index is None else int(device.index)
+    buf = _PTPC_DEQUANT_BUF_CACHE.get(dev_idx)
+    if buf is None or buf.numel() < numel:
+        cap = max(numel, 8192 * 3072)
+        buf = torch.empty(cap, dtype=torch.bfloat16, device=device)
+        _PTPC_DEQUANT_BUF_CACHE[dev_idx] = buf
+    return buf[:numel]
+
+
+def can_unified_ptpc_fp8(n_dim: int, k_dim: int) -> bool:
+    return (
+        _ENABLE_UNIFIED_PTPC_FP8
+        and n_dim >= 8
+        and (n_dim & 7) == 0
+        and k_dim >= 64
+        and (k_dim & 63) == 0
+        and has_sm121_op("linear_w8a16_ptpc_bf16")
+    )
+
+
+def try_linear_w8a16_ptpc_bf16(
+    x: torch.Tensor,
+    w_row: torch.Tensor | None,
+    ws_row: torch.Tensor | None,
+    bias: torch.Tensor | None = None,
+    residual: torch.Tensor | None = None,
+) -> torch.Tensor | None:
+    """Zero-spill SM121 unified unswizzled PTPC FP8 W8A16 (`BM=16 BN=32/64` decode & 1x dequant+cuBLAS prefill)."""
+    if (
+        w_row is None
+        or ws_row is None
+        or not isinstance(x, torch.Tensor)
+        or not x.is_cuda
+        or x.dtype != torch.bfloat16
+        or not has_sm121_op("linear_w8a16_ptpc_bf16")
+    ):
+        return None
+    k_dim = int(x.shape[-1])
+    if k_dim < 64 or (k_dim & 63) != 0:
+        return None
+    if (
+        not w_row.is_cuda
+        or w_row.dtype != torch.float8_e4m3fn
+        or w_row.ndim != 2
+        or w_row.shape[1] != k_dim
+        or not w_row.is_contiguous()
+        or (w_row.data_ptr() & 15) != 0
+    ):
+        return None
+    n_dim = int(w_row.shape[0])
+    if n_dim < 8 or (n_dim & 7) != 0:
+        return None
+    if (
+        not ws_row.is_cuda
+        or ws_row.dtype != torch.float32
+        or ws_row.numel() != n_dim
+        or not ws_row.is_contiguous()
+    ):
+        return None
+    if bias is not None and (
+        not bias.is_cuda
+        or bias.dtype != torch.bfloat16
+        or not bias.is_contiguous()
+        or bias.numel() != n_dim
+    ):
+        return None
+
+    x_2d = x.reshape(-1, k_dim)
+    rows = int(x_2d.shape[0])
+
+    # Large-M W8A16 prefill fast-path (when W8A8=0): dequantize weight ONCE into
+    # reusable BF16 scratch and run native SM121 cuBLASLt BF16 Tensor-Core GEMM / addmm_.
+    if (
+        _W8A16_PTPC_DEQUANT_MIN_M > 0
+        and rows > _W8A16_PTPC_DEQUANT_MIN_M
+        and not torch.cuda.is_current_stream_capturing()
+        and has_sm121_op("dequant_fp8_rowscale_bf16")
+    ):
+        w_bf16 = _get_ptpc_dequant_scratch(w_row.device, n_dim * k_dim).view(
+            n_dim, k_dim
+        )
+        torch.ops.hy41_sm121.dequant_fp8_rowscale_bf16(w_row, ws_row, w_bf16)
+        if residual is not None:
+            if (
+                not residual.is_cuda
+                or residual.dtype != torch.bfloat16
+                or residual.numel() != rows * n_dim
+            ):
+                return None
+            res_2d_mm = residual.reshape(rows, n_dim)
+            if not res_2d_mm.is_contiguous():
+                return None
+            res_2d_mm.addmm_(x_2d, w_bf16.t())
+            if bias is not None:
+                res_2d_mm.add_(bias)
+            return residual
+        return torch.nn.functional.linear(x_2d, w_bf16, bias).view(
+            *x.shape[:-1], n_dim
+        )
+
+    if rows > 0 and (
+        x_2d.stride(1) != 1
+        or (x_2d.stride(0) & 7) != 0
+        or (x_2d.data_ptr() & 15) != 0
+    ):
+        x_2d = x_2d.contiguous()
+
+    res_2d: torch.Tensor | None = None
+    out_2d: torch.Tensor
+    if residual is not None:
+        if (
+            not residual.is_cuda
+            or residual.dtype != torch.bfloat16
+            or residual.numel() != rows * n_dim
+        ):
+            return None
+        res_view = residual.reshape(rows, n_dim)
+        if (
+            res_view.stride(1) != 1
+            or (res_view.stride(0) & 7) != 0
+            or (res_view.data_ptr() & 15) != 0
+        ):
+            return None
+        res_2d = res_view
+        out_2d = res_view
+    else:
+        out_2d = x_2d.new_empty((rows, n_dim))
+        if rows > 0 and (out_2d.data_ptr() & 15) != 0:
+            return None
+
+    if rows > 0:
+        torch.ops.hy41_sm121.linear_w8a16_ptpc_bf16(
+            x_2d, w_row, ws_row, bias, res_2d, out_2d
+        )
+    if residual is not None:
+        return residual
+    return out_2d.view(*x.shape[:-1], n_dim)
 
 
 def try_fused_mrope_norm_hy41_bf16(
@@ -1341,6 +1605,22 @@ def _get_swa_prefix_scratch(
     return entry[0][:max_rows], entry[1][:max_rows]
 
 
+def _eff_prefill_seq_info(
+    attn_metadata: Any, num_actual_toks: int
+) -> tuple[int, int, bool]:
+    num_reqs = int(getattr(attn_metadata, "num_reqs", 0))
+    num_decodes = int(getattr(attn_metadata, "num_decodes", 0))
+    p_max_seq = getattr(attn_metadata, "prefill_max_seq_len", None)
+    if p_max_seq is None or num_decodes > 0:
+        eff_max_seq_len = int(getattr(attn_metadata, "max_seq_len", num_actual_toks + 1))
+    else:
+        eff_max_seq_len = int(p_max_seq)
+    need_prefix = not (
+        num_reqs == 1 and num_decodes == 0 and 0 < eff_max_seq_len <= num_actual_toks
+    )
+    return num_decodes, eff_max_seq_len, need_prefix
+
+
 def can_swa_sink_mha_prefill(
     mla_layer: Any,
     attn_metadata: Any,
@@ -1353,10 +1633,26 @@ def can_swa_sink_mha_prefill(
         or torch.cuda.is_current_stream_capturing()
     ):
         return False
+    num_reqs = int(getattr(attn_metadata, "num_reqs", 0))
+    if num_reqs <= 0:
+        return False
+    num_decodes, eff_max_seq_len, need_prefix = _eff_prefill_seq_info(
+        attn_metadata, num_actual_toks
+    )
+    sw = getattr(mla_layer, "sliding_window", None)
+    heads = int(getattr(mla_layer, "num_heads", 0))
+    is_swa_32h = sw == 512 and heads == 32
+    is_sparse_16h = (
+        _ENABLE_SPARSE_MHA_PREFILL
+        and sw is None
+        and heads == 16
+        and num_decodes == 0
+        and 0 < eff_max_seq_len <= _SPARSE_MHA_MAX_SEQ_LEN
+    )
+    if not (is_swa_32h or is_sparse_16h):
+        return False
     if (
-        getattr(mla_layer, "sliding_window", None) != 512
-        or getattr(mla_layer, "num_heads", 0) != 32
-        or getattr(mla_layer, "kv_lora_rank", 0) != 512
+        getattr(mla_layer, "kv_lora_rank", 0) != 512
         or getattr(mla_layer, "qk_nope_head_dim", 0) != 192
         or getattr(mla_layer, "qk_rope_head_dim", 0) != 64
         or getattr(mla_layer, "v_head_dim", 0) != 256
@@ -1374,8 +1670,41 @@ def can_swa_sink_mha_prefill(
         getattr(attn_metadata, "shardq", None) is not None
     ):
         return False
-    num_reqs = int(getattr(attn_metadata, "num_reqs", 0))
-    if num_reqs <= 0:
+    qsl = getattr(attn_metadata, "query_start_loc", None)
+    sl = getattr(attn_metadata, "seq_lens", None)
+    if (
+        qsl is None
+        or sl is None
+        or not qsl.is_cuda
+        or qsl.dtype != torch.int32
+        or not qsl.is_contiguous()
+        or qsl.numel() < num_reqs + 1
+        or not sl.is_cuda
+        or sl.dtype != torch.int32
+        or not sl.is_contiguous()
+        or sl.numel() < num_reqs
+    ):
+        return False
+    if need_prefix:
+        bt = getattr(attn_metadata, "block_table", None)
+        block_size = int(getattr(attn_metadata, "block_size", 0))
+        if (
+            bt is None
+            or block_size <= 0
+            or not bt.is_cuda
+            or bt.dtype != torch.int32
+            or bt.ndim != 2
+            or bt.shape[0] < num_reqs
+            or bt.stride(1) != 1
+        ):
+            return False
+    sinks = getattr(impl, "sinks", None)
+    if sinks is not None and (
+        not sinks.is_cuda
+        or sinks.dtype != torch.float32
+        or not sinks.is_contiguous()
+        or sinks.numel() != heads
+    ):
         return False
     return (
         has_sm121_op("swa_sink_mha_prefill_bf16")
@@ -1416,10 +1745,12 @@ def try_swa_sink_mha_prefill_bf16(
     attn_metadata: Any,
     output: torch.Tensor,
 ) -> bool:
-    """Zero-spill SM121 32-head sink-aware contiguous SWA (`win=512`) MHA prefill."""
+    """Zero-spill SM121 32h SWA (`win=512`) & 16h Sparse (`seq<=2048`) sink MHA prefill."""
     rows = int(q.shape[0])
     if not can_swa_sink_mha_prefill(mla_layer, attn_metadata, rows):
         return False
+    heads = int(mla_layer.num_heads)
+    win = 512 if getattr(mla_layer, "sliding_window", None) == 512 else 2048
     if (
         not q.is_cuda
         or not k_c_normed.is_cuda
@@ -1429,7 +1760,7 @@ def try_swa_sink_mha_prefill_bf16(
         or k_c_normed.dtype != torch.bfloat16
         or k_pe.dtype != torch.bfloat16
         or output.dtype != torch.bfloat16
-        or q.shape != (rows, 32, 256)
+        or q.shape != (rows, heads, 256)
         or k_c_normed.shape != (rows, 512)
     ):
         return False
@@ -1451,59 +1782,35 @@ def try_swa_sink_mha_prefill_bf16(
     if kpe_2d.stride(1) != 1 or (kpe_2d.data_ptr() & 15) != 0:
         kpe_2d = kpe_2d.contiguous()
 
-    out_3d = output.view(rows, 32, 256)
+    out_3d = output.view(rows, heads, 256)
     out_alias = out_3d.is_contiguous() and (out_3d.data_ptr() & 15) == 0
     out_target = out_3d if out_alias else torch.empty_like(q_in)
 
     num_reqs = int(attn_metadata.num_reqs)
     qsl = attn_metadata.query_start_loc[: num_reqs + 1]
     sl = attn_metadata.seq_lens[:num_reqs]
-    if (
-        not qsl.is_cuda
-        or qsl.dtype != torch.int32
-        or not qsl.is_contiguous()
-        or not sl.is_cuda
-        or sl.dtype != torch.int32
-        or not sl.is_contiguous()
-    ):
-        return False
 
     w_col: torch.Tensor = mla_layer._hy41_w_kv_mha_col
     ws_row: torch.Tensor = mla_layer._hy41_w_kv_mha_scale
 
-    # 1. Project live tokens' BF16 kv_c_normed [M, 512] -> [M, 32, 448] via W8A8 Cutlass
+    # 1. Project live tokens' BF16 kv_c_normed [M, 512] -> [M, H, 448] via W8A8 Cutlass
     kc_q = torch.empty((rows, 512), dtype=torch.float8_e4m3fn, device=q.device)
     kc_s = torch.empty((rows, 1), dtype=torch.float32, device=q.device)
     torch.ops.hy41_sm121.per_token_fp8_quant_bf16(kc_in, kc_q, kc_s)
-    q_kv_flat = torch.empty((rows, 32 * 448), dtype=torch.bfloat16, device=q.device)
+    q_kv_flat = torch.empty((rows, heads * 448), dtype=torch.bfloat16, device=q.device)
     torch.ops._C.cutlass_scaled_mm(q_kv_flat, kc_q, w_col, kc_s, ws_row, None)
     del kc_q, kc_s
-    q_kv_nope_v = q_kv_flat.view(rows, 32, 448)
+    q_kv_nope_v = q_kv_flat.view(rows, heads, 448)
 
-    # 2. Optional <=511-token cached prefix unpack + W8A8 projection (zero GPU->CPU sync!)
-    num_decodes = int(getattr(attn_metadata, "num_decodes", 0))
-    p_max_seq = getattr(attn_metadata, "prefill_max_seq_len", None)
-    if p_max_seq is None or num_decodes > 0:
-        eff_max_seq_len = int(getattr(attn_metadata, "max_seq_len", rows + 1))
-    else:
-        eff_max_seq_len = int(p_max_seq)
-    need_prefix = not (num_reqs == 1 and num_decodes == 0 and eff_max_seq_len <= rows)
+    # 2. Optional cached prefix unpack + W8A8 projection (zero GPU->CPU sync!)
+    _, _, need_prefix = _eff_prefill_seq_info(attn_metadata, rows)
     p_kv_nope_v: torch.Tensor | None = None
     p_k_pe: torch.Tensor | None = None
     prefix_cap = 0
     if need_prefix:
         bt = getattr(attn_metadata, "block_table", None)
         block_size = int(getattr(attn_metadata, "block_size", 0))
-        if (
-            bt is None
-            or block_size <= 0
-            or not bt.is_cuda
-            or bt.dtype != torch.int32
-            or bt.ndim != 2
-            or bt.shape[0] < num_reqs
-            or bt.stride(1) != 1
-            or kv_cache.numel() == 0
-        ):
+        if bt is None or block_size <= 0 or kv_cache.numel() == 0:
             return False
         from vllm.v1.attention.backends.mla.sparse_utils import flat_kv_row_view
 
@@ -1517,7 +1824,7 @@ def try_swa_sink_mha_prefill_bf16(
             or (kv_u8.stride(0) & 15) != 0
         ):
             return False
-        prefix_cap = 512
+        prefix_cap = win
         p_rows = num_reqs * prefix_cap
         p_kv_c, p_k_pe = _get_swa_prefix_scratch(q.device, p_rows)
         torch.ops.hy41_sm121.unpack_swa_prefix_fp8_ds_mla_bf16(
@@ -1530,26 +1837,19 @@ def try_swa_sink_mha_prefill_bf16(
             block_size,
             int(block_stride_rows),
             prefix_cap,
-            511,
+            win - 1,
         )
         pkc_q = torch.empty((p_rows, 512), dtype=torch.float8_e4m3fn, device=q.device)
         pkc_s = torch.empty((p_rows, 1), dtype=torch.float32, device=q.device)
         torch.ops.hy41_sm121.per_token_fp8_quant_bf16(p_kv_c, pkc_q, pkc_s)
         p_kv_flat = torch.empty(
-            (p_rows, 32 * 448), dtype=torch.bfloat16, device=q.device
+            (p_rows, heads * 448), dtype=torch.bfloat16, device=q.device
         )
         torch.ops._C.cutlass_scaled_mm(p_kv_flat, pkc_q, w_col, pkc_s, ws_row, None)
         del pkc_q, pkc_s
-        p_kv_nope_v = p_kv_flat.view(p_rows, 32, 448)
+        p_kv_nope_v = p_kv_flat.view(p_rows, heads, 448)
 
     sinks = getattr(mla_layer.impl, "sinks", None)
-    if sinks is not None and (
-        not sinks.is_cuda
-        or sinks.dtype != torch.float32
-        or not sinks.is_contiguous()
-        or sinks.numel() != 32
-    ):
-        return False
 
     torch.ops.hy41_sm121.swa_sink_mha_prefill_bf16(
         q_in,
@@ -1562,7 +1862,7 @@ def try_swa_sink_mha_prefill_bf16(
         sinks,
         out_target,
         float(mla_layer.scale),
-        512,
+        win,
         prefix_cap,
     )
     if not out_alias:
@@ -1789,30 +2089,49 @@ def sp_reducescatter_rmsnorm_bf16(
 
 
 def compact_hy41_prefill_weights(model: torch.nn.Module) -> None:
-    """Pack retained prefill FP8 weight views into 256-MiB zero-hole slabs.
+    """Pack unified PTPC FP8 weights and prefill FP8 views into 256-MiB zero-hole slabs.
 
-    During layer-by-layer online FP8 quantization, retaining `qweight.t()`
-    alongside temporary BF16/Humming staging buffers pins ~2.5 GiB/rank of
-    freed holes inside PyTorch's >20 MiB caching-allocator segments. Moving
-    each view into 256-byte-aligned contiguous uint8 slabs in 256-MiB batches
-    and calling `empty_cache()` after each batch releases all loading segments
-    back to GB10 UMA without creating a transient compaction spike.
+    Under `SPARK_HY41_UNIFIED_PTPC_FP8=1`, `layer.weight` (`[K, N]` col-major),
+    `layer._hy41_w_row` (`[N, K]` row-major), and `layer._hy41_w_col` (`[K, N]`
+    col-major) share one single unswizzled FP8 storage. Relocating all such
+    weights plus `_hy41_w_kv_mha_col` into 256-byte-aligned 256-MiB slabs and
+    calling `empty_cache()` after each batch eliminates both duplicate Humming
+    swizzled weights and PyTorch allocator fragmentation holes.
     """
     import gc
     import logging
 
     entries: list[tuple[torch.nn.Module, str, torch.Tensor]] = []
     for mod in model.modules():
-        for attr in ("_hy41_w_col", "_hy41_w_kv_mha_col"):
-            t = getattr(mod, attr, None)
+        if getattr(mod, "_hy41_unified_ptpc", False):
+            w_row = getattr(mod, "_hy41_w_row", None)
             if (
-                isinstance(t, torch.Tensor)
-                and t.is_cuda
-                and t.ndim == 2
-                and t.element_size() == 1
-                and t.numel() > 0
+                isinstance(w_row, torch.Tensor)
+                and w_row.is_cuda
+                and w_row.ndim == 2
+                and w_row.element_size() == 1
+                and w_row.numel() > 0
             ):
-                entries.append((mod, attr, t))
+                entries.append((mod, "unified", w_row))
+        else:
+            t_col = getattr(mod, "_hy41_w_col", None)
+            if (
+                isinstance(t_col, torch.Tensor)
+                and t_col.is_cuda
+                and t_col.ndim == 2
+                and t_col.element_size() == 1
+                and t_col.numel() > 0
+            ):
+                entries.append((mod, "_hy41_w_col", t_col))
+        t_mha = getattr(mod, "_hy41_w_kv_mha_col", None)
+        if (
+            isinstance(t_mha, torch.Tensor)
+            and t_mha.is_cuda
+            and t_mha.ndim == 2
+            and t_mha.element_size() == 1
+            and t_mha.numel() > 0
+        ):
+            entries.append((mod, "_hy41_w_kv_mha_col", t_mha))
     if not entries:
         return
 
@@ -1822,12 +2141,23 @@ def compact_hy41_prefill_weights(model: torch.nn.Module) -> None:
     res_before_gib = torch.cuda.memory_reserved(dev) / (1024.0**3)
 
     max_slab_bytes = 256 * 1024 * 1024
-    slabs: list[torch.Tensor] = []
-    seen: dict[tuple[int, tuple[int, int], tuple[int, int]], torch.Tensor] = {}
+    slabs: list[torch.Tensor] = list(getattr(model, "_hy41_prefill_w_slabs", ()) or ())
+    seen: dict[tuple[int, str, tuple[int, int]], torch.Tensor] = {}
     batch: list[tuple[torch.nn.Module, str, torch.Tensor, int]] = []
     batch_bytes = 0
     total_payload_bytes = 0
     relocated = 0
+
+    def _bind_unified(m_obj: torch.nn.Module, dst_nk: torch.Tensor) -> None:
+        dst_kn = dst_nk.t()
+        m_obj._hy41_w_row = dst_nk
+        if getattr(m_obj, "_hy41_w_col", None) is not None:
+            m_obj._hy41_w_col = dst_kn
+        w_param = getattr(m_obj, "weight", None)
+        if isinstance(w_param, torch.nn.Parameter):
+            w_param.data = dst_kn
+        elif isinstance(w_param, torch.Tensor):
+            m_obj.weight = dst_kn
 
     def _flush_batch(
         items: list[tuple[torch.nn.Module, str, torch.Tensor, int]], nbytes_aligned: int
@@ -1838,39 +2168,51 @@ def compact_hy41_prefill_weights(model: torch.nn.Module) -> None:
         slab = torch.empty(nbytes_aligned, dtype=torch.uint8, device=dev)
         slabs.append(slab)
         off = 0
-        for m_obj, a_name, old_t, aligned_sz in items:
-            key = (int(old_t.data_ptr()), (int(old_t.shape[0]), int(old_t.shape[1])), (int(old_t.stride(0)), int(old_t.stride(1))))
+        for m_obj, kind, old_t, aligned_sz in items:
+            key = (int(old_t.data_ptr()), kind, (int(old_t.shape[0]), int(old_t.shape[1])))
             cached = seen.get(key)
             if cached is not None:
-                setattr(m_obj, a_name, cached)
+                if kind == "unified":
+                    _bind_unified(m_obj, cached)
+                else:
+                    setattr(m_obj, kind, cached)
                 continue
-            k_dim, n_dim = int(old_t.shape[0]), int(old_t.shape[1])
-            raw_bytes = k_dim * n_dim
-            if old_t.stride() == (1, k_dim):
-                src_nk = old_t.t()
-                if not src_nk.is_contiguous():
-                    src_nk = src_nk.contiguous()
+            if kind == "unified":
+                n_dim, k_dim = int(old_t.shape[0]), int(old_t.shape[1])
+                raw_bytes = n_dim * k_dim
+                src_nk = old_t if old_t.is_contiguous() else old_t.contiguous()
                 dst_nk = slab[off : off + raw_bytes].view(old_t.dtype).view(n_dim, k_dim)
                 dst_nk.copy_(src_nk)
-                new_t = dst_nk.t()
+                _bind_unified(m_obj, dst_nk)
+                seen[key] = dst_nk
             else:
-                src_kn = old_t if old_t.is_contiguous() else old_t.contiguous()
-                dst_kn = slab[off : off + raw_bytes].view(old_t.dtype).view(k_dim, n_dim)
-                dst_kn.copy_(src_kn)
-                new_t = dst_kn
-            setattr(m_obj, a_name, new_t)
-            seen[key] = new_t
+                k_dim, n_dim = int(old_t.shape[0]), int(old_t.shape[1])
+                raw_bytes = k_dim * n_dim
+                if old_t.stride() == (1, k_dim):
+                    src_nk = old_t.t()
+                    if not src_nk.is_contiguous():
+                        src_nk = src_nk.contiguous()
+                    dst_nk = slab[off : off + raw_bytes].view(old_t.dtype).view(n_dim, k_dim)
+                    dst_nk.copy_(src_nk)
+                    new_t = dst_nk.t()
+                else:
+                    src_kn = old_t if old_t.is_contiguous() else old_t.contiguous()
+                    dst_kn = slab[off : off + raw_bytes].view(old_t.dtype).view(k_dim, n_dim)
+                    dst_kn.copy_(src_kn)
+                    new_t = dst_kn
+                setattr(m_obj, kind, new_t)
+                seen[key] = new_t
             off += aligned_sz
             relocated += 1
         items.clear()
         gc.collect()
         torch.cuda.empty_cache()
 
-    planned_keys: set[tuple[int, tuple[int, int], tuple[int, int]]] = set()
-    for mod, attr, t in entries:
-        key = (int(t.data_ptr()), (int(t.shape[0]), int(t.shape[1])), (int(t.stride(0)), int(t.stride(1))))
+    planned_keys: set[tuple[int, str, tuple[int, int]]] = set()
+    for mod, kind, t in entries:
+        key = (int(t.data_ptr()), kind, (int(t.shape[0]), int(t.shape[1])))
         if key in planned_keys:
-            batch.append((mod, attr, t, 0))
+            batch.append((mod, kind, t, 0))
             continue
         planned_keys.add(key)
         raw_sz = int(t.numel()) * int(t.element_size())
@@ -1879,7 +2221,7 @@ def compact_hy41_prefill_weights(model: torch.nn.Module) -> None:
         if batch_bytes > 0 and batch_bytes + aligned_sz > max_slab_bytes:
             _flush_batch(batch, batch_bytes)
             batch_bytes = 0
-        batch.append((mod, attr, t, aligned_sz))
+        batch.append((mod, kind, t, aligned_sz))
         batch_bytes += aligned_sz
 
     if batch:
@@ -1891,7 +2233,7 @@ def compact_hy41_prefill_weights(model: torch.nn.Module) -> None:
     setattr(model, "_hy41_prefill_w_slabs", slabs)
     res_after_gib = torch.cuda.memory_reserved(dev) / (1024.0**3)
     logging.getLogger(__name__).info(
-        "HY41 compacted %d prefill FP8 weight views into %d zero-hole slabs "
+        "HY41 compacted %d FP8 weight tensors into %d zero-hole slabs "
         "(%.2f MiB payload, CUDA reserved %.2f -> %.2f GiB).",
         relocated,
         len(slabs),
