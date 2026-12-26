@@ -261,9 +261,9 @@ SPARKNET_ROCE_TIMEOUT_MS="${SPARKNET_ROCE_TIMEOUT_MS:-60000}"
 SPARKNET_MULTI_CTA="${SPARKNET_MULTI_CTA:-0}"
 VLLM_FLASHINFER_AUTOTUNE_SKIP_OPS="${VLLM_FLASHINFER_AUTOTUNE_SKIP_OPS:-trtllm_fp8_per_tensor_scale_moe,trtllm_fp8_block_scale_moe}"
 
-# GB10 UMA KV pool cap (Wave 9 + 9b: Unified PTPC FP8 + Compact DFly topk/snapshots + 4 MiB OneShot + Per-Shard FADV_DONTNEED + 2.23 GiB SWA-64h/shared peer shards + 0 B MoE scratch = ~87.6 GiB/rank non-KV delta; SWA state-bucket packing cuts 1M context to 8.49 GiB/rank)
-KV_CACHE_MAX_BYTES="${KV_CACHE_MAX_BYTES:-20937965568}"   # 19.50 GiB (~2.40M tokens = 2.29x 1M context, >=6.5 GiB post-128K MemAvailable)
-HY41_NON_KV_RSS_GIB="${HY41_NON_KV_RSS_GIB:-87.6}"
+# GB10 UMA KV pool cap (Wave 9 + 9b: Unified PTPC FP8 + Compact DFly topk/snapshots + 4 MiB OneShot + Per-Shard FADV_DONTNEED + 2.08 GiB SWA-64h/shared peer shards + 0 B MoE scratch = ~89.2 GiB/rank non-KV delta; SWA state-bucket packing cuts 1M context to 8.49 GiB/rank)
+KV_CACHE_MAX_BYTES="${KV_CACHE_MAX_BYTES:-19327352832}"   # 18.00 GiB (~2.11M tokens = 2.01x 1M context, >=6.2 GiB post-128K MemAvailable)
+HY41_NON_KV_RSS_GIB="${HY41_NON_KV_RSS_GIB:-89.2}"
 MIN_STEADY_HEADROOM_GIB="${MIN_STEADY_HEADROOM_GIB:-6.6}"
 COLD_JIT_KV_RESERVE_BYTES="${COLD_JIT_KV_RESERVE_BYTES:-536870912}" # 0.50 GiB cold TileLang JIT margin
 GPU_MEM_UTIL="${GPU_MEM_UTIL:-0.89}"

@@ -1243,7 +1243,7 @@ def try_fused_mrope_norm_hy41_bf16(
     kv_norm_w: torch.Tensor,
     kv_eps: float,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
-    """Single-launch SM121 `q_c [M, 1536]` RMSNorm + `kv_c [M, 512]` RMSNorm + `k_pe [M, 64]` RoPE."""
+    """Single-launch SM121 `q_c [M, 1024|1536]` RMSNorm + `kv_c [M, 512]` RMSNorm + `k_pe [M, 64]` RoPE."""
     if not _ENABLE_MROPE_NORM or not has_sm121_op("fused_mrope_norm_hy41_bf16"):
         return None
     if (
@@ -1253,7 +1253,7 @@ def try_fused_mrope_norm_hy41_bf16(
         or kv_lora.dtype != torch.bfloat16
         or q_c.ndim != 2
         or kv_lora.ndim != 2
-        or q_c.shape[1] != 1536
+        or int(q_c.shape[1]) not in (1024, 1536)
         or kv_lora.shape[1] != 576
         or q_c.shape[0] != kv_lora.shape[0]
         or q_c.stride(1) != 1
@@ -1261,6 +1261,7 @@ def try_fused_mrope_norm_hy41_bf16(
     ):
         return None
     rows = int(q_c.shape[0])
+    q_dim = int(q_c.shape[1])
     if (
         not q_norm_w.is_cuda
         or not kv_norm_w.is_cuda
@@ -1268,7 +1269,7 @@ def try_fused_mrope_norm_hy41_bf16(
         or kv_norm_w.dtype != torch.bfloat16
         or not q_norm_w.is_contiguous()
         or not kv_norm_w.is_contiguous()
-        or q_norm_w.numel() != 1536
+        or q_norm_w.numel() != q_dim
         or kv_norm_w.numel() != 512
     ):
         return None
@@ -1289,7 +1290,7 @@ def try_fused_mrope_norm_hy41_bf16(
         or cos_sin.dtype not in (torch.bfloat16, torch.float32)
     ):
         return None
-    q_out = torch.empty((rows, 1536), dtype=torch.bfloat16, device=q_c.device)
+    q_out = torch.empty((rows, q_dim), dtype=torch.bfloat16, device=q_c.device)
     kv_out = torch.empty((rows, 512), dtype=torch.bfloat16, device=q_c.device)
     k_pe_out = torch.empty((rows, 1, 64), dtype=torch.bfloat16, device=q_c.device)
     if rows > 0:
@@ -1319,7 +1320,7 @@ def try_fused_mrope_norm_packed_kv_hy41_bf16(
     kv_norm_w: torch.Tensor,
     kv_eps: float,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
-    """Single-launch SM121 `q_c_norm [M, 1536]` + contiguous `kv_pack [M, 576]` (`kv_c_norm | k_pe`)."""
+    """Single-launch SM121 `q_c_norm [M, 1024|1536]` + contiguous `kv_pack [M, 576]` (`kv_c_norm | k_pe`)."""
     if not _ENABLE_MROPE_NORM or not has_sm121_op("fused_mrope_norm_hy41_bf16"):
         return None
     if (
@@ -1329,7 +1330,7 @@ def try_fused_mrope_norm_packed_kv_hy41_bf16(
         or kv_lora.dtype != torch.bfloat16
         or q_c.ndim != 2
         or kv_lora.ndim != 2
-        or q_c.shape[1] != 1536
+        or int(q_c.shape[1]) not in (1024, 1536)
         or kv_lora.shape[1] != 576
         or q_c.shape[0] != kv_lora.shape[0]
         or q_c.stride(1) != 1
@@ -1337,6 +1338,7 @@ def try_fused_mrope_norm_packed_kv_hy41_bf16(
     ):
         return None
     rows = int(q_c.shape[0])
+    q_dim = int(q_c.shape[1])
     if (
         not q_norm_w.is_cuda
         or not kv_norm_w.is_cuda
@@ -1344,7 +1346,7 @@ def try_fused_mrope_norm_packed_kv_hy41_bf16(
         or kv_norm_w.dtype != torch.bfloat16
         or not q_norm_w.is_contiguous()
         or not kv_norm_w.is_contiguous()
-        or q_norm_w.numel() != 1536
+        or q_norm_w.numel() != q_dim
         or kv_norm_w.numel() != 512
         or not rope_pos.is_cuda
         or rope_pos.ndim != 1
@@ -1359,7 +1361,7 @@ def try_fused_mrope_norm_packed_kv_hy41_bf16(
         or cos_sin.dtype not in (torch.bfloat16, torch.float32)
     ):
         return None
-    q_out = torch.empty((rows, 1536), dtype=torch.bfloat16, device=q_c.device)
+    q_out = torch.empty((rows, q_dim), dtype=torch.bfloat16, device=q_c.device)
     kv_pack = torch.empty((rows, 576), dtype=torch.bfloat16, device=q_c.device)
     if rows > 0:
         torch.ops.hy41_sm121.fused_mrope_norm_hy41_bf16(
@@ -2954,7 +2956,7 @@ def prepare_hy41_sp_prefill_replicas(model: torch.nn.Module) -> None:
             ):
                 continue
             if (
-                tuple(qb._hy41_w_row.shape) != (8192, 1536)
+                tuple(qb._hy41_w_row.shape) not in ((8192, 1024), (8192, 1536))
                 or tuple(gate._hy41_w_row.shape) != (8192, 3072)
                 or tuple(o_proj._hy41_w_row.shape) != (3072, 8192)
                 or tuple(mla._hy41_w_kv_mha_col.shape) != (512, 14336)
@@ -3186,7 +3188,7 @@ def compact_hy41_prefill_weights(model: torch.nn.Module) -> None:
             qb_m is not None
             and isinstance(sp_qb_full, torch.Tensor)
             and sp_qb_full.is_cuda
-            and sp_qb_full.shape == (16384, 1536)
+            and tuple(sp_qb_full.shape) in ((16384, 1024), (16384, 1536))
             and id(qb_m) not in paired_mods
         ):
             paired_mods.add(id(qb_m))
