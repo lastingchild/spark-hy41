@@ -4864,6 +4864,468 @@ def patch_ytree_and_copy_drafter(vllm_root: Path) -> None:
     )
 
 
+def patch_wave9_kv_pool_and_uma(vllm_root: Path) -> None:
+    # 1. v1/core/kv_cache_planning.py: prevent 30-layer SlidingWindowManager bucket
+    #    from inflating FullAttention (12 Sparse MLA + 12 IndexPool) block stride
+    #    from 2,116,608 B -> 2,519,040 B (+19.0% ~ +20.0% free KV token capacity, 0-ULP).
+    p_kvp = vllm_root / "v1" / "core" / "kv_cache_planning.py"
+    _patch_once(
+        p_kvp,
+        "SPARK_HY41_PACK_SWA_STATE_BUCKETS",
+        "    repeats_per_group = (\n"
+        "        _approximate_gcd(\n"
+        "            [\n"
+        "                repeats_in(page_size_layers)\n"
+        "                for _, page_size_layers, balanced in bucketed\n"
+        "                if balanced\n"
+        "            ],\n"
+        "            lower_bound=min_repeats_per_group,\n"
+        "        )\n"
+        "        if min_repeats_per_group\n"
+        "        else None\n"
+        "    )\n\n"
+        "    def num_groups_for(page_size_layers: dict[int, list[str]], balanced: bool) -> int:\n"
+        "        if balanced and repeats_per_group is not None:\n"
+        "            return cdiv(repeats_in(page_size_layers), repeats_per_group)\n"
+        "        return 1\n\n"
+        "    def widest_group_bytes(page_size_layers: dict[int, list[str]], n: int) -> int:\n"
+        '        """Page bytes of the largest of the n groups a bucket splits into."""\n'
+        "        return sum(\n"
+        "            cdiv(len(names), n) * page for page, names in page_size_layers.items()\n"
+        "        )\n\n"
+        "    # Bytes a block must hold however the state buckets end up split: mamba,\n"
+        "    # circular-buffer and unsplit sliding-window buckets can go down to one\n"
+        "    # state per group, every other bucket's split is fixed by the repeat pattern.\n"
+        "    def is_state_bucket(spec: KVCacheGroup) -> bool:\n"
+        "        if issubclass(spec.manager_cls, (MambaManager, CircularBufferManager)):\n"
+        "            return True\n"
+        "        return repeats_per_group is None and issubclass(\n"
+        "            spec.manager_cls, SlidingWindowManager\n"
+        "        )\n\n"
+        "    anchor_bytes = max(\n"
+        "        (\n"
+        "            widest_group_bytes(\n"
+        "                page_size_layers,\n"
+        "                len(spec.kv_cache_specs)\n"
+        "                if is_state_bucket(spec)\n"
+        "                else num_groups_for(page_size_layers, balanced),\n"
+        "            )\n"
+        "            for spec, page_size_layers, balanced in bucketed\n"
+        "        ),\n"
+        "        default=0,\n"
+        "    )\n\n"
+        "    groups = []\n"
+        "    for spec, page_size_layers, balanced in bucketed:\n"
+        "        num_groups = num_groups_for(page_size_layers, balanced)\n"
+        "        # Cap a state group at the states a block already fits rather than let\n"
+        "        # it widen the block.\n"
+        "        if anchor_bytes and is_state_bucket(spec):",
+        "    import os as _hy41_kvp_os\n"
+        "    _hy41_pack_swa = (\n"
+        "        _hy41_kvp_os.environ.get('SPARK_HY41_PACK_SWA_STATE_BUCKETS', '1') == '1'\n"
+        "    )\n\n"
+        "    def is_state_bucket(\n"
+        "        spec: KVCacheGroup,\n"
+        "        page_size_layers: dict[int, list[str]] | None = None,\n"
+        "    ) -> bool:\n"
+        "        if issubclass(spec.manager_cls, (MambaManager, CircularBufferManager)):\n"
+        "            return True\n"
+        "        if _hy41_pack_swa and issubclass(spec.manager_cls, SlidingWindowManager):\n"
+        "            return page_size_layers is None or len(page_size_layers) == 1\n"
+        "        return min_repeats_per_group == 0 and issubclass(\n"
+        "            spec.manager_cls, SlidingWindowManager\n"
+        "        )\n\n"
+        "    _gcd_candidates = [\n"
+        "        repeats_in(page_size_layers)\n"
+        "        for spec, page_size_layers, balanced in bucketed\n"
+        "        if balanced\n"
+        "        and not (_hy41_pack_swa and is_state_bucket(spec, page_size_layers))\n"
+        "    ]\n"
+        "    repeats_per_group = (\n"
+        "        _approximate_gcd(\n"
+        "            _gcd_candidates or [min_repeats_per_group],\n"
+        "            lower_bound=min_repeats_per_group,\n"
+        "        )\n"
+        "        if min_repeats_per_group\n"
+        "        else None\n"
+        "    )\n\n"
+        "    def num_groups_for(\n"
+        "        page_size_layers: dict[int, list[str]],\n"
+        "        balanced: bool,\n"
+        "        spec: KVCacheGroup | None = None,\n"
+        "    ) -> int:\n"
+        "        if (\n"
+        "            _hy41_pack_swa\n"
+        "            and spec is not None\n"
+        "            and is_state_bucket(spec, page_size_layers)\n"
+        "        ):\n"
+        "            return 1\n"
+        "        if balanced and repeats_per_group is not None:\n"
+        "            return cdiv(repeats_in(page_size_layers), repeats_per_group)\n"
+        "        return 1\n\n"
+        "    def widest_group_bytes(page_size_layers: dict[int, list[str]], n: int) -> int:\n"
+        '        """Page bytes of the largest of the n groups a bucket splits into."""\n'
+        "        return sum(\n"
+        "            cdiv(len(names), n) * page for page, names in page_size_layers.items()\n"
+        "        )\n\n"
+        "    anchor_bytes = max(\n"
+        "        (\n"
+        "            widest_group_bytes(\n"
+        "                page_size_layers,\n"
+        "                len(spec.kv_cache_specs)\n"
+        "                if is_state_bucket(spec, page_size_layers)\n"
+        "                else num_groups_for(page_size_layers, balanced, spec),\n"
+        "            )\n"
+        "            for spec, page_size_layers, balanced in bucketed\n"
+        "        ),\n"
+        "        default=0,\n"
+        "    )\n\n"
+        "    groups = []\n"
+        "    for spec, page_size_layers, balanced in bucketed:\n"
+        "        num_groups = num_groups_for(page_size_layers, balanced, spec)\n"
+        "        # Cap a state group at the states a block already fits rather than let\n"
+        "        # it widen the block.\n"
+        "        if anchor_bytes and is_state_bucket(spec, page_size_layers):",
+    )
+
+    # 2. DFly2.1 compact topk_indices + request-compact topk_snapshot + zero-hole embed_tokens
+    #    (saves 690.6 + 640.0 = 1,330.6 MiB/rank persistent GPU RAM + 354 MiB/rank mid-heap hole
+    #     + eliminates 692 MB/chunk snapshot memcpy on 16K~128K prefill).
+    p_dfly = vllm_root / "models" / "hy_v4" / "nvidia" / "dfly.py"
+    _patch_once(
+        p_dfly,
+        "SPARK_HY41_COMPACT_DFLY_BUFFERS",
+        "        config.dfly_external_topk = True\n"
+        "        self.embed_tokens: VocabParallelEmbedding | None = VocabParallelEmbedding(\n"
+        '            config.vocab_size, config.hidden_size, prefix=f"{prefix}.embed_tokens"\n'
+        "        )\n"
+        "        max_rows = vllm_config.scheduler_config.max_num_batched_tokens\n"
+        "        self.register_buffer(\n"
+        '            "topk_indices",\n'
+        "            torch.full(\n"
+        "                (config.num_hidden_layers, max_rows, config.index_topk),\n"
+        "                -1,\n"
+        "                dtype=torch.int32,\n"
+        "            ),\n"
+        "            persistent=False,\n"
+        "        )",
+        "        import os as _hy41_dfly_os\n"
+        "        from ..dfly_config import _dfly_tensor_shape as _hy41_dfly_tshape\n"
+        "        _hy41_compact_dfly = (\n"
+        "            _hy41_dfly_os.environ.get('SPARK_HY41_COMPACT_DFLY_BUFFERS', '1') == '1'\n"
+        "        )\n"
+        "        config.dfly_external_topk = True\n"
+        "        _has_own_dfly_emb = dummy or (\n"
+        "            _hy41_dfly_tshape(vllm_config.model_config.model, 'embed_tokens.weight')\n"
+        "            is not None\n"
+        "        )\n"
+        "        self.embed_tokens: VocabParallelEmbedding | None = (\n"
+        "            VocabParallelEmbedding(\n"
+        '                config.vocab_size, config.hidden_size, prefix=f"{prefix}.embed_tokens"\n'
+        "            )\n"
+        "            if (not _hy41_compact_dfly or _has_own_dfly_emb)\n"
+        "            else None\n"
+        "        )\n"
+        "        max_rows = vllm_config.scheduler_config.max_num_batched_tokens\n"
+        "        if _hy41_compact_dfly:\n"
+        "            _mseqs = int(getattr(vllm_config.scheduler_config, 'max_num_seqs', 8) or 8)\n"
+        "            _mcg = int(\n"
+        "                getattr(vllm_config.compilation_config, 'max_cudagraph_capture_size', 64)\n"
+        "                or 64\n"
+        "            )\n"
+        "            max_rows = min(max_rows, max(256, _mseqs * self.query_width * 2, _mcg))\n"
+        "        self.register_buffer(\n"
+        '            "topk_indices",\n'
+        "            torch.full(\n"
+        "                (config.num_hidden_layers, max_rows, config.index_topk),\n"
+        "                -1,\n"
+        "                dtype=torch.int32,\n"
+        "            ),\n"
+        "            persistent=False,\n"
+        "        )",
+    )
+
+    p_reuse = vllm_root / "models" / "hy_v4" / "common" / "dfly_target_reuse.py"
+    _patch_once(
+        p_reuse,
+        "self.snapshot_compact_cap",
+        "        index_layer_ids = list(self.index_layers)\n"
+        "        first = next(iter(self.index_layers.values())).topk_indices_buffer\n"
+        "        assert first is not None\n"
+        "        self.snapshots = torch.full(\n"
+        "            (len(index_layer_ids), *first.shape),\n"
+        "            -1,\n"
+        "            dtype=first.dtype,\n"
+        "            device=first.device,\n"
+        "        )",
+        "        import os as _hy41_tr_os\n"
+        "        index_layer_ids = list(self.index_layers)\n"
+        "        first = next(iter(self.index_layers.values())).topk_indices_buffer\n"
+        "        assert first is not None\n"
+        "        _full_rows, _snap_w = int(first.shape[0]), int(first.shape[1])\n"
+        "        if _hy41_tr_os.environ.get('SPARK_HY41_COMPACT_DFLY_BUFFERS', '1') == '1':\n"
+        "            _mseqs = int(getattr(vllm_config.scheduler_config, 'max_num_seqs', 8) or 8)\n"
+        "            _snap_rows = min(_full_rows, max(512, _mseqs * 32))\n"
+        "        else:\n"
+        "            _snap_rows = _full_rows\n"
+        "        self.snapshot_compact_cap: int = (\n"
+        "            _snap_rows if _snap_rows < _full_rows else 0\n"
+        "        )\n"
+        "        self.snapshots = torch.full(\n"
+        "            (len(index_layer_ids), _snap_rows, _snap_w),\n"
+        "            -1,\n"
+        "            dtype=first.dtype,\n"
+        "            device=first.device,\n"
+        "        )",
+    )
+
+    p_dinp = vllm_root / "models" / "hy_v4" / "common" / "dfly_inputs.py"
+    _patch_once(
+        p_dinp,
+        "SNAPSHOT_CAP: tl.constexpr",
+        "    MROPE_DIMS: tl.constexpr,\n"
+        "    HAS_MROPE_DELTA: tl.constexpr,\n"
+        "    HIDDEN_BLOCK: tl.constexpr,\n"
+        "):",
+        "    MROPE_DIMS: tl.constexpr,\n"
+        "    HAS_MROPE_DELTA: tl.constexpr,\n"
+        "    HIDDEN_BLOCK: tl.constexpr,\n"
+        "    SNAPSHOT_CAP: tl.constexpr = 0,\n"
+        "    SNAPSHOT_TAIL_K: tl.constexpr = 32,\n"
+        "):",
+    )
+    _patch_once(
+        p_dinp,
+        "snap_source_row = source_row",
+        "    tl.store(active_ptr + req_idx, active)\n"
+        "    tl.store(source_rows_ptr + req_idx, source_row)",
+        "    snap_source_row = source_row\n"
+        "    if SNAPSHOT_CAP > 0:\n"
+        "        total_target_tokens = tl.load(\n"
+        "            target_query_start_loc_ptr + num_reqs, mask=num_reqs > 0, other=0\n"
+        "        )\n"
+        "        use_compact = is_real & (total_target_tokens > SNAPSHOT_CAP)\n"
+        "        rej_clamped = tl.minimum(\n"
+        "            tl.maximum(num_rejected, 0), SNAPSHOT_TAIL_K - 1\n"
+        "        )\n"
+        "        compact_row = (req_idx * SNAPSHOT_TAIL_K + rej_clamped).to(tl.int64)\n"
+        "        snap_source_row = tl.where(use_compact, compact_row, source_row)\n"
+        "    tl.store(active_ptr + req_idx, active)\n"
+        "    tl.store(source_rows_ptr + req_idx, snap_source_row)",
+    )
+    _patch_once(
+        p_dinp,
+        "snapshot_cap: int = 0,",
+        "    query_width: int,\n"
+        "    num_reqs: int,\n"
+        "    padded_batch: int,\n"
+        ") -> None:",
+        "    query_width: int,\n"
+        "    num_reqs: int,\n"
+        "    padded_batch: int,\n"
+        "    snapshot_cap: int = 0,\n"
+        ") -> None:",
+    )
+    _patch_once(
+        p_dinp,
+        "SNAPSHOT_CAP=snapshot_cap,",
+        "        HAS_MROPE_DELTA=mrope_delta is not None,\n"
+        "        HIDDEN_BLOCK=1024,\n"
+        "    )",
+        "        HAS_MROPE_DELTA=mrope_delta is not None,\n"
+        "        HIDDEN_BLOCK=1024,\n"
+        "        SNAPSHOT_CAP=snapshot_cap,\n"
+        "        SNAPSHOT_TAIL_K=32,\n"
+        "    )",
+    )
+
+    p_dspec = vllm_root / "models" / "hy_v4" / "common" / "dfly_speculator.py"
+    _patch_once(
+        p_dspec,
+        "snapshot_cap=int(getattr(self.reuse, 'snapshot_compact_cap', 0))",
+        "            query_width=self.num_query_per_req,\n"
+        "            num_reqs=num_reqs,\n"
+        "            padded_batch=padded_batch,\n"
+        "        )",
+        "            query_width=self.num_query_per_req,\n"
+        "            num_reqs=num_reqs,\n"
+        "            padded_batch=padded_batch,\n"
+        "            snapshot_cap=int(getattr(self.reuse, 'snapshot_compact_cap', 0)),\n"
+        "        )",
+    )
+
+    p_hy4_attn = vllm_root / "models" / "hy_v4" / "nvidia" / "attention.py"
+    _patch_once(
+        p_hy4_attn,
+        "_hy41_snap_offs",
+        "            if self.topk_snapshot is not None:\n"
+        "                assert self.topk_indices_buffer is not None\n"
+        "                num_rows = hidden_states.shape[0]\n"
+        "                self.topk_snapshot[:num_rows].copy_(self.topk_indices_buffer[:num_rows])",
+        "            if self.topk_snapshot is not None:\n"
+        "                assert self.topk_indices_buffer is not None\n"
+        "                num_rows = hidden_states.shape[0]\n"
+        "                _snap_cap = int(self.topk_snapshot.shape[0])\n"
+        "                if num_rows <= _snap_cap:\n"
+        "                    self.topk_snapshot[:num_rows].copy_(\n"
+        "                        self.topk_indices_buffer[:num_rows]\n"
+        "                    )\n"
+        "                else:\n"
+        "                    from vllm.forward_context import (\n"
+        "                        get_forward_context as _hy41_snap_gfc,\n"
+        "                    )\n"
+        "                    _smd = _hy41_snap_gfc().attn_metadata\n"
+        "                    if _smd is None:\n"
+        "                        self.topk_snapshot.fill_(-1)\n"
+        "                    else:\n"
+        "                        _skm = None\n"
+        "                        if isinstance(_smd, dict):\n"
+        "                            _skc = getattr(self.indexer, 'k_cache', None)\n"
+        "                            _skp = getattr(_skc, 'prefix', None)\n"
+        "                            _skm = (\n"
+        "                                _smd.get(_skp)\n"
+        "                                if _skp is not None\n"
+        "                                else _smd.get(self.mla_attn.layer_name)\n"
+        "                            )\n"
+        "                        _sact = (\n"
+        "                            int(getattr(_skm, 'num_actual_tokens', num_rows))\n"
+        "                            if _skm is not None\n"
+        "                            else num_rows\n"
+        "                        )\n"
+        "                        if _sact <= _snap_cap:\n"
+        "                            self.topk_snapshot[:_sact].copy_(\n"
+        "                                self.topk_indices_buffer[:_sact]\n"
+        "                            )\n"
+        "                        elif (\n"
+        "                            _skm is not None\n"
+        "                            and getattr(_skm, 'query_start_loc', None) is not None\n"
+        "                        ):\n"
+        "                            _qsl = _skm.query_start_loc\n"
+        "                            _offs = getattr(self, '_hy41_snap_offs', None)\n"
+        "                            if (\n"
+        "                                _offs is None\n"
+        "                                or _offs.device != _qsl.device\n"
+        "                                or _offs.dtype != _qsl.dtype\n"
+        "                            ):\n"
+        "                                _offs = torch.arange(\n"
+        "                                    32, device=_qsl.device, dtype=_qsl.dtype\n"
+        "                                )\n"
+        "                                self._hy41_snap_offs = _offs\n"
+        "                            _qs = _qsl[:-1].unsqueeze(1)\n"
+        "                            _qe = _qsl[1:].unsqueeze(1)\n"
+        "                            _rids = (\n"
+        "                                (_qe - 1 - _offs.unsqueeze(0))\n"
+        "                                .clamp(min=_qs)\n"
+        "                                .clamp(min=0, max=max(_sact - 1, 0))\n"
+        "                                .reshape(-1)\n"
+        "                            )\n"
+        "                            if _rids.numel() <= _snap_cap:\n"
+        "                                torch.index_select(\n"
+        "                                    self.topk_indices_buffer,\n"
+        "                                    0,\n"
+        "                                    _rids,\n"
+        "                                    out=self.topk_snapshot[: _rids.numel()],\n"
+        "                                )",
+    )
+
+    # 3. Incremental per-shard safetensors OS page-cache eviction (POSIX_FADV_DONTNEED)
+    #    + automatic post-load release_checkpoint_page_cache() & host heap trim on GB10 UMA.
+    p_wutils = vllm_root / "model_executor" / "model_loader" / "weight_utils.py"
+    _patch_once(
+        p_wutils,
+        "SPARK_HY41_RELEASE_SHARD_PAGECACHE",
+        "        else:\n"
+        '            with safe_open(st_file, framework="pt") as f:\n'
+        "                for name in f.keys():  # noqa: SIM118\n"
+        "                    if should_skip_weight(name, local_expert_ids):\n"
+        "                        continue\n"
+        "                    param = f.get_tensor(name)\n"
+        "                    yield name, param",
+        "        else:\n"
+        "            try:\n"
+        '                with safe_open(st_file, framework="pt") as f:\n'
+        "                    for name in f.keys():  # noqa: SIM118\n"
+        "                        if should_skip_weight(name, local_expert_ids):\n"
+        "                            continue\n"
+        "                        param = f.get_tensor(name)\n"
+        "                        yield name, param\n"
+        "            finally:\n"
+        "                if (\n"
+        "                    hasattr(os, 'posix_fadvise')\n"
+        "                    and os.environ.get('SPARK_HY41_RELEASE_SHARD_PAGECACHE', '1')\n"
+        "                    == '1'\n"
+        "                ):\n"
+        "                    _release_page_cache([st_file])",
+    )
+
+    p_wk = vllm_root / "v1" / "worker" / "gpu_worker.py"
+    _patch_once(
+        p_wk,
+        "SPARK_HY41_RELEASE_SHARD_PAGECACHE",
+        "        if (\n"
+        "            self.vllm_config.load_config.release_weight_page_cache\n"
+        "            and not load_dummy_weights\n"
+        "        ):\n"
+        "            # After the drafter too, which may read the same checkpoint files,\n"
+        "            # and after every rank, so that a rank still loading keeps the\n"
+        "            # pages it prefetched.\n"
+        "            get_world_group().barrier()\n"
+        "            release_checkpoint_page_cache()",
+        "        if (\n"
+        "            (\n"
+        "                self.vllm_config.load_config.release_weight_page_cache\n"
+        "                or os.environ.get('SPARK_HY41_RELEASE_SHARD_PAGECACHE', '1') == '1'\n"
+        "            )\n"
+        "            and not load_dummy_weights\n"
+        "        ):\n"
+        "            get_world_group().barrier()\n"
+        "            release_checkpoint_page_cache()\n"
+        "            from vllm.utils.mem_utils import trim_host_heap as _hy41_thh\n"
+        "            gc.collect()\n"
+        "            torch.accelerator.empty_cache()\n"
+        "            _hy41_thh()",
+    )
+
+    # 4. Right-size multimodal EncoderCache (decouple from MAX_NUM_BATCHED_TOKENS=16896
+    #    so LIMIT_MM_IMAGES=16 reserves 4,096 tokens = ~24 MiB instead of 102 MiB from KV).
+    p_ecm = vllm_root / "v1" / "core" / "encoder_cache_manager.py"
+    _patch_once(
+        p_ecm,
+        "SPARK_HY41_MM_ENCODER_CACHE_TOKENS",
+        "    encoder_compute_budget = max(\n"
+        "        scheduler_config.max_num_encoder_input_tokens, max_tokens_per_mm_item\n"
+        "    )\n"
+        "    # None when a config was built without `__post_init__` resolution.\n"
+        "    requested_cache_size = (\n"
+        "        scheduler_config.encoder_cache_size or scheduler_config.max_num_batched_tokens\n"
+        "    )",
+        "    import os as _hy41_ec_os\n"
+        "    _hy41_ec_cap = int(\n"
+        "        _hy41_ec_os.environ.get('SPARK_HY41_MM_ENCODER_CACHE_TOKENS', '4096') or '0'\n"
+        "    )\n"
+        "    encoder_compute_budget = max(\n"
+        "        scheduler_config.max_num_encoder_input_tokens, max_tokens_per_mm_item\n"
+        "    )\n"
+        "    if (\n"
+        "        _hy41_ec_cap > 0\n"
+        "        and scheduler_config.max_num_encoder_input_tokens\n"
+        "        == scheduler_config.max_num_batched_tokens\n"
+        "    ):\n"
+        "        encoder_compute_budget = min(\n"
+        "            encoder_compute_budget, max(_hy41_ec_cap, max_tokens_per_mm_item)\n"
+        "        )\n"
+        "    # None when a config was built without `__post_init__` resolution.\n"
+        "    requested_cache_size = (\n"
+        "        scheduler_config.encoder_cache_size\n"
+        "        or (\n"
+        "            min(scheduler_config.max_num_batched_tokens, _hy41_ec_cap)\n"
+        "            if _hy41_ec_cap > 0\n"
+        "            else scheduler_config.max_num_batched_tokens\n"
+        "        )\n"
+        "    )",
+    )
+
+
 def main() -> None:
     if len(sys.argv) != 2:
         raise SystemExit(f"usage: {sys.argv[0]} <path/to/vllm>")
@@ -4880,6 +5342,7 @@ def main() -> None:
     patch_hy41_models(vllm_root)
     patch_sm121_layer_kernels(vllm_root)
     patch_ytree_and_copy_drafter(vllm_root)
+    patch_wave9_kv_pool_and_uma(vllm_root)
     print("All spark-hy41 hooks applied successfully.")
 
 

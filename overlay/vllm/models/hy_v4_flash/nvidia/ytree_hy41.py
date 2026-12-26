@@ -1098,6 +1098,47 @@ class Hy41YTreeManager:
         self._tail_table_ptrs_buf = torch.zeros(len(tail_names), dtype=torch.uint64, device=dev)
         self._caches_bound = True
         self._debug_steps = 0
+        # Pre-warm Triton JIT for _compact_ytree_mla_kv_and_state_kernel at startup
+        # (step_state[0] == 0 exits immediately on the first instruction with 0 writes).
+        self.step_state.zero_()
+        _dummy_won = torch.zeros(1, dtype=torch.int32, device=dev)
+        _dummy_pos = torch.zeros(YTREE_MAX_Q, dtype=torch.int64, device=dev)
+        _dummy_h = torch.empty((1, 3072), dtype=torch.bfloat16, device=dev)
+        _dummy_snap = torch.empty((1, 1, 1), dtype=torch.int32, device=dev)
+        for _sep in (False, True):
+            for _hsnap in (True, False):
+                _compact_ytree_mla_kv_and_state_kernel[(1,)](
+                    self.step_state,
+                    _dummy_won,
+                    _dummy_pos,
+                    _dummy_h,
+                    3072,
+                    _dummy_h,
+                    3072,
+                    3072,
+                    self._mla_base_ptrs,
+                    self._mla_block_sizes,
+                    self._mla_block_strides,
+                    self._mla_row_strides,
+                    self._mla_slot_ptrs_buf,
+                    len(mla_names),
+                    self._tail_base_ptrs,
+                    self._tail_block_strides,
+                    self._tail_row_strides,
+                    self._tail_ring_sizes,
+                    self._tail_table_ptrs_buf,
+                    len(tail_names),
+                    _dummy_snap,
+                    1,
+                    1,
+                    1 if _hsnap else 0,
+                    2048 if _hsnap else 0,
+                    HAS_SEPARATE_SPEC_HIDDEN=_sep,
+                    HAS_SNAPSHOTS=_hsnap,
+                    MAX_Q=YTREE_MAX_Q,
+                    MLA_ROW_BYTES=656,
+                )
+        del _dummy_won, _dummy_pos, _dummy_h, _dummy_snap
         if os.environ.get("SPARK_HY41_YTREE_DEBUG", "0") == "1":
             print(
                 f"[YTREE_BIND] mla={len(mla_names)} bsizes={set(mla_bsizes)} "
