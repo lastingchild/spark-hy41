@@ -753,7 +753,11 @@ class TestDFly21CPTPipeline(unittest.TestCase):
             # Extract and run _dfly_override_digest directly without needing container vllm package
             import hashlib as _hl
 
-            start_i = sa_src.index("def _dfly_override_digest() -> str:")
+            start_i = (
+                sa_src.index("def _file_edge_digest(")
+                if "def _file_edge_digest(" in sa_src
+                else sa_src.index("def _dfly_override_digest() -> str:")
+            )
             end_i = sa_src.index("def _compute_av_cache_file(")
             sa_ns: dict[str, Any] = {"os": os, "Path": Path, "hashlib": _hl}
             exec(sa_src[start_i:end_i], sa_ns)
