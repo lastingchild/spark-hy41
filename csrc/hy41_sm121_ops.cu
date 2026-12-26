@@ -2837,7 +2837,7 @@ __device__ __forceinline__ void top8_insert_hy41(
     return;
   }
   if (top_better_hy41(v6, i6, v5, i5)) {
-    float tv = v5; int32_t ti = i5; v5 = v6; i5 = i6; v5 = tv; i5 = ti;
+    float tv = v5; int32_t ti = i5; v5 = v6; i5 = i6; v6 = tv; i6 = ti;
   } else {
     return;
   }
