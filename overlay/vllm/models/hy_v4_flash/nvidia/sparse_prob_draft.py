@@ -489,7 +489,7 @@ def _sparse_resample_kernel(
                     ratio < 1.0,
                     target_logits + tldevice.log1p(-ratio),
                     float("-inf"),
-                )
+                ).to(tl.float32)
                 residual_logits = tl.where(is_cand, cand_res, residual_logits)
         else:
             residual_logits = tl.where(
