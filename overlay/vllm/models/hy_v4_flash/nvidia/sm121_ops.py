@@ -3257,12 +3257,22 @@ def arm_sp_final_gather_plan(
     if req_ids is not None and prompt_lp_ids:
         if any(rid in prompt_lp_ids for rid in req_ids[:num_reqs]):
             return
+    if bool(getattr(input_batch, "has_prompt_logprobs", False)):
+        return
     if prompt_logprob_worker is not None:
-        for attr in ("requests", "in_progress", "req_ids"):
+        for attr in (
+            "requests",
+            "in_progress",
+            "req_ids",
+            "prompt_logprobs",
+            "num_prompt_logprobs",
+        ):
             active_lps = getattr(prompt_logprob_worker, attr, None)
             if active_lps:
-                if req_ids is None or any(
-                    rid in active_lps for rid in req_ids[:num_reqs]
+                if (
+                    req_ids is None
+                    or not hasattr(active_lps, "__contains__")
+                    or any(rid in active_lps for rid in req_ids[:num_reqs])
                 ):
                     return
     qsl = getattr(input_batch, "query_start_loc", None)

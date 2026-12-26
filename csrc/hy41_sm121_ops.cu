@@ -9061,8 +9061,8 @@ __global__ void __launch_bounds__(128, 4) linear_w8a16_ptpc_bm16_bn32_4stage_ker
     int64_t res_stride_m,
     int64_t out1_stride_m,
     int64_t out2_stride_m,
-    int64_t w1_stride_n,
-    int64_t w2_stride_n) {
+    int32_t w1_stride_n,
+    int32_t w2_stride_n) {
   __shared__ __align__(16) W8A16Bm16Bn32Smem4Stage sm;
   const int bx = static_cast<int>(blockIdx.x);
   const bool use_second = kDualOut && (bx >= tiles_n1);
@@ -9072,7 +9072,7 @@ __global__ void __launch_bounds__(128, 4) linear_w8a16_ptpc_bm16_bn32_4stage_ker
   const float* scale_ptr = use_second ? scale2_ptr : scale1_ptr;
   __nv_bfloat16* out_ptr = use_second ? out2_ptr : out1_ptr;
   const int64_t out_stride_m = use_second ? out2_stride_m : out1_stride_m;
-  const int64_t w_stride_n = use_second ? w2_stride_n : w1_stride_n;
+  const int32_t w_stride_n = use_second ? w2_stride_n : w1_stride_n;
 
   const int m_base = static_cast<int>(blockIdx.y) * 16;
   const int tx = static_cast<int>(threadIdx.x);
@@ -9219,8 +9219,8 @@ __global__ void __launch_bounds__(128, 4) linear_w8a16_ptpc_bm16_bn64_4stage_ker
     int64_t res_stride_m,
     int64_t out1_stride_m,
     int64_t out2_stride_m,
-    int64_t w1_stride_n,
-    int64_t w2_stride_n) {
+    int32_t w1_stride_n,
+    int32_t w2_stride_n) {
   __shared__ __align__(16) W8A16Bm16Bn64Smem4Stage sm;
   const int bx = static_cast<int>(blockIdx.x);
   const bool use_second = kDualOut && (bx >= tiles_n1);
@@ -9230,7 +9230,7 @@ __global__ void __launch_bounds__(128, 4) linear_w8a16_ptpc_bm16_bn64_4stage_ker
   const float* scale_ptr = use_second ? scale2_ptr : scale1_ptr;
   __nv_bfloat16* out_ptr = use_second ? out2_ptr : out1_ptr;
   const int64_t out_stride_m = use_second ? out2_stride_m : out1_stride_m;
-  const int64_t w_stride_n = use_second ? w2_stride_n : w1_stride_n;
+  const int32_t w_stride_n = use_second ? w2_stride_n : w1_stride_n;
 
   const int m_base = static_cast<int>(blockIdx.y) * 16;
   const int tx = static_cast<int>(threadIdx.x);
@@ -9399,8 +9399,8 @@ __global__ void __launch_bounds__(128, 4) linear_w8a16_ptpc_bm32_bn32_4stage_ker
     int64_t res_stride_m,
     int64_t out1_stride_m,
     int64_t out2_stride_m,
-    int64_t w1_stride_n,
-    int64_t w2_stride_n) {
+    int32_t w1_stride_n,
+    int32_t w2_stride_n) {
   __shared__ __align__(16) W8A16Bm32Bn32Smem4Stage sm;
   const int bx = static_cast<int>(blockIdx.x);
   const bool use_second = kDualOut && (bx >= tiles_n1);
@@ -9410,7 +9410,7 @@ __global__ void __launch_bounds__(128, 4) linear_w8a16_ptpc_bm32_bn32_4stage_ker
   const float* scale_ptr = use_second ? scale2_ptr : scale1_ptr;
   __nv_bfloat16* out_ptr = use_second ? out2_ptr : out1_ptr;
   const int64_t out_stride_m = use_second ? out2_stride_m : out1_stride_m;
-  const int64_t w_stride_n = use_second ? w2_stride_n : w1_stride_n;
+  const int32_t w_stride_n = use_second ? w2_stride_n : w1_stride_n;
 
   const int m_base = static_cast<int>(blockIdx.y) * 32;
   const int tx = static_cast<int>(threadIdx.x);
@@ -9582,8 +9582,8 @@ __global__ void __launch_bounds__(128, 3) linear_w8a16_ptpc_bm64_bn32_3stage_ker
     int64_t res_stride_m,
     int64_t out1_stride_m,
     int64_t out2_stride_m,
-    int64_t w1_stride_n,
-    int64_t w2_stride_n) {
+    int32_t w1_stride_n,
+    int32_t w2_stride_n) {
   __shared__ __align__(16) W8A16Bm64Bn32Smem3Stage sm;
   const int bx = static_cast<int>(blockIdx.x);
   const bool use_second = kDualOut && (bx >= tiles_n1);
@@ -9593,7 +9593,7 @@ __global__ void __launch_bounds__(128, 3) linear_w8a16_ptpc_bm64_bn32_3stage_ker
   const float* scale_ptr = use_second ? scale2_ptr : scale1_ptr;
   __nv_bfloat16* out_ptr = use_second ? out2_ptr : out1_ptr;
   const int64_t out_stride_m = use_second ? out2_stride_m : out1_stride_m;
-  const int64_t w_stride_n = use_second ? w2_stride_n : w1_stride_n;
+  const int32_t w_stride_n = use_second ? w2_stride_n : w1_stride_n;
 
   const int m_base = static_cast<int>(blockIdx.y) * 64;
   const int tx = static_cast<int>(threadIdx.x);
@@ -9787,8 +9787,8 @@ __global__ void __launch_bounds__(128, 2) linear_w8a16_ptpc_bm64_bn64_3stage_ker
     int64_t res_stride_m,
     int64_t out1_stride_m,
     int64_t out2_stride_m,
-    int64_t w1_stride_n,
-    int64_t w2_stride_n) {
+    int32_t w1_stride_n,
+    int32_t w2_stride_n) {
   __shared__ __align__(16) W8A16Bm64Bn64Smem3Stage sm;
   const int bx = static_cast<int>(blockIdx.x);
   const bool use_second = kDualOut && (bx >= tiles_n1);
@@ -9798,7 +9798,7 @@ __global__ void __launch_bounds__(128, 2) linear_w8a16_ptpc_bm64_bn64_3stage_ker
   const float* scale_ptr = use_second ? scale2_ptr : scale1_ptr;
   __nv_bfloat16* out_ptr = use_second ? out2_ptr : out1_ptr;
   const int64_t out_stride_m = use_second ? out2_stride_m : out1_stride_m;
-  const int64_t w_stride_n = use_second ? w2_stride_n : w1_stride_n;
+  const int32_t w_stride_n = use_second ? w2_stride_n : w1_stride_n;
 
   const int m_base = static_cast<int>(blockIdx.y) * 64;
   const int tx = static_cast<int>(threadIdx.x);
@@ -9988,7 +9988,8 @@ static void dispatch_linear_w8a16_ptpc_single(
                   (K >= 64) && ((K & 63) == 0) && ((x.stride(0) & 7) == 0),
               "linear_w8a16_ptpc_bf16 expects BF16 x [M, K] with K % 64 == 0");
   TORCH_CHECK(weight_fp8.dim() == 2 && weight_fp8.stride(1) == 1 &&
-                  weight_fp8.stride(0) >= K && ((weight_fp8.stride(0) & 15) == 0) &&
+                  weight_fp8.stride(0) >= K && weight_fp8.stride(0) <= INT32_MAX &&
+                  ((weight_fp8.stride(0) & 15) == 0) &&
                   weight_fp8.size(1) == K && (N >= 8) && ((N & 7) == 0) &&
                   weight_fp8.scalar_type() == at::kFloat8_e4m3fn,
               "linear_w8a16_ptpc_bf16 expects 16B row-strided FP8 weight [N, K] with N % 8 == 0");
@@ -10059,7 +10060,7 @@ static void dispatch_linear_w8a16_ptpc_single(
         res_stride_m,
         out.stride(0),
         0,
-        weight_fp8.stride(0),
+        static_cast<int32_t>(weight_fp8.stride(0)),
         0);
   } else if (M <= 16) {
     const dim3 grid(
@@ -10086,7 +10087,7 @@ static void dispatch_linear_w8a16_ptpc_single(
         res_stride_m,
         out.stride(0),
         0,
-        weight_fp8.stride(0),
+        static_cast<int32_t>(weight_fp8.stride(0)),
         0);
   } else if (M <= 32) {
     const dim3 grid(
@@ -10113,7 +10114,7 @@ static void dispatch_linear_w8a16_ptpc_single(
         res_stride_m,
         out.stride(0),
         0,
-        weight_fp8.stride(0),
+        static_cast<int32_t>(weight_fp8.stride(0)),
         0);
   } else if (tiles_n64 * tiles_m64 < 144) {
     const dim3 grid(
@@ -10140,7 +10141,7 @@ static void dispatch_linear_w8a16_ptpc_single(
         res_stride_m,
         out.stride(0),
         0,
-        weight_fp8.stride(0),
+        static_cast<int32_t>(weight_fp8.stride(0)),
         0);
   } else {
     const dim3 grid(
@@ -10167,7 +10168,7 @@ static void dispatch_linear_w8a16_ptpc_single(
         res_stride_m,
         out.stride(0),
         0,
-        weight_fp8.stride(0),
+        static_cast<int32_t>(weight_fp8.stride(0)),
         0);
   }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -10232,6 +10233,7 @@ void linear_w8a16_ptpc_pair_bf16(
   TORCH_CHECK(w1_fp8.dim() == 2 && w2_fp8.dim() == 2 &&
                   w1_fp8.stride(1) == 1 && w2_fp8.stride(1) == 1 &&
                   w1_fp8.stride(0) >= K && w2_fp8.stride(0) >= K &&
+                  w1_fp8.stride(0) <= INT32_MAX && w2_fp8.stride(0) <= INT32_MAX &&
                   ((w1_fp8.stride(0) & 15) == 0) && ((w2_fp8.stride(0) & 15) == 0) &&
                   w1_fp8.size(1) == K && w2_fp8.size(1) == K &&
                   (N1 >= 64) && ((N1 & 63) == 0) && (N2 >= 64) && ((N2 & 63) == 0) &&
@@ -10288,8 +10290,8 @@ void linear_w8a16_ptpc_pair_bf16(
         0,
         out1.stride(0),
         out2.stride(0),
-        w1_fp8.stride(0),
-        w2_fp8.stride(0));
+        static_cast<int32_t>(w1_fp8.stride(0)),
+        static_cast<int32_t>(w2_fp8.stride(0)));
   } else if (M <= 16) {
     const dim3 grid(
         static_cast<unsigned int>(tiles_n64),
@@ -10315,8 +10317,8 @@ void linear_w8a16_ptpc_pair_bf16(
         0,
         out1.stride(0),
         out2.stride(0),
-        w1_fp8.stride(0),
-        w2_fp8.stride(0));
+        static_cast<int32_t>(w1_fp8.stride(0)),
+        static_cast<int32_t>(w2_fp8.stride(0)));
   } else if (M <= 32) {
     const dim3 grid(
         static_cast<unsigned int>(tiles_n32),
@@ -10342,8 +10344,8 @@ void linear_w8a16_ptpc_pair_bf16(
         0,
         out1.stride(0),
         out2.stride(0),
-        w1_fp8.stride(0),
-        w2_fp8.stride(0));
+        static_cast<int32_t>(w1_fp8.stride(0)),
+        static_cast<int32_t>(w2_fp8.stride(0)));
   } else if (tiles_n64 * tiles_m64 < 144) {
     const dim3 grid(
         static_cast<unsigned int>(tiles_n32),
@@ -10369,8 +10371,8 @@ void linear_w8a16_ptpc_pair_bf16(
         0,
         out1.stride(0),
         out2.stride(0),
-        w1_fp8.stride(0),
-        w2_fp8.stride(0));
+        static_cast<int32_t>(w1_fp8.stride(0)),
+        static_cast<int32_t>(w2_fp8.stride(0)));
   } else {
     const dim3 grid(
         static_cast<unsigned int>(tiles_n64),
@@ -10396,8 +10398,8 @@ void linear_w8a16_ptpc_pair_bf16(
         0,
         out1.stride(0),
         out2.stride(0),
-        w1_fp8.stride(0),
-        w2_fp8.stride(0));
+        static_cast<int32_t>(w1_fp8.stride(0)),
+        static_cast<int32_t>(w2_fp8.stride(0)));
   }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }

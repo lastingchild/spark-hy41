@@ -99,6 +99,15 @@ def spark_hy41_target_local_greedy_enabled() -> bool:
     )
 
 
+def spark_hy41_target_local_stochastic_enabled() -> bool:
+    return os.environ.get("SPARK_HY41_TARGET_LOCAL_STOCHASTIC", "1").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
 def spark_hy41_ytree_tau_split() -> float:
     return float(os.environ.get("SPARK_HY41_YTREE_TAU_SPLIT", "0.85"))
 
@@ -138,6 +147,32 @@ def sampling_params_allow_tp_local_greedy(sampling_params: Any) -> bool:
     if sampling_params is None:
         return False
     if getattr(sampling_params, "temperature", 1.0) != 0.0:
+        return False
+    if sampling_params_disallow_ytree(sampling_params):
+        return False
+    if getattr(sampling_params, "logprobs", None) is not None:
+        return False
+    if getattr(sampling_params, "logit_bias", None):
+        return False
+    if getattr(sampling_params, "allowed_token_ids", None) is not None:
+        return False
+    if getattr(sampling_params, "logits_processors", None):
+        return False
+    return True
+
+
+def sampling_params_allow_tp_local_stochastic(sampling_params: Any) -> bool:
+    """Return True when exact KL=0 32 B/row TP-local sharded LSE + Philox Gumbel-Max
+    verification applies (`temperature >= 0`, `top_p == 1.0`, no top_k/min_p/penalties/logprobs)."""
+    if sampling_params is None:
+        return False
+    if getattr(sampling_params, "temperature", 1.0) < 0.0:
+        return False
+    if getattr(sampling_params, "top_p", 1.0) < 1.0:
+        return False
+    if getattr(sampling_params, "top_k", -1) not in (-1, 0, None):
+        return False
+    if getattr(sampling_params, "min_p", 0.0) not in (0.0, None):
         return False
     if sampling_params_disallow_ytree(sampling_params):
         return False
@@ -546,6 +581,513 @@ def _greedy_tp_local_verify_kernel(
         pairs_ptr, l_start + safe_leaf, pairs_stride, alive, PAIR_WIDTH, TP_SIZE
     )
     tl.store(sampled_ptr + req * sampled_stride + acc, tgt_leaf, mask=alive)
+    tl.store(num_sampled_ptr + req, acc + 1)
+    if IS_YTREE:
+        tl.store(alt_branch_won_ptr + req, took_alt)
+
+
+@triton.jit
+def _resolve_tp_local_row_meta(
+    row_i32,
+    num_reqs,
+    cu_num_logits_ptr,
+    query_start_loc_ptr,
+    idx_mapping_ptr,
+    prefill_len_ptr,
+    positions_ptr,
+    input_ids_ptr,
+    next_primary_ptr,
+    next_primary_row_ptr,
+    next_alt_ptr,
+    next_alt_row_ptr,
+    IS_YTREE: tl.constexpr,
+):
+    lo = tl.zeros((), dtype=tl.int32)
+    hi = num_reqs
+    for _ in tl.static_range(0, 8):
+        mid = (lo + hi) >> 1
+        c_mid = tl.load(
+            cu_num_logits_ptr + mid, mask=mid <= num_reqs, other=0x7FFFFFFF
+        )
+        take_hi = c_mid <= row_i32
+        lo = tl.where(take_hi, mid, lo)
+        hi = tl.where(take_hi, hi, mid)
+    req = lo
+    l_start = tl.load(cu_num_logits_ptr + req)
+    l_end = tl.load(cu_num_logits_ptr + req + 1)
+    n_nodes = tl.maximum(l_end - l_start, 1)
+    local_u = row_i32 - l_start
+
+    q_start = tl.load(query_start_loc_ptr + req)
+    q_end = tl.load(query_start_loc_ptr + req + 1)
+    first_tok_row = q_end - n_nodes
+    tok_row = tl.maximum(first_tok_row + local_u, q_start)
+
+    state = tl.load(idx_mapping_ptr + req)
+    step_pos = tl.load(positions_ptr + tok_row).to(tl.int64)
+
+    if IS_YTREE:
+        p_row = tl.load(next_primary_row_ptr + row_i32)
+        p_raw = tl.load(next_primary_ptr + row_i32)
+        has_p = (p_raw >= 0) & (p_row > local_u)
+        p_tok = tl.where(has_p, p_raw, -1)
+        a_row = tl.load(next_alt_row_ptr + row_i32)
+        a_raw = tl.load(next_alt_ptr + row_i32)
+        has_a = has_p & (a_raw >= 0) & (a_row > local_u) & (a_raw != p_tok)
+        a_tok = tl.where(has_a, a_raw, -1)
+    else:
+        prefill_len = tl.load(prefill_len_ptr + state)
+        root_pos = tl.load(positions_ptr + tl.maximum(first_tok_row, q_start))
+        past_prefill = root_pos >= prefill_len
+        p_row = local_u + 1
+        has_p = past_prefill & (p_row < n_nodes)
+        safe_q = first_tok_row + tl.minimum(p_row, n_nodes - 1)
+        p_tok = tl.where(
+            has_p, tl.load(input_ids_ptr + safe_q, mask=has_p, other=-1), -1
+        )
+        a_tok = tl.zeros((), dtype=tl.int32) - 1
+
+    return state, step_pos, p_tok, a_tok
+
+
+@triton.jit
+def _tp_local_stochastic_block_kernel(
+    local_logits_ptr,       # float32/bfloat16 [num_logits, V_shard]
+    logits_stride,
+    bmax_ptr,               # float32 [num_logits, blk_stride]
+    bsum_ptr,               # float32 [num_logits, blk_stride]
+    gval_b_ptr,             # float32 [num_logits, blk_stride]
+    gtok_b_ptr,             # int32   [num_logits, blk_stride]
+    gval_r_ptr,             # float32 [num_logits, blk_stride]
+    gtok_r_ptr,             # int32   [num_logits, blk_stride]
+    blk_stride,
+    cu_num_logits_ptr,      # int32 [num_reqs + 1]
+    query_start_loc_ptr,    # int32 [num_reqs + 1]
+    idx_mapping_ptr,        # int32/int64 [num_reqs]
+    prefill_len_ptr,        # int32 [max_reqs]
+    positions_ptr,          # int64 [num_tokens]
+    input_ids_ptr,          # int32 [num_tokens]
+    seeds_ptr,              # int64 [max_reqs]
+    temperature_ptr,        # float32 [max_reqs]
+    next_primary_ptr,       # int32 [YTREE_MAX_Q]
+    next_primary_row_ptr,   # int32 [YTREE_MAX_Q]
+    next_alt_ptr,           # int32 [YTREE_MAX_Q]
+    next_alt_row_ptr,       # int32 [YTREE_MAX_Q]
+    num_reqs,
+    vocab_start,
+    valid_vocab,
+    VOCAB_BLOCK: tl.constexpr,
+    IS_YTREE: tl.constexpr,
+):
+    row_i32 = tl.program_id(0)
+    row = row_i32.to(tl.int64)
+    blk = tl.program_id(1)
+
+    state, step_pos, p_tok, a_tok = _resolve_tp_local_row_meta(
+        row_i32,
+        num_reqs,
+        cu_num_logits_ptr,
+        query_start_loc_ptr,
+        idx_mapping_ptr,
+        prefill_len_ptr,
+        positions_ptr,
+        input_ids_ptr,
+        next_primary_ptr,
+        next_primary_row_ptr,
+        next_alt_ptr,
+        next_alt_row_ptr,
+        IS_YTREE=IS_YTREE,
+    )
+
+    raw_temp = tl.load(temperature_ptr + state).to(tl.float32)
+    is_greedy = raw_temp == 0.0
+    temp = tl.maximum(raw_temp, 1e-6)
+    inv_temp = tl.where(is_greedy, 1.0, 1.0 / temp)
+    base_seed = tl.load(seeds_ptr + state)
+
+    local_offs = blk * VOCAB_BLOCK + tl.arange(0, VOCAB_BLOCK)
+    m = local_offs < valid_vocab
+    global_offs = vocab_start + local_offs
+
+    vals = tl.load(
+        local_logits_ptr + row * logits_stride + local_offs,
+        mask=m,
+        other=-float("inf"),
+    ).to(tl.float32)
+    vals = vals * inv_temp
+    vals = tl.where(vals != vals, -float("inf"), vals)
+
+    bmax = tl.max(vals, axis=0)
+    bsum = tl.where(bmax > -float("inf"), tl.sum(tl.exp(vals - bmax), axis=0), 0.0)
+
+    if is_greedy:
+        li_g = tl.min(
+            tl.where(m & (vals == bmax), tl.arange(0, VOCAB_BLOCK), VOCAB_BLOCK),
+            axis=0,
+        )
+        li_g = tl.where(bmax > -float("inf"), li_g, 0)
+        bv_b = bmax
+        bi_b = (vocab_start + blk * VOCAB_BLOCK + li_g).to(tl.int32)
+        bv_r = bv_b
+        bi_r = bi_b
+    else:
+        g_seed = spec_step_seed(base_seed, 1)
+        bv_b, li_b = gumbel_noised_argmax(
+            vals,
+            global_offs,
+            m,
+            g_seed,
+            step_pos,
+            temp,
+            IS_DRAFTING=False,
+            USE_FP64=False,
+            APPLY_TEMPERATURE=False,
+        )
+        bi_b = (vocab_start + blk * VOCAB_BLOCK + li_b).to(tl.int32)
+        hit_mask = ((p_tok >= 0) & (bi_b == p_tok)) | ((a_tok >= 0) & (bi_b == a_tok))
+        if hit_mask:
+            vals_r = tl.where(
+                (global_offs == p_tok) | (global_offs == a_tok),
+                -float("inf"),
+                vals,
+            )
+            bv_r, li_r = gumbel_noised_argmax(
+                vals_r,
+                global_offs,
+                m,
+                g_seed,
+                step_pos,
+                temp,
+                IS_DRAFTING=False,
+                USE_FP64=False,
+                APPLY_TEMPERATURE=False,
+            )
+            bi_r = tl.where(
+                bv_r > -float("inf"),
+                (vocab_start + blk * VOCAB_BLOCK + li_r).to(tl.int32),
+                -1,
+            )
+        else:
+            bv_r = bv_b
+            bi_r = tl.where(bv_b > -float("inf"), bi_b, -1)
+
+    out_idx = row * blk_stride + blk
+    tl.store(bmax_ptr + out_idx, bmax)
+    tl.store(bsum_ptr + out_idx, bsum)
+    tl.store(gval_b_ptr + out_idx, bv_b)
+    tl.store(gtok_b_ptr + out_idx, bi_b)
+    tl.store(gval_r_ptr + out_idx, bv_r)
+    tl.store(gtok_r_ptr + out_idx, bi_r)
+
+
+@triton.jit
+def _tp_local_stochastic_pack_kernel(
+    local_logits_ptr,       # float32/bfloat16 [num_logits, V_shard]
+    logits_stride,
+    bmax_ptr,               # float32 [num_logits, blk_stride]
+    bsum_ptr,               # float32 [num_logits, blk_stride]
+    gval_b_ptr,             # float32 [num_logits, blk_stride]
+    gtok_b_ptr,             # int32   [num_logits, blk_stride]
+    gval_r_ptr,             # float32 [num_logits, blk_stride]
+    gtok_r_ptr,             # int32   [num_logits, blk_stride]
+    blk_stride,
+    pack_out_ptr,           # float32 [num_logits, 8] (32 B/row)
+    pack_stride,
+    cu_num_logits_ptr,
+    query_start_loc_ptr,
+    idx_mapping_ptr,
+    prefill_len_ptr,
+    positions_ptr,
+    input_ids_ptr,
+    temperature_ptr,
+    next_primary_ptr,
+    next_primary_row_ptr,
+    next_alt_ptr,
+    next_alt_row_ptr,
+    num_reqs,
+    vocab_start,
+    valid_vocab,
+    num_shard_blks,
+    PADDED_BLOCKS: tl.constexpr,
+    IS_YTREE: tl.constexpr,
+):
+    row_i32 = tl.program_id(0)
+    row = row_i32.to(tl.int64)
+
+    state, _step_pos, p_tok, a_tok = _resolve_tp_local_row_meta(
+        row_i32,
+        num_reqs,
+        cu_num_logits_ptr,
+        query_start_loc_ptr,
+        idx_mapping_ptr,
+        prefill_len_ptr,
+        positions_ptr,
+        input_ids_ptr,
+        next_primary_ptr,
+        next_primary_row_ptr,
+        next_alt_ptr,
+        next_alt_row_ptr,
+        IS_YTREE=IS_YTREE,
+    )
+
+    raw_temp = tl.load(temperature_ptr + state).to(tl.float32)
+    is_greedy = raw_temp == 0.0
+    temp = tl.maximum(raw_temp, 1e-6)
+    inv_temp = tl.where(is_greedy, 1.0, 1.0 / temp)
+
+    blk_offs = tl.arange(0, PADDED_BLOCKS)
+    b_mask = blk_offs < num_shard_blks
+    base_b = row * blk_stride + blk_offs
+
+    bmaxs = tl.load(bmax_ptr + base_b, mask=b_mask, other=-float("inf"))
+    bsums = tl.load(bsum_ptr + base_b, mask=b_mask, other=0.0)
+    shard_max = tl.max(bmaxs, axis=0)
+    shard_sum = tl.where(
+        shard_max > -float("inf"),
+        tl.sum(
+            tl.where(bmaxs > -float("inf"), bsums * tl.exp(bmaxs - shard_max), 0.0),
+            axis=0,
+        ),
+        0.0,
+    )
+
+    gvb = tl.load(gval_b_ptr + base_b, mask=b_mask, other=-float("inf"))
+    best_vb = tl.max(gvb, axis=0)
+    blk_b = tl.min(
+        tl.where(b_mask & (gvb == best_vb), blk_offs, PADDED_BLOCKS),
+        axis=0,
+    )
+    blk_b = tl.where(best_vb > -float("inf"), blk_b, 0)
+    best_tb = tl.load(gtok_b_ptr + row * blk_stride + blk_b)
+
+    gvr = tl.load(gval_r_ptr + base_b, mask=b_mask, other=-float("inf"))
+    best_vr = tl.max(gvr, axis=0)
+    blk_r = tl.min(
+        tl.where(b_mask & (gvr == best_vr), blk_offs, PADDED_BLOCKS),
+        axis=0,
+    )
+    best_tr = tl.where(
+        best_vr > -float("inf"),
+        tl.load(gtok_r_ptr + row * blk_stride + tl.minimum(blk_r, num_shard_blks - 1)),
+        -1,
+    )
+
+    p_local = p_tok - vocab_start
+    p_in_shard = (p_tok >= vocab_start) & (p_local < valid_vocab)
+    lp = tl.load(
+        local_logits_ptr + row * logits_stride + tl.maximum(p_local, 0),
+        mask=p_in_shard,
+        other=-float("inf"),
+    ).to(tl.float32)
+    lp = tl.where(p_in_shard & (lp == lp), lp * inv_temp, -float("inf"))
+
+    a_local = a_tok - vocab_start
+    a_in_shard = (a_tok >= vocab_start) & (a_local < valid_vocab)
+    la = tl.load(
+        local_logits_ptr + row * logits_stride + tl.maximum(a_local, 0),
+        mask=a_in_shard,
+        other=-float("inf"),
+    ).to(tl.float32)
+    la = tl.where(a_in_shard & (la == la), la * inv_temp, -float("inf"))
+
+    p_base = pack_out_ptr + row * pack_stride
+    tl.store(p_base + 0, shard_max)
+    tl.store(p_base + 1, shard_sum)
+    tl.store(p_base + 2, lp)
+    tl.store(p_base + 3, la)
+    tl.store(p_base + 4, best_vb)
+    tl.store(p_base + 5, best_tb.to(tl.float32))
+    tl.store(p_base + 6, best_vr)
+    tl.store(p_base + 7, best_tr.to(tl.float32))
+
+
+@triton.jit
+def _combine_stochastic_pack_row(
+    pack_ptr,
+    row_idx,
+    pack_stride,
+    valid,
+    PACK_WIDTH: tl.constexpr,
+    TP_SIZE: tl.constexpr,
+):
+    base = pack_ptr + tl.cast(row_idx, tl.int64) * pack_stride
+    gmax = tl.load(base + 0, mask=valid, other=-float("inf"))
+    lp = tl.load(base + 2, mask=valid, other=-float("inf"))
+    la = tl.load(base + 3, mask=valid, other=-float("inf"))
+    best_vb = tl.load(base + 4, mask=valid, other=-float("inf"))
+    best_tb = tl.load(base + 5, mask=valid, other=0.0).to(tl.int32)
+    best_vr = tl.load(base + 6, mask=valid, other=-float("inf"))
+    best_tr = tl.load(base + 7, mask=valid, other=-1.0).to(tl.int32)
+
+    for r in tl.static_range(1, TP_SIZE):
+        off = r * PACK_WIDTH
+        m_r = tl.load(base + off + 0, mask=valid, other=-float("inf"))
+        lp_r = tl.load(base + off + 2, mask=valid, other=-float("inf"))
+        la_r = tl.load(base + off + 3, mask=valid, other=-float("inf"))
+        vb_r = tl.load(base + off + 4, mask=valid, other=-float("inf"))
+        tb_r = tl.load(base + off + 5, mask=valid, other=0.0).to(tl.int32)
+        vr_r = tl.load(base + off + 6, mask=valid, other=-float("inf"))
+        tr_r = tl.load(base + off + 7, mask=valid, other=-1.0).to(tl.int32)
+
+        gmax = tl.maximum(gmax, m_r)
+        lp = tl.maximum(lp, lp_r)
+        la = tl.maximum(la, la_r)
+
+        take_b = (vb_r > best_vb) | ((vb_r == best_vb) & (tb_r < best_tb))
+        best_vb = tl.where(take_b, vb_r, best_vb)
+        best_tb = tl.where(take_b, tb_r, best_tb)
+
+        take_r = (tr_r >= 0) & (
+            (best_tr < 0)
+            | (vr_r > best_vr)
+            | ((vr_r == best_vr) & (tr_r < best_tr))
+        )
+        best_vr = tl.where(take_r, vr_r, best_vr)
+        best_tr = tl.where(take_r, tr_r, best_tr)
+
+    gsum = tl.zeros((), dtype=tl.float32)
+    for r in tl.static_range(0, TP_SIZE):
+        off = r * PACK_WIDTH
+        m_r = tl.load(base + off + 0, mask=valid, other=-float("inf"))
+        s_r = tl.load(base + off + 1, mask=valid, other=0.0)
+        gsum += tl.where(
+            valid & (gmax > -float("inf")) & (m_r > -float("inf")),
+            s_r * tl.exp(m_r - gmax),
+            0.0,
+        )
+    lse = tl.where(gmax > -float("inf"), gmax + tl.log(gsum), 0.0)
+    best_tr = tl.where((best_tr >= 0) & (best_vr > -float("inf")), best_tr, best_tb)
+    return lse, lp, la, best_tb.to(tl.int64), best_tr.to(tl.int64)
+
+
+@triton.jit
+def _stochastic_tp_local_verify_kernel(
+    sampled_ptr,            # int64 [num_reqs, sampled_stride]
+    sampled_stride,
+    num_sampled_ptr,        # int32 [num_reqs]
+    accepted_nodes_ptr,     # int32 [num_reqs, nodes_stride]
+    nodes_stride,
+    alt_branch_won_ptr,     # int32 [num_reqs]
+    gathered_pack_ptr,      # float32 [num_logits, 8 * TP_SIZE]
+    pack_stride,
+    input_ids_ptr,          # int32 [num_tokens]
+    positions_ptr,          # int64 [num_tokens]
+    query_start_loc_ptr,    # int32 [num_reqs + 1]
+    cu_num_logits_ptr,      # int32 [num_reqs + 1]
+    idx_mapping_ptr,        # int32/int64 [num_reqs]
+    prefill_len_ptr,        # int32 [max_reqs]
+    seeds_ptr,              # int64 [max_reqs]
+    temperature_ptr,        # float32 [max_reqs]
+    next_primary_ptr,       # int32 [YTREE_MAX_Q]
+    next_primary_row_ptr,   # int32 [YTREE_MAX_Q]
+    next_alt_ptr,           # int32 [YTREE_MAX_Q]
+    next_alt_row_ptr,       # int32 [YTREE_MAX_Q]
+    IS_YTREE: tl.constexpr,
+    MAX_DEPTH: tl.constexpr,
+    PACK_WIDTH: tl.constexpr,
+    TP_SIZE: tl.constexpr,
+):
+    req = tl.program_id(0)
+    l_start = tl.load(cu_num_logits_ptr + req)
+    l_end = tl.load(cu_num_logits_ptr + req + 1)
+    n_nodes = l_end - l_start
+    max_node = tl.maximum(n_nodes - 1, 0)
+
+    q_start = tl.load(query_start_loc_ptr + req)
+    q_end = tl.load(query_start_loc_ptr + req + 1)
+    first_tok_row = q_end - n_nodes
+    state = tl.load(idx_mapping_ptr + req)
+    prefill_len = tl.load(prefill_len_ptr + state)
+    root_pos = tl.load(positions_ptr + tl.maximum(first_tok_row, q_start))
+    past_prefill = root_pos >= prefill_len
+
+    base_seed = tl.load(seeds_ptr + state)
+    raw_temp = tl.load(temperature_ptr + state).to(tl.float32)
+    is_greedy = raw_temp == 0.0
+
+    for col in tl.static_range(0, MAX_DEPTH + 1):
+        tl.store(sampled_ptr + req * sampled_stride + col, -1)
+
+    cur = tl.zeros((), dtype=tl.int32)
+    acc = tl.zeros((), dtype=tl.int32)
+    took_alt = tl.zeros((), dtype=tl.int32)
+    alive = n_nodes > 0
+    if IS_YTREE:
+        tl.store(accepted_nodes_ptr + req * nodes_stride + 0, 0)
+
+    for _ in tl.static_range(0, MAX_DEPTH):
+        safe_cur = tl.minimum(cur, max_node)
+        g_cur = l_start + safe_cur
+        lse, lp, la, tok_bonus, tok_resid = _combine_stochastic_pack_row(
+            gathered_pack_ptr,
+            g_cur,
+            pack_stride,
+            alive,
+            PACK_WIDTH,
+            TP_SIZE,
+        )
+        if IS_YTREE:
+            p_tok = tl.load(next_primary_ptr + g_cur, mask=alive, other=-1).to(tl.int64)
+            p_row = tl.load(next_primary_row_ptr + g_cur, mask=alive, other=-1)
+            a_tok = tl.load(next_alt_ptr + g_cur, mask=alive, other=-1).to(tl.int64)
+            a_row = tl.load(next_alt_row_ptr + g_cur, mask=alive, other=-1)
+        else:
+            p_row = cur + 1
+            has_p_lin = past_prefill & (p_row < n_nodes)
+            safe_q = first_tok_row + tl.minimum(p_row, max_node)
+            p_tok = tl.where(
+                has_p_lin,
+                tl.load(input_ids_ptr + safe_q, mask=alive & has_p_lin, other=-1).to(tl.int64),
+                -1,
+            )
+            p_row = tl.where(has_p_lin, p_row, -1)
+            a_tok = tl.zeros((), dtype=tl.int64) - 1
+            a_row = tl.zeros((), dtype=tl.int32) - 1
+
+        has_edge = alive & (p_tok >= 0) & (p_row > cur)
+        has_alt = has_edge & (a_tok >= 0) & (a_row > cur) & (a_tok != p_tok)
+
+        if is_greedy:
+            take_p = has_edge & (tok_bonus == p_tok)
+            take_a = has_alt & (~take_p) & (tok_bonus == a_tok)
+            rej_tok = tok_bonus
+        else:
+            p1 = tl.where(has_edge & (lp > -float("inf")), tl.exp(lp - lse), 0.0)
+            p2 = tl.where(has_alt & (la > -float("inf")), tl.exp(la - lse), 0.0)
+            tok_pos_row = tl.maximum(first_tok_row + safe_cur, q_start)
+            step_pos = tl.load(positions_ptr + tok_pos_row, mask=alive, other=0)
+            u = tl_rand32(spec_step_seed(base_seed, 0), step_pos, False)
+            take_p = has_edge & (u < p1)
+            take_a = has_alt & (~take_p) & (u < (p1 + p2))
+            rej_tok = tl.where(has_edge, tok_resid, tok_bonus)
+
+        step_ok = take_p | take_a
+        emit_tok = tl.where(take_p, p_tok, tl.where(take_a, a_tok, rej_tok))
+        tl.store(sampled_ptr + req * sampled_stride + acc, emit_tok, mask=alive)
+
+        next_cur = tl.where(take_p, p_row, tl.where(take_a, a_row, cur))
+        next_acc = tl.where(step_ok, acc + 1, acc)
+        if IS_YTREE:
+            tl.store(
+                accepted_nodes_ptr + req * nodes_stride + next_acc,
+                next_cur,
+                mask=step_ok,
+            )
+        cur = next_cur
+        acc = next_acc
+        took_alt = tl.where(take_a, 1, took_alt)
+        alive = step_ok
+
+    safe_leaf = tl.minimum(cur, max_node)
+    _lse_l, _lp_l, _la_l, tok_leaf, _tr_l = _combine_stochastic_pack_row(
+        gathered_pack_ptr,
+        l_start + safe_leaf,
+        pack_stride,
+        alive,
+        PACK_WIDTH,
+        TP_SIZE,
+    )
+    tl.store(sampled_ptr + req * sampled_stride + acc, tok_leaf, mask=alive)
     tl.store(num_sampled_ptr + req, acc + 1)
     if IS_YTREE:
         tl.store(alt_branch_won_ptr + req, took_alt)
@@ -973,6 +1515,7 @@ class Hy41YTreeManager:
         )
         self.req_disallow_tree_np = np.zeros(max_num_reqs, dtype=np.bool_)
         self.req_allow_local_greedy_np = np.zeros(max_num_reqs, dtype=np.bool_)
+        self.req_allow_local_stochastic_np = np.zeros(max_num_reqs, dtype=np.bool_)
         self._pending_clears: list[int] = []
         self._pending_disallow_writes: dict[int, int] = {}
         self._pending_tree_slots: set[int] = set()
@@ -1006,6 +1549,33 @@ class Hy41YTreeManager:
         self._local_pack_buf = torch.empty(
             (max_logit_rows, 4), dtype=torch.float32, device=device
         )
+        self._local_stoch_pack_buf = torch.empty(
+            (max_logit_rows, 8), dtype=torch.float32, device=device
+        )
+        self._num_shard_blks = max(1, (max(1, self.valid_vocab) + 1023) // 1024)
+        self._padded_shard_blks = max(
+            1, triton.next_power_of_2(self._num_shard_blks)
+        )
+        _blk_cap = max(64, self._padded_shard_blks)
+        self._local_stoch_bmax = torch.empty(
+            (max_logit_rows, _blk_cap), dtype=torch.float32, device=device
+        )
+        self._local_stoch_bsum = torch.empty(
+            (max_logit_rows, _blk_cap), dtype=torch.float32, device=device
+        )
+        self._local_stoch_gval_b = torch.empty(
+            (max_logit_rows, _blk_cap), dtype=torch.float32, device=device
+        )
+        self._local_stoch_gtok_b = torch.empty(
+            (max_logit_rows, _blk_cap), dtype=torch.int32, device=device
+        )
+        self._local_stoch_gval_r = torch.empty(
+            (max_logit_rows, _blk_cap), dtype=torch.float32, device=device
+        )
+        self._local_stoch_gtok_r = torch.empty(
+            (max_logit_rows, _blk_cap), dtype=torch.int32, device=device
+        )
+        self._stoch_warmed = False
 
         # Stochastic Y-Tree scratch (up to 8 rows x ceil(120832 / 1024) = 118 blocks)
         self._stoch_max = torch.empty((YTREE_MAX_Q, 256), dtype=torch.float32, device=device)
@@ -1151,8 +1721,10 @@ class Hy41YTreeManager:
     def add_request(self, req_idx: int, sampling_params: Any) -> None:
         disallow = sampling_params_disallow_ytree(sampling_params)
         allow_greedy = sampling_params_allow_tp_local_greedy(sampling_params)
+        allow_stoch = sampling_params_allow_tp_local_stochastic(sampling_params)
         self.req_disallow_tree_np[req_idx] = disallow
         self.req_allow_local_greedy_np[req_idx] = allow_greedy
+        self.req_allow_local_stochastic_np[req_idx] = allow_stoch
         self._pending_clears.append(req_idx)
         self._pending_disallow_writes[req_idx] = 1 if disallow else 0
         self._pending_tree_slots.discard(req_idx)
@@ -1209,6 +1781,36 @@ class Hy41YTreeManager:
         if np.any(idx_mapping_np < 0):
             return False
         return bool(np.all(self.req_allow_local_greedy_np[idx_mapping_np]))
+
+    def can_tp_local_stochastic(
+        self,
+        idx_mapping_np: np.ndarray,
+        *,
+        grammar_output: Any,
+        masked_token_ids: torch.Tensor | None,
+        has_watermark: bool,
+        compute_nans: bool,
+        return_sampling_mask: bool,
+        has_trace_replay: bool,
+    ) -> bool:
+        if (
+            not spark_hy41_target_local_stochastic_enabled()
+            or grammar_output is not None
+            or masked_token_ids is not None
+            or has_watermark
+            or compute_nans
+            or return_sampling_mask
+            or has_trace_replay
+            or self.valid_vocab <= 0
+            or self.tp_size not in (1, 2)
+            or (self.vocab_start & 1023) != 0
+            or (self.tp_size > 1 and (self.valid_vocab & 1023) != 0)
+            or idx_mapping_np.size == 0
+        ):
+            return False
+        if np.any(idx_mapping_np < 0):
+            return False
+        return bool(np.all(self.req_allow_local_stochastic_np[idx_mapping_np]))
 
     def clear_batch_trees(
         self,
@@ -1447,6 +2049,280 @@ class Hy41YTreeManager:
             IS_YTREE=is_ytree,
             MAX_DEPTH=max_depth,
             PAIR_WIDTH=4,
+            TP_SIZE=self.tp_size,
+        )
+        if is_ytree:
+            self.pending_verdict = Hy41YTreeVerdict(
+                accepted_nodes=accepted_nodes,
+                alt_branch_won=alt_branch_won,
+                prefix_lens=self.prefix_lens[:1],
+                is_ytree_step=True,
+            )
+        return sampled, num_sampled
+
+    def _ensure_local_stoch_scratch(self, num_logits: int) -> None:
+        if num_logits <= self._local_stoch_pack_buf.shape[0]:
+            return
+        _blk_cap = max(64, self._padded_shard_blks)
+        self._local_stoch_pack_buf = torch.empty(
+            (num_logits, 8), dtype=torch.float32, device=self.device
+        )
+        self._local_stoch_bmax = torch.empty(
+            (num_logits, _blk_cap), dtype=torch.float32, device=self.device
+        )
+        self._local_stoch_bsum = torch.empty(
+            (num_logits, _blk_cap), dtype=torch.float32, device=self.device
+        )
+        self._local_stoch_gval_b = torch.empty(
+            (num_logits, _blk_cap), dtype=torch.float32, device=self.device
+        )
+        self._local_stoch_gtok_b = torch.empty(
+            (num_logits, _blk_cap), dtype=torch.int32, device=self.device
+        )
+        self._local_stoch_gval_r = torch.empty(
+            (num_logits, _blk_cap), dtype=torch.float32, device=self.device
+        )
+        self._local_stoch_gtok_r = torch.empty(
+            (num_logits, _blk_cap), dtype=torch.int32, device=self.device
+        )
+
+    def warmup_stochastic_kernels(self) -> None:
+        """Pre-compile Triton kernels for TP-local stochastic verify at worker startup."""
+        if (
+            self._stoch_warmed
+            or self.valid_vocab <= 0
+            or self.tp_size not in (1, 2)
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return
+        self._stoch_warmed = True
+        dev = self.device
+        d_logits = torch.zeros((2, self.valid_vocab), dtype=torch.float32, device=dev)
+        d_cu = torch.tensor([0, 2], dtype=torch.int32, device=dev)
+        d_qsl = torch.tensor([0, 2], dtype=torch.int32, device=dev)
+        d_idx = torch.tensor([0], dtype=torch.int32, device=dev)
+        d_pref = torch.zeros((self.max_num_reqs,), dtype=torch.int32, device=dev)
+        d_pos = torch.tensor([1, 2], dtype=torch.int64, device=dev)
+        d_ids = torch.tensor([10, 11], dtype=torch.int32, device=dev)
+        d_seeds = torch.ones((self.max_num_reqs,), dtype=torch.int64, device=dev)
+        d_temp = torch.full((self.max_num_reqs,), 0.9, dtype=torch.float32, device=dev)
+        d_gpack = torch.zeros((2, 8 * self.tp_size), dtype=torch.float32, device=dev)
+        out_cols = self.max_verify_steps + 1
+        d_samp = torch.empty((1, out_cols), dtype=torch.int64, device=dev)
+        d_nsamp = torch.empty((1,), dtype=torch.int32, device=dev)
+        d_nodes = torch.empty((1, YTREE_MAX_Q), dtype=torch.int32, device=dev)
+        d_alt = torch.zeros((1,), dtype=torch.int32, device=dev)
+        blk_stride = self._local_stoch_bmax.stride(0)
+        for is_yt in (False, True):
+            _tp_local_stochastic_block_kernel[(2, self._num_shard_blks)](
+                d_logits,
+                d_logits.stride(0),
+                self._local_stoch_bmax,
+                self._local_stoch_bsum,
+                self._local_stoch_gval_b,
+                self._local_stoch_gtok_b,
+                self._local_stoch_gval_r,
+                self._local_stoch_gtok_r,
+                blk_stride,
+                d_cu,
+                d_qsl,
+                d_idx,
+                d_pref,
+                d_pos,
+                d_ids,
+                d_seeds,
+                d_temp,
+                self.next_primary,
+                self.next_primary_row,
+                self.next_alt,
+                self.next_alt_row,
+                1,
+                self.vocab_start,
+                self.valid_vocab,
+                VOCAB_BLOCK=1024,
+                IS_YTREE=is_yt,
+            )
+            _tp_local_stochastic_pack_kernel[(2,)](
+                d_logits,
+                d_logits.stride(0),
+                self._local_stoch_bmax,
+                self._local_stoch_bsum,
+                self._local_stoch_gval_b,
+                self._local_stoch_gtok_b,
+                self._local_stoch_gval_r,
+                self._local_stoch_gtok_r,
+                blk_stride,
+                self._local_stoch_pack_buf[:2],
+                8,
+                d_cu,
+                d_qsl,
+                d_idx,
+                d_pref,
+                d_pos,
+                d_ids,
+                d_temp,
+                self.next_primary,
+                self.next_primary_row,
+                self.next_alt,
+                self.next_alt_row,
+                1,
+                self.vocab_start,
+                self.valid_vocab,
+                self._num_shard_blks,
+                PADDED_BLOCKS=self._padded_shard_blks,
+                IS_YTREE=is_yt,
+            )
+            _stochastic_tp_local_verify_kernel[(1,)](
+                d_samp,
+                d_samp.stride(0),
+                d_nsamp,
+                d_nodes,
+                d_nodes.stride(0),
+                d_alt,
+                d_gpack,
+                d_gpack.stride(0),
+                d_ids,
+                d_pos,
+                d_qsl,
+                d_cu,
+                d_idx,
+                d_pref,
+                d_seeds,
+                d_temp,
+                self.next_primary,
+                self.next_primary_row,
+                self.next_alt,
+                self.next_alt_row,
+                IS_YTREE=is_yt,
+                MAX_DEPTH=self.num_draft_steps if is_yt else self.max_verify_steps,
+                PACK_WIDTH=8,
+                TP_SIZE=self.tp_size,
+            )
+
+    def verify_stochastic_tp_local(
+        self,
+        local_logits: torch.Tensor,
+        input_batch: Any,
+        prefill_len_gpu: torch.Tensor,
+        seeds_gpu: torch.Tensor,
+        temperature_gpu: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """32 B/row TP-local sharded LSE + Philox Gumbel-Max exact KL=0 T > 0 verification
+        covering BOTH C=1 1-Split Y-Tree and C=1..8 linear DFly / CopyDrafter(31) steps."""
+        from vllm.distributed import tensor_model_parallel_all_gather
+
+        num_logits = int(local_logits.shape[0])
+        num_reqs = int(input_batch.num_reqs)
+        is_ytree = bool(self.active_step and num_reqs == 1)
+        self._ensure_local_stoch_scratch(num_logits)
+        blk_stride = self._local_stoch_bmax.stride(0)
+
+        _tp_local_stochastic_block_kernel[(num_logits, self._num_shard_blks)](
+            local_logits,
+            local_logits.stride(0),
+            self._local_stoch_bmax,
+            self._local_stoch_bsum,
+            self._local_stoch_gval_b,
+            self._local_stoch_gtok_b,
+            self._local_stoch_gval_r,
+            self._local_stoch_gtok_r,
+            blk_stride,
+            input_batch.cu_num_logits,
+            input_batch.query_start_loc,
+            input_batch.idx_mapping,
+            prefill_len_gpu,
+            input_batch.positions,
+            input_batch.input_ids,
+            seeds_gpu,
+            temperature_gpu,
+            self.next_primary,
+            self.next_primary_row,
+            self.next_alt,
+            self.next_alt_row,
+            num_reqs,
+            self.vocab_start,
+            self.valid_vocab,
+            VOCAB_BLOCK=1024,
+            IS_YTREE=is_ytree,
+        )
+
+        pack = self._local_stoch_pack_buf[:num_logits]
+        _tp_local_stochastic_pack_kernel[(num_logits,)](
+            local_logits,
+            local_logits.stride(0),
+            self._local_stoch_bmax,
+            self._local_stoch_bsum,
+            self._local_stoch_gval_b,
+            self._local_stoch_gtok_b,
+            self._local_stoch_gval_r,
+            self._local_stoch_gtok_r,
+            blk_stride,
+            pack,
+            pack.stride(0),
+            input_batch.cu_num_logits,
+            input_batch.query_start_loc,
+            input_batch.idx_mapping,
+            prefill_len_gpu,
+            input_batch.positions,
+            input_batch.input_ids,
+            temperature_gpu,
+            self.next_primary,
+            self.next_primary_row,
+            self.next_alt,
+            self.next_alt_row,
+            num_reqs,
+            self.vocab_start,
+            self.valid_vocab,
+            self._num_shard_blks,
+            PADDED_BLOCKS=self._padded_shard_blks,
+            IS_YTREE=is_ytree,
+        )
+
+        gathered = (
+            tensor_model_parallel_all_gather(pack, dim=-1)
+            if self.tp_size > 1
+            else pack
+        )
+
+        max_depth = self.num_draft_steps if is_ytree else self.max_verify_steps
+        out_cols = self.max_verify_steps + 1
+        sampled = input_batch.cu_num_logits.new_empty(
+            (num_reqs, out_cols), dtype=torch.int64
+        )
+        num_sampled = input_batch.cu_num_logits.new_empty(
+            (num_reqs,), dtype=torch.int32
+        )
+        accepted_nodes = input_batch.cu_num_logits.new_empty(
+            (num_reqs, YTREE_MAX_Q), dtype=torch.int32
+        )
+        alt_branch_won = input_batch.cu_num_logits.new_zeros(
+            (num_reqs,), dtype=torch.int32
+        )
+
+        _stochastic_tp_local_verify_kernel[(num_reqs,)](
+            sampled,
+            sampled.stride(0),
+            num_sampled,
+            accepted_nodes,
+            accepted_nodes.stride(0),
+            alt_branch_won,
+            gathered,
+            gathered.stride(0),
+            input_batch.input_ids,
+            input_batch.positions,
+            input_batch.query_start_loc,
+            input_batch.cu_num_logits,
+            input_batch.idx_mapping,
+            prefill_len_gpu,
+            seeds_gpu,
+            temperature_gpu,
+            self.next_primary,
+            self.next_primary_row,
+            self.next_alt,
+            self.next_alt_row,
+            IS_YTREE=is_ytree,
+            MAX_DEPTH=max_depth,
+            PACK_WIDTH=8,
             TP_SIZE=self.tp_size,
         )
         if is_ytree:

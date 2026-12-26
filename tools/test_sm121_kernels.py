@@ -1708,7 +1708,26 @@ def test_wave11_step1_prefill_ops(device: torch.device) -> None:
                     out_gs.view(torch.uint16), out_gc.view(torch.uint16)
                 ), f"linear_w8a16_ptpc_gated_bf16 strided mismatch at m={m}"
 
-    print("[PASS] Wave 11 Step 1 strided PTPC W8A16 & dequant 0-ULP parity")
+    # 2. 0-ULP 2D row-strided FP8 pair views across all 5 M tile regimes (`BM=16/32/64 x BN=32/64`)
+    w1_full = (torch.randn((256, 1024), device=device) * 1.4).to(torch.float8_e4m3fn)
+    w2_full = (torch.randn((192, 1024), device=device) * 1.2).to(torch.float8_e4m3fn)
+    ws1_p = (torch.rand((256,), device=device, dtype=torch.float32) * 0.04 + 0.005).contiguous()
+    ws2_p = (torch.rand((192,), device=device, dtype=torch.float32) * 0.04 + 0.005).contiguous()
+    w1_view = w1_full[:, 512:]
+    w2_view = w2_full[:, :512]
+    w1_c = w1_view.contiguous()
+    w2_c = w2_view.contiguous()
+    for m_p in (1, 8, 16, 24, 48, 64):
+        xp = (torch.randn((m_p, 512), device=device) * 1.1).to(torch.bfloat16)
+        o1_s = torch.empty((m_p, 256), dtype=torch.bfloat16, device=device)
+        o2_s = torch.empty((m_p, 192), dtype=torch.bfloat16, device=device)
+        o1_c = torch.empty_like(o1_s)
+        o2_c = torch.empty_like(o2_s)
+        torch.ops.hy41_sm121.linear_w8a16_ptpc_pair_bf16(xp, w1_view, ws1_p, o1_s, w2_view, ws2_p, o2_s)
+        torch.ops.hy41_sm121.linear_w8a16_ptpc_pair_bf16(xp, w1_c, ws1_p, o1_c, w2_c, ws2_p, o2_c)
+        assert torch.equal(o1_s.view(torch.uint16), o1_c.view(torch.uint16)), f"pair o1 mismatch m={m_p}"
+        assert torch.equal(o2_s.view(torch.uint16), o2_c.view(torch.uint16)), f"pair o2 mismatch m={m_p}"
+    print("[PASS] Wave 11 Step 1 strided PTPC W8A16 (single/gated/pair 5-tile) & dequant 0-ULP parity")
 
 
 def main() -> None:
