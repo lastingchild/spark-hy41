@@ -344,6 +344,7 @@ for op_name in (
     "mla_uv_w8a16_bf16",
     "linear_w8a16_ue8m0_bf16",
     "linear_w8a16_ptpc_bf16",
+    "linear_w8a16_ptpc_f32",
     "linear_w8a16_ptpc_gated_bf16",
     "linear_w8a16_ptpc_pair_bf16",
     "dequant_fp8_rowscale_bf16",

@@ -2484,13 +2484,6 @@ def _run_rowwise_w8a8_gemm_bf16(
             res_2d[s:e].add_(tmp)
         return residual
     out = torch.empty((rows, n_dim), dtype=torch.bfloat16, device=xq.device)
-    if rows > mc:
-        for s in range(0, rows, mc):
-            e = min(s + mc, rows)
-            torch.ops._C.cutlass_scaled_mm(
-                out[s:e], xq[s:e], w_col, xs[s:e], ws_row, bias
-            )
-        return out
     torch.ops._C.cutlass_scaled_mm(out, xq, w_col, xs, ws_row, bias)
     return out
 

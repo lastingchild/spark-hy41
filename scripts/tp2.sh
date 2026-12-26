@@ -668,6 +668,7 @@ case "${1:-}" in
           sudo -n mkdir -p $(q "$CACHE_DIR/humming" "$CACHE_DIR/dj" "$CACHE_DIR/tilelang_home" "$CACHE_DIR/hy41_av_curves")
           docker rm -f $(printf '%q' "$NAME") >/dev/null 2>&1 || true
           sudo -n rm -f /dev/shm/psm_* /dev/shm/sem.mp-* 2>/dev/null || true
+          sudo -n sysctl -qw vm.swappiness=1 >/dev/null 2>&1 || true
           if [ $(printf '%q' "$DEFRAG_BEFORE_START") = '1' ]; then
             sudo -n sync && echo 3 | sudo -n tee /proc/sys/vm/drop_caches >/dev/null && echo 1 | sudo -n tee /proc/sys/vm/compact_memory >/dev/null
           elif [ $(printf '%q' "$DEFRAG_BEFORE_START") = 'auto' ]; then
@@ -741,6 +742,10 @@ case "${1:-}" in
     wait "$_run_w" && wait "$_run_h"
     if [ "${NO_WAIT:-0}" != "1" ]; then
       wait_for_health
+      for _pn in "$HEAD" "$WORKER"; do
+        ssh "$_pn" "sudo -n sysctl -qw vm.swappiness=1 >/dev/null 2>&1 || true; sudo -n sync && echo 3 | sudo -n tee /proc/sys/vm/drop_caches >/dev/null 2>&1 || true" &
+      done
+      wait
       if [ "$MEMGUARD_ENABLE" = "1" ]; then
         arm_memguard "$HEAD" steady running &
         _smg_h=$!
