@@ -78,10 +78,10 @@ TENCENT_INPUT_USD_PER_M = 0.0350
 TENCENT_OUTPUT_USD_PER_M = 0.1405
 
 DEFAULT_DOMAIN_WEIGHTS: dict[str, float] = {
-    "ko_prose": 0.35,
+    "reasoning_math_swe": 0.35,
     "en_prose": 0.25,
-    "reasoning_math_swe": 0.25,
-    "code_structured": 0.15,
+    "code_structured": 0.20,
+    "ko_prose": 0.20,
 }
 
 
@@ -1181,12 +1181,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--input-jsonl", type=Path, default=None, help="Optional external prompts JSONL (`messages`/`conversations`/`prompt`)")
     ap.add_argument("--from-own-corpus", type=Path, default=None, help="Offline converter from docs/hy41_own_answers_corpus.json")
     ap.add_argument("--output", type=Path, required=True, help="Output JSONL path for DFly2.1 CPT rollouts")
-    ap.add_argument("--num-prompts", type=int, default=2400)
-    ap.add_argument("--high-think-ratio", type=float, default=0.65, help="Fraction of prompts sampled with reasoning_effort='high' (default 0.65)")
-    ap.add_argument("--domain-weights", default="ko_prose=0.35,en_prose=0.25,reasoning_math_swe=0.25,code_structured=0.15")
+    ap.add_argument("--num-prompts", type=int, default=8000)
+    ap.add_argument("--high-think-ratio", type=float, default=0.61, help="Fraction of prompts sampled with reasoning_effort='high' (default 0.61)")
+    ap.add_argument("--domain-weights", default="reasoning_math_swe=0.35,en_prose=0.25,code_structured=0.20,ko_prose=0.20")
     ap.add_argument("--temperature", type=float, default=0.9)
     ap.add_argument("--top-p", type=float, default=1.0)
-    ap.add_argument("--max-tokens", type=int, default=3840)
+    ap.add_argument("--max-tokens", type=int, default=4096)
     ap.add_argument("--min-response-tokens", type=int, default=64)
     ap.add_argument("--concurrency", type=int, default=0, help="Concurrent workers (default: 32 for OpenRouter/LiteLLM, 8 for local tp2.sh)")
     ap.add_argument("--retries", type=int, default=4)

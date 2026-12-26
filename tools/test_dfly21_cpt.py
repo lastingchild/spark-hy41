@@ -27,6 +27,7 @@ if str(TOOLS_DIR) not in sys.path:
 if str(REPO_ROOT / "overlay") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "overlay"))
 
+import build_dfly21_prompts_8k as prompts8k_mod  # noqa: E402
 import rollout_dfly21_corpus as rollout_mod  # noqa: E402
 import train_dfly21_cpt as cpt  # noqa: E402
 
@@ -870,6 +871,67 @@ class TestDFly21CPTPipeline(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+
+    def test_09_build_8k_prompts_dedup_interleave_and_4096_defaults(self) -> None:
+        from collections import Counter
+
+        # 1. Verify max_tokens=4096, num_prompts=8000, and 35:25:20:20 defaults in rollout_dfly21_corpus.py
+        self.assertEqual(
+            rollout_mod.DEFAULT_DOMAIN_WEIGHTS,
+            {
+                "reasoning_math_swe": 0.35,
+                "en_prose": 0.25,
+                "code_structured": 0.20,
+                "ko_prose": 0.20,
+            },
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            dry_out = Path(tmp) / "dry.jsonl"
+            rc = rollout_mod.main(["--num-prompts", "40", "--dry-run-prompts", "--output", str(dry_out)])
+            self.assertEqual(rc, 0)
+        # Check argparse default for --max-tokens is 4096 and --num-prompts is 8000
+        import inspect
+
+        src_main = inspect.getsource(rollout_mod.main)
+        self.assertIn('"--max-tokens", type=int, default=4096', src_main)
+        self.assertIn('"--num-prompts", type=int, default=8000', src_main)
+
+        # 2. Verify Korean classifier, deduplicator, and prefix-preserving 35:25:20:20 interleaver
+        self.assertEqual(
+            prompts8k_mod._classify_korean_evol_prompt("파이썬과 SQL을 이용해 JSON 스키마 파서를 구현하는 함수를 작성해줘."),
+            "code",
+        )
+        self.assertEqual(
+            prompts8k_mod._classify_korean_evol_prompt("O(N log N) 알고리즘의 시간 복잡도와 점화식을 수학적으로 증명해줘."),
+            "reasoning",
+        )
+        self.assertEqual(
+            prompts8k_mod._classify_korean_evol_prompt("가을철 한국의 전통 발효 음식 문화가 지역 공동체에 미친 영향을 설명해줘."),
+            "prose",
+        )
+
+        dedup = prompts8k_mod.PromptDeduplicator()
+        p_a = "Write a Python function that computes the shortest path in a weighted DAG with negative edges."
+        p_b = "Write a Python function that parses RFC 3339 timestamps and normalizes leap-second offsets."
+        self.assertTrue(dedup.try_register(p_a))
+        self.assertFalse(dedup.try_register("  " + p_a.upper() + "  "))
+        # Distinct body sharing "Write a Python function that" opener MUST NOT collide!
+        self.assertTrue(dedup.try_register(p_b))
+
+        buckets = {
+            "reasoning_math_swe": [{"domain": "reasoning_math_swe", "i": i} for i in range(70)],
+            "en_prose": [{"domain": "en_prose", "i": i} for i in range(50)],
+            "code_structured": [{"domain": "code_structured", "i": i} for i in range(40)],
+            "ko_prose": [{"domain": "ko_prose", "i": i} for i in range(40)],
+        }
+        merged = prompts8k_mod.interleave_stratified_buckets(buckets, seed=42)
+        self.assertEqual(len(merged), 200)
+        head_40 = Counter(x["domain"] for x in merged[:40])
+        self.assertEqual(
+            dict(head_40),
+            {"reasoning_math_swe": 14, "en_prose": 10, "code_structured": 8, "ko_prose": 8},
+        )
 
 
 if __name__ == "__main__":
