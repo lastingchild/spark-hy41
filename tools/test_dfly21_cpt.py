@@ -138,6 +138,85 @@ def _tp2_worker_entry(
         dist.destroy_process_group()
 
 
+def _tp2_serving_greedy_worker(
+    rank: int,
+    world_size: int,
+    port: int,
+    init_state_path: str,
+    batch_path: str,
+    out_sidecar_path: str,
+    metrics_out_path: str,
+) -> None:
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"tcp://127.0.0.1:{port}",
+        rank=rank,
+        world_size=world_size,
+    )
+    try:
+        cfg = _mini_config()
+        payload = torch.load(init_state_path, map_location="cpu", weights_only=True)
+        batch = torch.load(batch_path, map_location="cpu", weights_only=True)
+
+        model = cpt.TrainableDFly21Model(
+            cfg,
+            tp_rank=rank,
+            tp_size=world_size,
+            tp_group=dist.group.WORLD,
+            dtype=torch.float32,
+            gradient_checkpointing=False,
+            own_frozen_embeddings=False,
+        )
+        ext_emb = nn.Embedding.from_pretrained(payload["embed_weight"], freeze=False)
+        lm_w = payload["lm_head_weight"]
+        model.bind_frozen_target_heads(
+            embed_fn=ext_emb,
+            lm_head_local_weight=lm_w[model.vocab_start : model.vocab_end].contiguous(),
+        )
+        cpt.apply_consolidated_dict_to_trainable_dfly(model, payload["dfly_state"])
+        model.configure_stage(2)
+
+        opt = cpt.HeadwiseMuonAdamW(
+            model,
+            lr=1.5e-3,
+            min_lr=1.5e-3,
+            total_steps=4,
+            warmup_ratio=0.0,
+            optimizer_type="adamw",
+            gate12_lr_mult=0.02,
+            norm_1d_lr_mult=0.25,
+            conf_lr_mult=4.0,
+        )
+        loss_fn = cpt.DFly21AcceptanceLoss(
+            objective="serving-greedy",
+            temperature=0.9,
+            kl_temperature=0.7,
+            reverse_kl_weight=0.35,
+            topk=24,
+            dpace_alpha=0.35,
+            conf_loss_weight=0.15,
+            tp_size=world_size,
+            tp_group=dist.group.WORLD,
+        )
+
+        opt.zero_grad()
+        m = cpt.train_step_on_sequence_features(
+            model,
+            loss_fn,
+            batch,
+            anchor_chunk=4,
+            grad_accum_scale=1.0,
+            global_step=0,
+        )
+        ost = opt.step()
+        m["grad_norm"] = ost["grad_norm"]
+        cpt.export_dfly21_sidecar_safetensors(model, Path(out_sidecar_path))
+        if rank == 0:
+            torch.save(m, metrics_out_path)
+    finally:
+        dist.destroy_process_group()
+
+
 class TestDFly21CPTPipeline(unittest.TestCase):
     def test_01_canonical_91_tensor_schema_and_param_count(self) -> None:
         shapes = cpt.CANONICAL_DFLY21_SHAPES
@@ -932,6 +1011,163 @@ class TestDFly21CPTPipeline(unittest.TestCase):
             dict(head_40),
             {"reasoning_math_swe": 14, "en_prose": 10, "code_structured": 8, "ko_prose": 8},
         )
+
+    def test_10_serving_greedy_tp2_equivalence_strict_sidecar_and_holdout_gate(self) -> None:
+        from safetensors.torch import load_file
+
+        torch.manual_seed(314)
+        cfg = _mini_config()
+        m_tp1 = cpt.TrainableDFly21Model(
+            cfg, dtype=torch.float32, gradient_checkpointing=False, own_frozen_embeddings=False
+        )
+        emb_w = torch.randn((cfg.vocab_size, cfg.hidden_size), dtype=torch.float32) * 0.08
+        lm_w = torch.randn((cfg.vocab_size, cfg.hidden_size), dtype=torch.float32) * 0.08
+        # Pass an nn.Embedding module as embed_fn to verify it NEVER leaks into named_parameters / sidecar!
+        ext_emb = nn.Embedding.from_pretrained(emb_w, freeze=False)
+        m_tp1.bind_frozen_target_heads(embed_fn=ext_emb, lm_head_local_weight=lm_w)
+        m_tp1.configure_stage(2)
+
+        param_names = [n for n, _ in m_tp1.named_parameters()]
+        self.assertTrue(all("_external_embed" not in n for n in param_names))
+
+        init_dfly_state = cpt.gather_consolidated_dfly21_state_dict(m_tp1, out_dtype=torch.float32)
+        self.assertEqual(set(init_dfly_state.keys()), set(cfg.expected_serving_shapes().keys()))
+
+        seq_len = 56
+        toks = torch.randint(8, cfg.vocab_size, (seq_len,), dtype=torch.long)
+        # Verify 50/50 think-vs-answer stratified anchor sampling
+        strat_anchors = cpt.sample_response_anchors(
+            12, seq_len, cfg.block_size, 12, random.Random(7), think_end_pos=30, stratify_think_answer=True
+        )
+        self.assertEqual(len(strat_anchors), 12)
+        self.assertEqual(sum(1 for a in strat_anchors if a <= 30), 6)
+        self.assertEqual(sum(1 for a in strat_anchors if a > 30), 6)
+
+        t_pre = torch.randn((seq_len, cfg.hidden_size), dtype=torch.float32) * 0.3
+        t_post = F.normalize(t_pre, dim=-1) * (4.5 * (cfg.hidden_size ** 0.5))
+        p_kv = [
+            torch.randn((seq_len, cfg.kv_lora_rank + cfg.qk_rope_head_dim), dtype=torch.float32) * 0.2
+            for _ in range(cfg.num_hidden_layers)
+        ]
+        p_idx = [
+            torch.arange(cfg.target_index_topk, dtype=torch.int32).unsqueeze(0).expand(seq_len, -1).clone()
+            for _ in range(cfg.num_hidden_layers)
+        ]
+        batch = cpt.build_anchor_batch_tensors(
+            token_ids=toks,
+            anchors=[18, 24, 34, 42],
+            target_prenorm=t_pre,
+            target_postnorm=t_post,
+            paired_ckv_kpe=p_kv,
+            paired_topk_idx=p_idx,
+            num_slots=cfg.logit_correction_num_slots,
+        )
+
+        opt1 = cpt.HeadwiseMuonAdamW(
+            m_tp1,
+            lr=1.5e-3,
+            min_lr=1.5e-3,
+            total_steps=4,
+            warmup_ratio=0.0,
+            optimizer_type="adamw",
+            gate12_lr_mult=0.02,
+            norm_1d_lr_mult=0.25,
+            conf_lr_mult=4.0,
+        )
+        loss1 = cpt.DFly21AcceptanceLoss(
+            objective="serving-greedy",
+            temperature=0.9,
+            kl_temperature=0.7,
+            reverse_kl_weight=0.35,
+            topk=24,
+            dpace_alpha=0.35,
+            conf_loss_weight=0.15,
+            tp_size=1,
+        )
+
+        # Verify holdout evaluator before & after optimization steps
+        holdout_entry = cpt.build_compact_holdout_entry(
+            rec={"domain": "ko_prose", "thinking_mode": "high", "think_end_pos": 30, "token_ids": toks.tolist()},
+            anchors=[18, 24, 34, 42],
+            feats={"target_postnorm": t_post, "paired_ckv_kpe": p_kv, "paired_topk_idx": p_idx},
+            num_slots=cfg.logit_correction_num_slots,
+            device=torch.device("cpu"),
+        )
+        val_before = cpt.evaluate_holdout_set(
+            m_tp1, loss1, [holdout_entry], anchor_chunk=2, device=torch.device("cpu")
+        )
+
+        opt1.zero_grad()
+        metrics1 = cpt.train_step_on_sequence_features(
+            m_tp1, loss1, batch, anchor_chunk=4, grad_accum_scale=1.0, global_step=0
+        )
+        ost1 = opt1.step()
+        metrics1["grad_norm"] = ost1["grad_norm"]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            tp1_sidecar = tmp_dir / "tp1_sg.safetensors"
+            tp2_sidecar = tmp_dir / "tp2_sg.safetensors"
+            init_path = tmp_dir / "init_sg.pt"
+            batch_path = tmp_dir / "batch_sg.pt"
+            m2_path = tmp_dir / "metrics2_sg.pt"
+
+            cpt.export_dfly21_sidecar_safetensors(m_tp1, tp1_sidecar)
+            torch.save(
+                {"embed_weight": emb_w, "lm_head_weight": lm_w, "dfly_state": init_dfly_state},
+                init_path,
+            )
+            torch.save(batch, batch_path)
+
+            port = _find_free_port()
+            mp.spawn(
+                _tp2_serving_greedy_worker,
+                args=(2, port, str(init_path), str(batch_path), str(tp2_sidecar), str(m2_path)),
+                nprocs=2,
+                join=True,
+            )
+
+            metrics2 = torch.load(m2_path, map_location="cpu", weights_only=True)
+            for key in (
+                "loss",
+                "distill_loss",
+                "fwd_kl",
+                "rev_kl",
+                "conf_bce",
+                "serve_tok_per_step",
+                "serve_slot0_p1",
+                "serve_slot0_ytree",
+                "oracle_slot0_p1",
+                "grad_norm",
+            ):
+                self.assertAlmostEqual(
+                    metrics1[key],
+                    metrics2[key],
+                    places=4,
+                    msg=f"serving-greedy TP=1 vs TP=2 mismatch on {key}: {metrics1[key]} vs {metrics2[key]}",
+                )
+
+            sd1 = load_file(str(tp1_sidecar))
+            sd2 = load_file(str(tp2_sidecar))
+            self.assertEqual(set(sd1.keys()), set(cfg.expected_serving_shapes().keys()))
+            self.assertEqual(set(sd2.keys()), set(cfg.expected_serving_shapes().keys()))
+            for k in sorted(sd1.keys()):
+                max_err = float((sd1[k].float() - sd2[k].float()).abs().max().item())
+                self.assertLess(max_err, 2e-2, msg=f"serving-greedy TP=2 sidecar mismatch on {k}: {max_err}")
+
+        # Run 15 more steps and verify true serving E[tok/step], slot0_p1, and conf_mae all improve
+        for st in range(1, 16):
+            opt1.zero_grad()
+            cpt.train_step_on_sequence_features(
+                m_tp1, loss1, batch, anchor_chunk=4, grad_accum_scale=1.0, global_step=st
+            )
+            opt1.step()
+        val_after = cpt.evaluate_holdout_set(
+            m_tp1, loss1, [holdout_entry], anchor_chunk=2, device=torch.device("cpu")
+        )
+        self.assertGreater(val_after["serve_tok_per_step"], val_before["serve_tok_per_step"] + 0.5)
+        self.assertGreater(val_after["serve_slot0_p1"], val_before["serve_slot0_p1"] + 0.1)
+        self.assertLess(val_after["conf_mae"], val_before["conf_mae"])
 
 
 if __name__ == "__main__":

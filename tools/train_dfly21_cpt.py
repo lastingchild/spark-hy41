@@ -740,8 +740,10 @@ class TrainableDFly21Model(nn.Module):
         )
         self.confidence_head = DFly21ConfidenceHead(config.confidence_input_dim, dtype=dtype)
 
-        # Frozen target embed_tokens (full [V, H] or externally bound callback) & local lm_head shard [V_loc, H]
-        self._external_embed_fn: Any = None
+        # Frozen target embed_tokens (full [V, H] or externally bound callback) & local lm_head shard [V_loc, H].
+        # Store external embed callback inside a plain tuple via object.__setattr__ so nn.Module never
+        # registers target VocabParallelEmbedding as a child submodule in state_dict / named_parameters.
+        object.__setattr__(self, "_external_embed_box", ())
         if own_frozen_embeddings:
             self.register_buffer(
                 "frozen_embed_weight",
@@ -764,15 +766,15 @@ class TrainableDFly21Model(nn.Module):
         embed_weight: torch.Tensor | None = None,
         lm_head_local_weight: torch.Tensor,
     ) -> None:
-        self._external_embed_fn = embed_fn
+        object.__setattr__(self, "_external_embed_box", (embed_fn,) if embed_fn is not None else ())
         if embed_weight is not None:
             self.register_buffer("frozen_embed_weight", embed_weight.detach(), persistent=False)
         self.register_buffer("frozen_lm_head_local", lm_head_local_weight.detach(), persistent=False)
 
     @torch.no_grad()
     def embed_tokens(self, token_ids: torch.Tensor) -> torch.Tensor:
-        if self._external_embed_fn is not None:
-            return self._external_embed_fn(token_ids)
+        if self._external_embed_box:
+            return self._external_embed_box[0](token_ids)
         assert self.frozen_embed_weight is not None
         return F.embedding(token_ids, self.frozen_embed_weight)
 
@@ -947,6 +949,9 @@ class HeadwiseMuonAdamW:
         muon_nesterov: bool = True,
         muon_ns_steps: int = 5,
         muon_matched_adamw_rms: float = 0.2,
+        gate12_lr_mult: float = 1.0,
+        norm_1d_lr_mult: float = 1.0,
+        conf_lr_mult: float = 1.0,
     ) -> None:
         self.model = model
         self.optimizer_type = optimizer_type.lower()
@@ -962,6 +967,9 @@ class HeadwiseMuonAdamW:
         self.muon_nesterov = bool(muon_nesterov)
         self.muon_ns_steps = int(muon_ns_steps)
         self.muon_matched_adamw_rms = float(muon_matched_adamw_rms)
+        self.gate12_lr_mult = float(gate12_lr_mult)
+        self.norm_1d_lr_mult = float(norm_1d_lr_mult)
+        self.conf_lr_mult = float(conf_lr_mult)
         self.step_count = 0
 
         named = [(n, p) for n, p in model.named_parameters() if p.requires_grad]
@@ -995,15 +1003,36 @@ class HeadwiseMuonAdamW:
         self.adamw_indices = [i for i in range(len(self.fp32_params)) if i not in muon_set]
         self.muon_bufs = {i: torch.zeros_like(self.fp32_params[i]) for i in self.muon_indices}
 
-        adamw_params = [self.fp32_params[i] for i in self.adamw_indices]
+        # Group AdamW parameters by scale-aware LR multiplier & weight decay (no WD on 1-D or conf head)
+        grouped_adamw: dict[tuple[float, float], list[torch.Tensor]] = defaultdict(list)
+        for i in self.adamw_indices:
+            pname = self.param_names[i]
+            mp = self.fp32_params[i]
+            if pname.startswith("confidence_head."):
+                lr_m = self.conf_lr_mult
+                wd = 0.0
+            elif pname in ("mtp_fusion.gate1", "mtp_fusion.gate2"):
+                lr_m = self.gate12_lr_mult
+                wd = 0.0
+            elif mp.ndim <= 1:
+                lr_m = self.norm_1d_lr_mult
+                wd = 0.0
+            else:
+                lr_m = 1.0
+                wd = float(adamw_weight_decay)
+            grouped_adamw[(lr_m, wd)].append(mp)
+
+        param_groups = [
+            {"params": plist, "lr": self.base_lr * lr_m, "weight_decay": wd, "lr_mult": lr_m}
+            for (lr_m, wd), plist in sorted(grouped_adamw.items(), key=lambda kv: kv[0])
+        ]
         self.adamw = (
             torch.optim.AdamW(
-                adamw_params,
+                param_groups,
                 lr=self.base_lr,
                 betas=betas,
-                weight_decay=adamw_weight_decay,
             )
-            if adamw_params
+            if param_groups
             else None
         )
         self._apply_scheduled_lr()
@@ -1021,7 +1050,7 @@ class HeadwiseMuonAdamW:
         lr = self.current_lr()
         if self.adamw is not None:
             for g in self.adamw.param_groups:
-                g["lr"] = lr
+                g["lr"] = lr * float(g.get("lr_mult", 1.0))
         return lr
 
     def zero_grad(self) -> None:
@@ -1035,6 +1064,11 @@ class HeadwiseMuonAdamW:
     def _compute_global_grad_norm(self) -> float:
         tp_size = self.model.tp_size
         tp_group = self.model.tp_group
+        if tp_size > 1:
+            # Keep replicated parameters bitwise-synchronized across TP ranks over hundreds of steps.
+            for name, mp in zip(self.param_names, self.fp32_params):
+                if mp.grad is not None and name not in self.tp_shard_axes:
+                    dist.all_reduce(mp.grad, op=dist.ReduceOp.AVG, group=tp_group)
         rep_sq = torch.zeros((), dtype=torch.float64, device=self.fp32_params[0].device)
         sh_sq = torch.zeros((), dtype=torch.float64, device=self.fp32_params[0].device)
         for name, mp in zip(self.param_names, self.fp32_params):
@@ -1153,12 +1187,15 @@ def compute_dpace_reach_worth_weights(
 
 
 class DFly21AcceptanceLoss(nn.Module):
-    """Composite `lk_hybrid(eta=3.0)` + `reach_worth` D-PACE + `e2e_tv=0.5` + `L_conf` BCE at `T`."""
+    """Serving-aligned DFly2.1 CPT objective (`serving-greedy` Jeffreys Top-K KL + `lk-tv` fallback)."""
 
     def __init__(
         self,
         *,
+        objective: str = "lk-tv",
         temperature: float = 0.9,
+        kl_temperature: float = 0.7,
+        reverse_kl_weight: float = 0.35,
         topk: int = 10000,
         topk_tail_bucket: bool = True,
         lk_eta: float = 3.0,
@@ -1172,11 +1209,18 @@ class DFly21AcceptanceLoss(nn.Module):
         tp_group: Any = None,
     ) -> None:
         super().__init__()
-        if temperature <= 0.0:
-            raise ValueError(f"temperature must be > 0, got {temperature}")
+        if objective not in ("lk-tv", "serving-greedy"):
+            raise ValueError(f"objective must be 'serving-greedy' or 'lk-tv', got {objective!r}")
+        if temperature <= 0.0 or kl_temperature <= 0.0:
+            raise ValueError(f"temperatures must be > 0, got T={temperature}, T_kl={kl_temperature}")
+        if not 0.0 <= reverse_kl_weight <= 1.0:
+            raise ValueError(f"reverse_kl_weight must be in [0, 1], got {reverse_kl_weight}")
         if loss_blend not in ("convex", "additive"):
             raise ValueError(f"loss_blend must be 'convex' or 'additive', got {loss_blend!r}")
+        self.objective = objective
         self.temperature = float(temperature)
+        self.kl_temperature = float(kl_temperature)
+        self.reverse_kl_weight = float(reverse_kl_weight)
         self.topk = int(topk)
         self.topk_tail_bucket = bool(topk_tail_bucket)
         self.lk_eta = float(lk_eta)
@@ -1188,6 +1232,196 @@ class DFly21AcceptanceLoss(nn.Module):
         self.vocab_chunk = int(vocab_chunk)
         self.tp_size = int(tp_size)
         self.tp_group = tp_group
+
+    @torch.no_grad()
+    def _compute_exact_serving_metrics(
+        self,
+        student_logits_local: torch.Tensor,  # [B, D, V_loc]
+        teacher_logits_local: torch.Tensor,  # [B, D, V_loc]
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Compute exact live-serving `P_T(argmax z_S)`, Y-Tree `P_T(d1)+P_T(d2)`, `max_v P_T(v)`, and Top-1 match."""
+        v_loc = int(student_logits_local.shape[-1])
+        inv_t = 1.0 / self.temperature
+        t_serve = teacher_logits_local.detach().float() * inv_t
+        s_raw = student_logits_local.detach().float()
+
+        if self.tp_size <= 1:
+            t_lse = torch.logsumexp(t_serve, dim=-1, keepdim=True)
+            k2 = min(2, v_loc)
+            s_top = s_raw.topk(k2, dim=-1).indices
+            d1 = s_top[..., 0]
+            d2 = s_top[..., 1] if k2 > 1 else d1
+            t_max = t_serve.max(dim=-1)
+            t_d1 = t_max.indices
+            oracle_p1 = torch.exp(t_max.values - t_lse.squeeze(-1))
+            serve_p1 = torch.exp(t_serve.gather(-1, d1.unsqueeze(-1)).squeeze(-1) - t_lse.squeeze(-1))
+            serve_p2 = (
+                torch.exp(t_serve.gather(-1, d2.unsqueeze(-1)).squeeze(-1) - t_lse.squeeze(-1))
+                if k2 > 1
+                else torch.zeros_like(serve_p1)
+            )
+            return (
+                serve_p1.clamp(0.0, 1.0),
+                (serve_p1 + serve_p2).clamp(0.0, 1.0),
+                oracle_p1.clamp(0.0, 1.0),
+                (d1 == t_d1).float(),
+            )
+
+        rank = dist.get_rank(self.tp_group)
+        v_lo = rank * v_loc
+        v_hi = v_lo + v_loc
+
+        loc_lse = torch.logsumexp(t_serve, dim=-1, keepdim=True)
+        lse_parts = [torch.empty_like(loc_lse) for _ in range(self.tp_size)]
+        dist.all_gather(lse_parts, loc_lse.contiguous(), group=self.tp_group)
+        t_lse = torch.logsumexp(torch.cat(lse_parts, dim=-1), dim=-1, keepdim=True)
+
+        k2 = min(2, v_loc)
+        s_loc_v, s_loc_i = s_raw.topk(k2, dim=-1)
+        s_loc_g = s_loc_i + v_lo
+        sv_parts = [torch.empty_like(s_loc_v) for _ in range(self.tp_size)]
+        sg_parts = [torch.empty_like(s_loc_g) for _ in range(self.tp_size)]
+        dist.all_gather(sv_parts, s_loc_v.contiguous(), group=self.tp_group)
+        dist.all_gather(sg_parts, s_loc_g.contiguous(), group=self.tp_group)
+        s_all_v = torch.cat(sv_parts, dim=-1)
+        s_all_g = torch.cat(sg_parts, dim=-1)
+        # Sort descending by value, breaking exact ties by smallest global token ID (matches _pair_row_first_argmax)
+        s_order = torch.argsort(s_all_g, dim=-1)
+        s_sorted_g = s_all_g.gather(-1, s_order)
+        s_sorted_v = s_all_v.gather(-1, s_order)
+        s_win_pos = s_sorted_v.topk(2, dim=-1, largest=True, sorted=True).indices
+        s_win_g = s_sorted_g.gather(-1, s_win_pos)
+        d1 = s_win_g[..., 0]
+        d2 = s_win_g[..., 1]
+
+        t_loc_v, t_loc_i = t_serve.max(dim=-1, keepdim=True)
+        t_loc_g = t_loc_i + v_lo
+        tv_parts = [torch.empty_like(t_loc_v) for _ in range(self.tp_size)]
+        tg_parts = [torch.empty_like(t_loc_g) for _ in range(self.tp_size)]
+        dist.all_gather(tv_parts, t_loc_v.contiguous(), group=self.tp_group)
+        dist.all_gather(tg_parts, t_loc_g.contiguous(), group=self.tp_group)
+        t_all_v = torch.cat(tv_parts, dim=-1)
+        t_all_g = torch.cat(tg_parts, dim=-1)
+        t_best_v, t_best_pos = t_all_v.max(dim=-1, keepdim=True)
+        t_d1 = t_all_g.gather(-1, t_best_pos).squeeze(-1)
+        oracle_p1 = torch.exp(t_best_v.squeeze(-1) - t_lse.squeeze(-1))
+
+        probs_out: list[torch.Tensor] = []
+        for d_tok in (d1, d2):
+            in_sh = (d_tok >= v_lo) & (d_tok < v_hi)
+            safe_idx = (d_tok - v_lo).clamp(0, v_loc - 1).unsqueeze(-1)
+            p_loc = (
+                torch.exp(t_serve.gather(-1, safe_idx).squeeze(-1) - t_lse.squeeze(-1))
+                * in_sh.float()
+            )
+            dist.all_reduce(p_loc, op=dist.ReduceOp.SUM, group=self.tp_group)
+            probs_out.append(p_loc)
+
+        serve_p1, serve_p2 = probs_out[0], probs_out[1]
+        return (
+            serve_p1.clamp(0.0, 1.0),
+            (serve_p1 + serve_p2).clamp(0.0, 1.0),
+            oracle_p1.clamp(0.0, 1.0),
+            (d1 == t_d1).float(),
+        )
+
+    def _topk_jeffreys_kl_per_slot(
+        self,
+        s_kl: torch.Tensor,  # [B, D, V_loc] fp32 (grad)
+        t_kl: torch.Tensor,  # [B, D, V_loc] fp32 (no grad)
+        s_lse: torch.Tensor,  # [B, D, 1] fp32 (grad)
+        t_lse: torch.Tensor,  # [B, D, 1] fp32 (no grad)
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Scale-preserving Top-K + residual-tail Jeffreys KL `(1 - gamma)*KL(p||q) + gamma*KL(q||p)`."""
+        v_loc = int(s_kl.shape[-1])
+        total_v = v_loc * self.tp_size
+        k_eff = min(max(2, self.topk), max(2, total_v - 1)) if self.topk > 0 else max(2, total_v - 1)
+        eps = 1e-12
+        rev_floor = 1e-6
+
+        if self.tp_size <= 1:
+            topk_idx = t_kl.topk(k_eff, dim=-1).indices
+            t_sub = t_kl.gather(-1, topk_idx)
+            s_sub = s_kl.gather(-1, topk_idx)
+            t_logp_k = t_sub - t_lse
+            s_logp_k = s_sub - s_lse
+            p_k = torch.exp(t_logp_k)
+            q_k = torch.exp(s_logp_k)
+
+            p_tail = (1.0 - p_k.sum(dim=-1)).clamp_min(0.0)
+            q_tail = (1.0 - q_k.sum(dim=-1)).clamp_min(eps)
+
+            fwd_k = (p_k * (t_logp_k - s_logp_k)).sum(dim=-1)
+            fwd_tail = torch.where(
+                p_tail > eps,
+                p_tail * (p_tail.clamp_min(eps).log() - q_tail.log()),
+                torch.zeros_like(fwd_k),
+            )
+            fwd_kl = fwd_k + fwd_tail
+
+            t_logp_safe = t_logp_k.clamp_min(math.log(rev_floor))
+            rev_k = (q_k * (s_logp_k - t_logp_safe)).sum(dim=-1)
+            rev_tail = q_tail * (q_tail.log() - p_tail.clamp_min(rev_floor).log())
+            rev_kl = rev_k + rev_tail
+        else:
+            k_loc = min(k_eff, v_loc)
+            loc_vals, loc_idx = t_kl.topk(k_loc, dim=-1)
+            rank = dist.get_rank(self.tp_group)
+            v_lo = rank * v_loc
+            v_hi = v_lo + v_loc
+            loc_gids = loc_idx + v_lo
+
+            vals_parts = [torch.empty_like(loc_vals) for _ in range(self.tp_size)]
+            gids_parts = [torch.empty_like(loc_gids) for _ in range(self.tp_size)]
+            dist.all_gather(vals_parts, loc_vals.contiguous(), group=self.tp_group)
+            dist.all_gather(gids_parts, loc_gids.contiguous(), group=self.tp_group)
+            all_vals = torch.cat(vals_parts, dim=-1)
+            all_gids = torch.cat(gids_parts, dim=-1)
+            # Sort by global ID first so ties break deterministically identically to TP=1
+            order = torch.argsort(all_gids, dim=-1)
+            sorted_gids = all_gids.gather(-1, order)
+            sorted_vals = all_vals.gather(-1, order)
+            win_pos = sorted_vals.topk(k_eff, dim=-1, largest=True, sorted=True).indices
+            win_gids = sorted_gids.gather(-1, win_pos)
+
+            in_shard = (win_gids >= v_lo) & (win_gids < v_hi)
+            safe_local_idx = (win_gids - v_lo).clamp(0, v_loc - 1)
+            m_f = in_shard.float()
+
+            t_sel = t_kl.gather(-1, safe_local_idx)
+            s_sel = s_kl.gather(-1, safe_local_idx)
+
+            t_logp_k = (t_sel - t_lse) * m_f
+            s_logp_k = (s_sel - s_lse) * m_f
+            p_k = torch.exp(t_sel - t_lse) * m_f
+            q_k = torch.exp(s_sel - s_lse) * m_f
+
+            p_sum = tp_reduce_from_parallel(p_k.sum(dim=-1), self.tp_group, self.tp_size)
+            q_sum = tp_reduce_from_parallel(q_k.sum(dim=-1), self.tp_group, self.tp_size)
+            p_tail = (1.0 - p_sum).clamp_min(0.0)
+            q_tail = (1.0 - q_sum).clamp_min(eps)
+
+            fwd_k = tp_reduce_from_parallel(
+                (p_k * (t_logp_k - s_logp_k)).sum(dim=-1), self.tp_group, self.tp_size
+            )
+            fwd_tail = torch.where(
+                p_tail > eps,
+                p_tail * (p_tail.clamp_min(eps).log() - q_tail.log()),
+                torch.zeros_like(fwd_k),
+            )
+            fwd_kl = fwd_k + fwd_tail
+
+            t_logp_safe = (t_sel - t_lse).clamp_min(math.log(rev_floor)) * m_f
+            rev_k = tp_reduce_from_parallel(
+                (q_k * (s_logp_k - t_logp_safe)).sum(dim=-1), self.tp_group, self.tp_size
+            )
+            rev_tail = q_tail * (q_tail.log() - p_tail.clamp_min(rev_floor).log())
+            rev_kl = rev_k + rev_tail
+
+        gamma = self.reverse_kl_weight
+        scale = self.kl_temperature * self.kl_temperature
+        blended = scale * ((1.0 - gamma) * fwd_kl + gamma * rev_kl)
+        return blended, fwd_kl, rev_kl
 
     def _effective_e2e_weight(self, step: int) -> float:
         if self.e2e_tv_weight <= 0.0:
@@ -1366,6 +1600,77 @@ class DFly21AcceptanceLoss(nn.Module):
         else:
             mask = valid_mask.float()
 
+        serve_p1, serve_p12, oracle_p1, top1_agree = self._compute_exact_serving_metrics(
+            student_logits_local, teacher_logits_local
+        )
+
+        if self.objective == "serving-greedy":
+            inv_tkl = 1.0 / self.kl_temperature
+            s_kl = student_logits_local.float() * inv_tkl
+            with torch.no_grad():
+                t_kl = teacher_logits_local.detach().float() * inv_tkl
+                t_kl_lse = tp_vocab_logsumexp(t_kl, self.tp_group, self.tp_size)
+            s_kl_lse = tp_vocab_logsumexp(s_kl, self.tp_group, self.tp_size)
+
+            ell_kl, fwd_kl, rev_kl = self._topk_jeffreys_kl_per_slot(
+                s_kl, t_kl, s_kl_lse, t_kl_lse
+            )
+            reach_w = compute_dpace_reach_worth_weights(serve_p1.detach(), self.dpace_alpha) * mask
+            distill_loss = (ell_kl * reach_w).sum() / reach_w.sum().clamp_min(1e-6)
+
+            conf_bce = student_logits_local.new_zeros((), dtype=torch.float32)
+            conf_mae = 0.0
+            if conf_logits is not None and self.conf_loss_weight > 0.0:
+                raw_bce = F.binary_cross_entropy_with_logits(
+                    conf_logits.float(),
+                    serve_p1.detach().clamp(0.0, 1.0),
+                    reduction="none",
+                )
+                conf_bce = (raw_bce * mask).sum() / mask.sum().clamp_min(1.0)
+                with torch.no_grad():
+                    conf_probs = torch.sigmoid(conf_logits.detach().float())
+                    conf_mae = float(
+                        ((conf_probs - serve_p1).abs() * mask).sum().div(mask.sum().clamp_min(1.0)).item()
+                    )
+
+            total_loss = distill_loss + self.conf_loss_weight * conf_bce
+
+            with torch.no_grad():
+                slot_cnt = mask.sum(dim=0).clamp_min(1.0)
+                slot_p1 = ((serve_p1 * mask).sum(dim=0) / slot_cnt).tolist()
+                slot_p12 = ((serve_p12 * mask).sum(dim=0) / slot_cnt).tolist()
+                slot_oracle = ((oracle_p1 * mask).sum(dim=0) / slot_cnt).tolist()
+                slot_agree = ((top1_agree * mask).sum(dim=0) / slot_cnt).tolist()
+
+                p1_eff = serve_p1 * mask + (1.0 - mask)
+                surv = torch.cumprod(p1_eff, dim=-1)
+                blk_valid = (mask.sum(dim=-1) > 0).float()
+                draft_acc = (
+                    ((surv * mask).sum(dim=-1) * blk_valid).sum() / blk_valid.sum().clamp_min(1.0)
+                ).item()
+                denom_m = mask.sum().clamp_min(1.0)
+                metrics: dict[str, Any] = {
+                    "loss": float(total_loss.detach().item()),
+                    "distill_loss": float(distill_loss.detach().item()),
+                    "lk_dpace_loss": float(distill_loss.detach().item()),
+                    "e2e_tv_loss": 0.0,
+                    "fwd_kl": float((fwd_kl.detach() * mask).sum().div(denom_m).item()),
+                    "rev_kl": float((rev_kl.detach() * mask).sum().div(denom_m).item()),
+                    "conf_bce": float(conf_bce.detach().item()),
+                    "conf_mae": conf_mae,
+                    "expected_draft_accept": float(draft_acc),
+                    "expected_tok_per_step": float(1.0 + draft_acc),
+                    "serve_tok_per_step": float(1.0 + draft_acc),
+                    "slot0_alpha": float(slot_p1[0]) if slot_p1 else 0.0,
+                    "serve_slot0_p1": float(slot_p1[0]) if slot_p1 else 0.0,
+                    "serve_slot0_ytree": float(slot_p12[0]) if slot_p12 else 0.0,
+                    "oracle_slot0_p1": float(slot_oracle[0]) if slot_oracle else 0.0,
+                    "slot0_top1_agree": float(slot_agree[0]) if slot_agree else 0.0,
+                    "slot_alphas": [round(float(x), 4) for x in slot_p1],
+                    "serve_slot_p1s": [round(float(x), 4) for x in slot_p1],
+                }
+            return total_loss, metrics
+
         inv_t = 1.0 / self.temperature
         s_scaled = student_logits_local.float() * inv_t
         with torch.no_grad():
@@ -1412,11 +1717,19 @@ class DFly21AcceptanceLoss(nn.Module):
         with torch.no_grad():
             slot_cnt = mask.sum(dim=0).clamp_min(1.0)
             slot_alpha = ((alpha_full.detach() * mask).sum(dim=0) / slot_cnt).tolist()
+            slot_p1 = ((serve_p1 * mask).sum(dim=0) / slot_cnt).tolist()
+            p1_eff = serve_p1 * mask + (1.0 - mask)
+            blk_valid_s = (mask.sum(dim=-1) > 0).float()
+            serve_draft_acc = (
+                ((torch.cumprod(p1_eff, dim=-1) * mask).sum(dim=-1) * blk_valid_s).sum()
+                / blk_valid_s.sum().clamp_min(1.0)
+            ).item()
             expected_draft_accept = (
                 (accept_len_per_blk.detach() * blk_valid).sum() / blk_valid.sum().clamp_min(1.0)
             ).item()
-            metrics: dict[str, Any] = {
+            metrics = {
                 "loss": float(total_loss.detach().item()),
+                "distill_loss": float(distill_loss.detach().item()),
                 "lk_dpace_loss": float(lk_dpace_loss.detach().item()),
                 "e2e_tv_loss": float(e2e_tv_loss.detach().item()),
                 "conf_bce": float(conf_bce.detach().item()),
@@ -1424,8 +1737,11 @@ class DFly21AcceptanceLoss(nn.Module):
                 "mean_tv_topk": float((tv_topk.detach() * mask).sum().div(mask.sum().clamp_min(1.0)).item()),
                 "expected_draft_accept": float(expected_draft_accept),
                 "expected_tok_per_step": float(1.0 + expected_draft_accept),
+                "serve_tok_per_step": float(1.0 + serve_draft_acc),
+                "serve_slot0_p1": float(slot_p1[0]) if slot_p1 else 0.0,
                 "slot0_alpha": float(slot_alpha[0]) if slot_alpha else 0.0,
                 "slot_alphas": [round(float(x), 4) for x in slot_alpha],
+                "serve_slot_p1s": [round(float(x), 4) for x in slot_p1],
             }
         return total_loss, metrics
 
@@ -1565,6 +1881,8 @@ def gather_consolidated_dfly21_state_dict(
         if only_trainable and not param.requires_grad:
             continue
         skey = _internal_to_serving_key(iname)
+        if skey not in expected:
+            continue
         local_t = param.detach().to(dtype=out_dtype).contiguous()
         if tp_size > 1 and iname in axes:
             ax = axes[iname]
@@ -1573,11 +1891,14 @@ def gather_consolidated_dfly21_state_dict(
             full_t = torch.cat(parts, dim=ax).cpu().contiguous()
         else:
             full_t = local_t.cpu().clone().contiguous()
-        if skey in expected and tuple(full_t.shape) != expected[skey]:
+        if tuple(full_t.shape) != expected[skey]:
             raise ValueError(
                 f"Export shape mismatch for {skey}: got {tuple(full_t.shape)}, expected {expected[skey]}"
             )
         consolidated[skey] = full_t
+    if not only_trainable and len(consolidated) != len(expected):
+        missing = sorted(set(expected) - set(consolidated))
+        raise RuntimeError(f"Sidecar export missing {len(missing)} canonical DFly2.1 tensors: {missing[:8]}")
     return consolidated
 
 
@@ -1611,12 +1932,18 @@ def export_dfly21_sidecar_safetensors(
 # -----------------------------------------------------------------------------
 
 
+HY41_THINK_END_TOKEN_ID = 120030
+
+
 def sample_response_anchors(
     prompt_len: int,
     total_len: int,
     block_size: int,
     num_anchors: int,
     rng: random.Random,
+    *,
+    think_end_pos: int = -1,
+    stratify_think_answer: bool = False,
 ) -> list[int]:
     """Sample valid response anchor positions `a in [max(1, prompt_len - 1), total_len - block_size]`."""
     lo = max(1, int(prompt_len) - 1)
@@ -1626,6 +1953,20 @@ def sample_response_anchors(
     candidates = list(range(lo, hi + 1))
     if len(candidates) <= num_anchors:
         return candidates
+    if stratify_think_answer and lo < think_end_pos < hi:
+        think_cands = [a for a in candidates if a <= think_end_pos]
+        ans_cands = [a for a in candidates if a > think_end_pos]
+        if think_cands and ans_cands:
+            n_ans = min(len(ans_cands), num_anchors // 2)
+            n_thk = min(len(think_cands), num_anchors - n_ans)
+            rem = num_anchors - (n_ans + n_thk)
+            if rem > 0 and len(ans_cands) > n_ans:
+                n_ans = min(len(ans_cands), n_ans + rem)
+                rem = num_anchors - (n_ans + n_thk)
+            if rem > 0 and len(think_cands) > n_thk:
+                n_thk = min(len(think_cands), n_thk + rem)
+            chosen = rng.sample(think_cands, n_thk) + rng.sample(ans_cands, n_ans)
+            return sorted(chosen)
     chosen = sorted(rng.sample(candidates, num_anchors))
     return chosen
 
@@ -1816,7 +2157,7 @@ class VllmTP2TargetFeatureExtractor:
                     elif hs is None and len(args) == 1:
                         hs = args[0]
                     if isinstance(hs, torch.Tensor):
-                        self._captured_attn_in[lid] = hs.detach()
+                        self._captured_attn_in[lid] = hs.detach().clone()
 
                 return _pre
 
@@ -2014,19 +2355,218 @@ def load_rollouts_jsonl(
             if not isinstance(ids, list) or len(ids) < 16:
                 continue
             clipped = [int(x) for x in ids[:max_seq_len]]
-            p_len = min(int(p_len_raw), max(1, len(clipped) - 10))
-            if len(clipped) - p_len < 9:
+            p_len = int(p_len_raw)
+            if p_len < 1 or len(clipped) - p_len < 12:
                 continue
+            think_end_pos = -1
+            for idx_tok in range(p_len, len(clipped)):
+                if clipped[idx_tok] == HY41_THINK_END_TOKEN_ID:
+                    think_end_pos = idx_tok
+                    break
             records.append(
                 {
                     "prompt_id": str(obj.get("prompt_id", f"row_{len(records)}")),
                     "domain": str(obj.get("domain", "general")),
                     "thinking_mode": str(obj.get("thinking_mode", "high")),
                     "prompt_len": p_len,
+                    "think_end_pos": think_end_pos,
                     "token_ids": clipped,
                 }
             )
     return records
+
+
+@torch.no_grad()
+def build_compact_holdout_entry(
+    *,
+    rec: dict[str, Any],
+    anchors: list[int],
+    feats: dict[str, Any],
+    num_slots: int,
+    device: torch.device,
+) -> dict[str, Any]:
+    """Compact CPU representation (~28 MB/seq instead of ~280 MB/seq) for fast repeated holdout eval."""
+    toks = torch.tensor(rec["token_ids"], dtype=torch.long, device=device)
+    a_t = torch.tensor(anchors, dtype=torch.long, device=device)
+    slot_offs = torch.arange(num_slots, dtype=torch.long, device=device).unsqueeze(0)
+    pos_grid = a_t.unsqueeze(1) + slot_offs
+    t_post = feats["target_postnorm"]
+    return {
+        "domain": rec["domain"],
+        "thinking_mode": rec["thinking_mode"],
+        "think_end_pos": int(rec.get("think_end_pos", -1)),
+        "num_blocks": int(a_t.numel()),
+        "anchor_tokens": toks[a_t].cpu(),
+        "anchor_positions": a_t.cpu(),
+        "prev_target_hidden": t_post[a_t - 1].cpu(),
+        "teacher_prev_ids": toks[pos_grid].cpu(),
+        "teacher_post_h": t_post[pos_grid].cpu(),
+        "paired_ckv_kpe": [x.cpu() for x in feats["paired_ckv_kpe"]],
+        "anchor_topk_idx": [idx_t[a_t - 1].cpu() for idx_t in feats["paired_topk_idx"]],
+    }
+
+
+@torch.no_grad()
+def materialize_holdout_entry_on_device(
+    entry: dict[str, Any],
+    device: torch.device,
+) -> dict[str, Any]:
+    a_t = entry["anchor_positions"].to(device)
+    max_pos = (a_t - 1).unsqueeze(1)
+    layer_ctx_kv: list[torch.Tensor] = []
+    layer_ctx_valid: list[torch.Tensor] = []
+    for l_kv_cpu, raw_idx_cpu in zip(entry["paired_ckv_kpe"], entry["anchor_topk_idx"]):
+        l_kv = l_kv_cpu.to(device, non_blocking=True)
+        raw_idx = raw_idx_cpu.to(device, non_blocking=True)
+        valid = (raw_idx >= 0) & (raw_idx <= max_pos) & (raw_idx < l_kv.shape[0])
+        safe_idx = raw_idx.clamp(0, max(0, l_kv.shape[0] - 1)).long()
+        layer_ctx_kv.append(l_kv[safe_idx])
+        layer_ctx_valid.append(valid)
+    return {
+        "num_blocks": int(entry["num_blocks"]),
+        "anchor_tokens": entry["anchor_tokens"].to(device, non_blocking=True),
+        "anchor_positions": a_t,
+        "prev_target_hidden": entry["prev_target_hidden"].to(device, non_blocking=True),
+        "teacher_prev_ids": entry["teacher_prev_ids"].to(device, non_blocking=True),
+        "teacher_post_h": entry["teacher_post_h"].to(device, non_blocking=True),
+        "layer_ctx_kv": layer_ctx_kv,
+        "layer_ctx_valid": layer_ctx_valid,
+    }
+
+
+@torch.no_grad()
+def evaluate_holdout_set(
+    model: TrainableDFly21Model,
+    loss_fn: DFly21AcceptanceLoss,
+    holdout_entries: list[dict[str, Any]],
+    *,
+    anchor_chunk: int,
+    device: torch.device,
+) -> dict[str, Any]:
+    """Run exact zero-target-forward evaluation on unseen holdout sequences (~2.5s for 80 seqs)."""
+    assert model.frozen_lm_head_local is not None
+    was_training = model.training
+    model.eval()
+    try:
+        tot_blocks = 0.0
+        sum_loss = 0.0
+        sum_tok_per_step = 0.0
+        sum_p0 = 0.0
+        sum_ytree_p0 = 0.0
+        sum_oracle_p0 = 0.0
+        sum_agree_p0 = 0.0
+        sum_conf_mae = 0.0
+        slot_p1_sums: list[float] | None = None
+
+        dom_blocks: dict[str, float] = defaultdict(float)
+        dom_tok_step: dict[str, float] = defaultdict(float)
+        dom_p0: dict[str, float] = defaultdict(float)
+        phase_blocks: dict[str, float] = defaultdict(float)
+        phase_p0: dict[str, float] = defaultdict(float)
+
+        for entry in holdout_entries:
+            pack = materialize_holdout_entry_on_device(entry, device)
+            nb = int(pack["num_blocks"])
+            chunk = max(1, min(int(anchor_chunk), nb))
+            think_end = int(entry.get("think_end_pos", -1))
+            dom = str(entry.get("domain", "general"))
+
+            for start in range(0, nb, chunk):
+                end = min(start + chunk, nb)
+                cnt = float(end - start)
+                sl = slice(start, end)
+                teacher_logits_local = F.linear(
+                    pack["teacher_post_h"][sl], model.frozen_lm_head_local
+                )
+                student_logits_local, conf_logits, _ = model.forward_blocks(
+                    anchor_tokens=pack["anchor_tokens"][sl],
+                    anchor_positions=pack["anchor_positions"][sl],
+                    prev_target_hidden=pack["prev_target_hidden"][sl],
+                    teacher_previous_ids=pack["teacher_prev_ids"][sl],
+                    layer_ctx_ckv_kpe=[x[sl] for x in pack["layer_ctx_kv"]],
+                    layer_ctx_valid=[x[sl] for x in pack["layer_ctx_valid"]],
+                )
+                serve_p1, serve_p12, oracle_p1, top1_agree = loss_fn._compute_exact_serving_metrics(
+                    student_logits_local, teacher_logits_local
+                )
+                loss, m = loss_fn(
+                    student_logits_local,
+                    teacher_logits_local,
+                    conf_logits=conf_logits,
+                    step=0,
+                )
+                surv = torch.cumprod(serve_p1, dim=-1)
+                tok_step_vec = 1.0 + surv.sum(dim=-1)  # [chunk]
+                conf_mae_val = float(
+                    (torch.sigmoid(conf_logits.float()) - serve_p1).abs().mean().item()
+                )
+
+                tot_blocks += cnt
+                sum_loss += float(loss.item()) * cnt
+                sum_tok_per_step += float(tok_step_vec.sum().item())
+                sum_p0 += float(serve_p1[:, 0].sum().item())
+                sum_ytree_p0 += float(serve_p12[:, 0].sum().item())
+                sum_oracle_p0 += float(oracle_p1[:, 0].sum().item())
+                sum_agree_p0 += float(top1_agree[:, 0].sum().item())
+                sum_conf_mae += conf_mae_val * cnt
+
+                s_sums = serve_p1.sum(dim=0).tolist()
+                if slot_p1_sums is None:
+                    slot_p1_sums = [float(x) for x in s_sums]
+                else:
+                    for si, sv in enumerate(s_sums):
+                        slot_p1_sums[si] += float(sv)
+
+                dom_blocks[dom] += cnt
+                dom_tok_step[dom] += float(tok_step_vec.sum().item())
+                dom_p0[dom] += float(serve_p1[:, 0].sum().item())
+
+                apos_chunk = pack["anchor_positions"][sl]
+                if think_end > 0:
+                    in_thk = apos_chunk <= think_end
+                    n_thk = float(in_thk.sum().item())
+                    n_ans = cnt - n_thk
+                    if n_thk > 0:
+                        phase_blocks["think"] += n_thk
+                        phase_p0["think"] += float(serve_p1[in_thk, 0].sum().item())
+                    if n_ans > 0:
+                        phase_blocks["answer"] += n_ans
+                        phase_p0["answer"] += float(serve_p1[~in_thk, 0].sum().item())
+                else:
+                    phase_key = "think" if entry.get("thinking_mode") == "high" else "answer"
+                    phase_blocks[phase_key] += cnt
+                    phase_p0[phase_key] += float(serve_p1[:, 0].sum().item())
+
+        denom = max(1.0, tot_blocks)
+        by_domain = {
+            d: {
+                "blocks": int(dom_blocks[d]),
+                "serve_tok_per_step": round(dom_tok_step[d] / max(1.0, dom_blocks[d]), 4),
+                "slot0_p1": round(dom_p0[d] / max(1.0, dom_blocks[d]), 4),
+            }
+            for d in sorted(dom_blocks)
+        }
+        by_phase = {
+            ph: round(phase_p0[ph] / max(1.0, phase_blocks[ph]), 4)
+            for ph in sorted(phase_blocks)
+        }
+        return {
+            "num_sequences": len(holdout_entries),
+            "num_blocks": int(tot_blocks),
+            "loss": sum_loss / denom,
+            "serve_tok_per_step": sum_tok_per_step / denom,
+            "serve_slot0_p1": sum_p0 / denom,
+            "serve_slot0_ytree": sum_ytree_p0 / denom,
+            "oracle_slot0_p1": sum_oracle_p0 / denom,
+            "slot0_top1_agree": sum_agree_p0 / denom,
+            "conf_mae": sum_conf_mae / denom,
+            "serve_slot_p1s": [round(x / denom, 4) for x in (slot_p1_sums or [])],
+            "by_domain": by_domain,
+            "by_phase_p0": by_phase,
+        }
+    finally:
+        if was_training:
+            model.train()
 
 
 def train_step_on_sequence_features(
@@ -2092,32 +2632,43 @@ def run_training_cli(argv: list[str] | None = None) -> int:
     )
     ap.add_argument("--model", type=Path, default=Path("/models/hy41"))
     ap.add_argument("--rollouts", type=Path, default=None, help="Rollouts JSONL from tools/rollout_dfly21_corpus.py")
+    ap.add_argument("--val-rollouts", type=Path, default=None, help="Disjoint holdout validation rollouts JSONL")
+    ap.add_argument("--val-anchors", type=int, default=24, help="Fixed anchors per holdout validation trajectory")
+    ap.add_argument("--eval-every", type=int, default=50, help="Run holdout validation every N optimizer steps")
+    ap.add_argument("--no-save-best-only", action="store_true", help="Save periodic/final checkpoints even if below holdout best")
+    ap.add_argument("--no-stratify-think-answer", action="store_true", help="Disable 50/50 think-vs-answer anchor stratification")
     ap.add_argument("--cache-dir", type=Path, default=None, help="Feature cache directory for extract-cache / train-cache")
     ap.add_argument("--resume-override", type=Path, default=None, help="Optional existing dfly21_override.safetensors to resume from")
     ap.add_argument("--output", type=Path, required=True, help="Output consolidated BF16 sidecar (.safetensors)")
     ap.add_argument("--stage", type=int, choices=(1, 2), default=2, help="1=heads only (~65M), 2=full 5L+heads (~0.85B)")
-    ap.add_argument("--optimizer", choices=("muon", "adamw"), default="muon")
-    ap.add_argument("--lr", type=float, default=1.0e-5)
-    ap.add_argument("--min-lr", type=float, default=1.0e-6)
-    ap.add_argument("--warmup-ratio", type=float, default=0.03)
+    ap.add_argument("--objective", choices=("serving-greedy", "lk-tv"), default="serving-greedy")
+    ap.add_argument("--optimizer", choices=("muon", "adamw"), default="adamw")
+    ap.add_argument("--lr", type=float, default=1.5e-5)
+    ap.add_argument("--min-lr", type=float, default=1.5e-6)
+    ap.add_argument("--warmup-ratio", type=float, default=0.08)
+    ap.add_argument("--gate12-lr-mult", type=float, default=0.02, help="LR multiplier on tiny mtp_fusion.gate1/gate2 (~3e-4 std)")
+    ap.add_argument("--norm-1d-lr-mult", type=float, default=0.25, help="LR multiplier on 1-D RMSNorm/gate/slot_scale/sink params")
+    ap.add_argument("--conf-lr-mult", type=float, default=4.0, help="LR multiplier on detached confidence_head calibration layer")
     ap.add_argument("--muon-weight-decay", type=float, default=0.01)
     ap.add_argument("--adamw-weight-decay", type=float, default=0.0)
     ap.add_argument("--max-grad-norm", type=float, default=0.5)
-    ap.add_argument("--epochs", type=int, default=2)
+    ap.add_argument("--epochs", type=int, default=1)
     ap.add_argument("--max-steps", type=int, default=0)
     ap.add_argument("--grad-accum", type=int, default=4)
-    ap.add_argument("--max-seq-len", type=int, default=4096)
+    ap.add_argument("--max-seq-len", type=int, default=4608)
     ap.add_argument("--num-anchors", type=int, default=48)
     ap.add_argument("--anchor-chunk", type=int, default=12)
     ap.add_argument("--temperature", type=float, default=0.9)
-    ap.add_argument("--topk", type=int, default=10000)
+    ap.add_argument("--kl-temperature", type=float, default=0.7)
+    ap.add_argument("--reverse-kl-weight", type=float, default=0.35)
+    ap.add_argument("--topk", type=int, default=256)
     ap.add_argument("--no-topk-tail-bucket", action="store_true")
     ap.add_argument("--lk-eta", type=float, default=3.0)
-    ap.add_argument("--dpace-alpha", type=float, default=0.5)
+    ap.add_argument("--dpace-alpha", type=float, default=0.35)
     ap.add_argument("--e2e-tv-weight", type=float, default=0.5)
     ap.add_argument("--loss-blend", choices=("convex", "additive"), default="convex")
     ap.add_argument("--e2e-warmup-steps", type=int, default=0)
-    ap.add_argument("--conf-loss-weight", type=float, default=0.1)
+    ap.add_argument("--conf-loss-weight", type=float, default=0.15)
     ap.add_argument("--vocab-chunk", type=int, default=8192)
     ap.add_argument("--kv-cache-memory-bytes", type=int, default=4 * (1024 ** 3))
     ap.add_argument("--save-every", type=int, default=100)
@@ -2176,7 +2727,10 @@ def run_training_cli(argv: list[str] | None = None) -> int:
             optimizer_type=args.optimizer,
         )
         loss_fn = DFly21AcceptanceLoss(
+            objective=args.objective,
             temperature=args.temperature,
+            kl_temperature=args.kl_temperature,
+            reverse_kl_weight=args.reverse_kl_weight,
             topk=min(args.topk, 256),
             topk_tail_bucket=not args.no_topk_tail_bucket,
             lk_eta=args.lk_eta,
@@ -2216,7 +2770,7 @@ def run_training_cli(argv: list[str] | None = None) -> int:
             ost = opt.step()
             if rank == 0:
                 print(
-                    f"[smoke step {st+1}/{steps}] loss={m['loss']:.4f} tv={m['mean_tv_full']:.4f} "
+                    f"[smoke step {st+1}/{steps}] loss={m['loss']:.4f} "
                     f"E[tok/step]={m['expected_tok_per_step']:.3f} slot0_a={m['slot0_alpha']:.3f} "
                     f"gnorm={ost['grad_norm']:.3f}"
                 )
@@ -2338,9 +2892,15 @@ def run_training_cli(argv: list[str] | None = None) -> int:
         adamw_weight_decay=args.adamw_weight_decay,
         muon_weight_decay=args.muon_weight_decay,
         max_grad_norm=args.max_grad_norm,
+        gate12_lr_mult=args.gate12_lr_mult,
+        norm_1d_lr_mult=args.norm_1d_lr_mult,
+        conf_lr_mult=args.conf_lr_mult,
     )
     loss_fn = DFly21AcceptanceLoss(
+        objective=args.objective,
         temperature=args.temperature,
+        kl_temperature=args.kl_temperature,
+        reverse_kl_weight=args.reverse_kl_weight,
         topk=args.topk,
         topk_tail_bucket=not args.no_topk_tail_bucket,
         lk_eta=args.lk_eta,
@@ -2356,16 +2916,160 @@ def run_training_cli(argv: list[str] | None = None) -> int:
 
     if rank == 0:
         print(
-            f"[DFly2.1 CPT] mode={args.mode} stage={args.stage} tp={world_size} "
-            f"trainable={trainable_n:,}/{total_n:,} opt={args.optimizer} lr={args.lr:g} "
-            f"T={args.temperature} topk={args.topk} eta={args.lk_eta} dpace={args.dpace_alpha} "
-            f"e2e_tv={args.e2e_tv_weight} samples={len(dataset_items)} opt_steps={est_opt_steps}",
+            f"[DFly2.1 CPT] mode={args.mode} obj={args.objective} stage={args.stage} tp={world_size} "
+            f"trainable={trainable_n:,}/{total_n:,} opt={args.optimizer} lr={args.lr:g}->{args.min_lr:g} "
+            f"T={args.temperature} T_kl={args.kl_temperature} rev_kl={args.reverse_kl_weight} "
+            f"topk={args.topk} dpace={args.dpace_alpha} conf_w={args.conf_loss_weight} "
+            f"samples={len(dataset_items)} opt_steps={est_opt_steps}",
             flush=True,
         )
+
+    # Extract & cache unseen holdout validation set (if provided) and measure Step-0 Stock baseline!
+    holdout_entries: list[dict[str, Any]] = []
+    stock_val_tok_step = 0.0
+    best_val_tok_step = -1.0
+    best_val_step = 0
+    save_best_only = bool(args.val_rollouts is not None and not args.no_save_best_only)
+
+    if args.val_rollouts is not None and args.val_rollouts.is_file():
+        if extractor is None:
+            raise ValueError("--val-rollouts requires online-vllm target extractor")
+        val_records = load_rollouts_jsonl(args.val_rollouts, args.max_seq_len, tokenizer_dir=args.model)
+        val_rng = random.Random(args.seed + 77777)
+        t_val0 = time.monotonic()
+        if rank == 0:
+            print(
+                f"[holdout] Pre-extracting {len(val_records)} unseen validation trajectories "
+                f"(val_anchors={args.val_anchors})...",
+                flush=True,
+            )
+        for v_rec in val_records:
+            v_anchors = sample_response_anchors(
+                v_rec["prompt_len"],
+                len(v_rec["token_ids"]),
+                dfly_cfg.block_size,
+                args.val_anchors,
+                val_rng,
+                think_end_pos=int(v_rec.get("think_end_pos", -1)),
+                stratify_think_answer=not args.no_stratify_think_answer,
+            )
+            if not v_anchors:
+                continue
+            v_toks = torch.tensor(v_rec["token_ids"], dtype=torch.long, device=device)
+            v_feats = extractor.extract_sequence_features(v_toks)
+            holdout_entries.append(
+                build_compact_holdout_entry(
+                    rec=v_rec,
+                    anchors=v_anchors,
+                    feats=v_feats,
+                    num_slots=dfly_cfg.logit_correction_num_slots,
+                    device=device,
+                )
+            )
+        torch.cuda.empty_cache()
+        val0 = evaluate_holdout_set(
+            model,
+            loss_fn,
+            holdout_entries,
+            anchor_chunk=args.anchor_chunk,
+            device=device,
+        )
+        stock_val_tok_step = float(val0["serve_tok_per_step"])
+        best_val_tok_step = stock_val_tok_step
+        if rank == 0:
+            dt_v = time.monotonic() - t_val0
+            dom_summary = " ".join(
+                f"{d}:{info['slot0_p1']:.3f}/{info['serve_tok_per_step']:.3f}"
+                for d, info in val0["by_domain"].items()
+            )
+            print(
+                f"[val step 0000 (STOCK)] serve_E[tok/step]={val0['serve_tok_per_step']:.4f} "
+                f"p0={val0['serve_slot0_p1']:.4f} ytree_p0={val0['serve_slot0_ytree']:.4f} "
+                f"oracle_p0={val0['oracle_slot0_p1']:.4f} agree0={val0['slot0_top1_agree']:.4f} "
+                f"conf_mae={val0['conf_mae']:.4f} slots={val0['serve_slot_p1s']} "
+                f"phase_p0={val0['by_phase_p0']} ({dt_v:.1f}s)\n"
+                f"     domains (p0/tok_step): {dom_summary}",
+                flush=True,
+            )
+
+    def _build_meta(step_num: int, val_res: dict[str, Any] | None = None) -> dict[str, str]:
+        md = {
+            "step": str(step_num),
+            "stage": str(args.stage),
+            "objective": args.objective,
+            "optimizer": args.optimizer,
+            "lr": str(args.lr),
+            "temperature": str(args.temperature),
+            "kl_temperature": str(args.kl_temperature),
+            "reverse_kl_weight": str(args.reverse_kl_weight),
+            "topk": str(args.topk),
+            "dpace_alpha": str(args.dpace_alpha),
+        }
+        if val_res is not None:
+            md["val_serve_tok_per_step"] = f"{val_res['serve_tok_per_step']:.5f}"
+            md["val_serve_slot0_p1"] = f"{val_res['serve_slot0_p1']:.5f}"
+            md["stock_serve_tok_per_step"] = f"{stock_val_tok_step:.5f}"
+        return md
+
+    def _maybe_eval_and_checkpoint(step_num: int, is_final: bool = False) -> None:
+        nonlocal best_val_tok_step, best_val_step
+        if not holdout_entries:
+            if is_final or (args.save_every > 0 and step_num % args.save_every == 0):
+                export_dfly21_sidecar_safetensors(
+                    model,
+                    args.output,
+                    only_trainable=args.export_only_trainable,
+                    metadata=_build_meta(step_num),
+                )
+            return
+
+        t_ev = time.monotonic()
+        val_m = evaluate_holdout_set(
+            model,
+            loss_fn,
+            holdout_entries,
+            anchor_chunk=args.anchor_chunk,
+            device=device,
+        )
+        cur_score = float(val_m["serve_tok_per_step"])
+        delta_stock = cur_score - stock_val_tok_step
+        is_new_best = cur_score > best_val_tok_step + 1e-6
+        tag = " [NEW BEST -> SAVED]" if is_new_best else ""
+        if rank == 0:
+            dom_summary = " ".join(
+                f"{d}:{info['slot0_p1']:.3f}/{info['serve_tok_per_step']:.3f}"
+                for d, info in val_m["by_domain"].items()
+            )
+            print(
+                f"[val step {step_num:04d}] serve_E[tok/step]={cur_score:.4f} ({delta_stock:+.4f} vs stock) "
+                f"p0={val_m['serve_slot0_p1']:.4f} ytree_p0={val_m['serve_slot0_ytree']:.4f} "
+                f"agree0={val_m['slot0_top1_agree']:.4f} conf_mae={val_m['conf_mae']:.4f} "
+                f"slots={val_m['serve_slot_p1s']} phase_p0={val_m['by_phase_p0']} "
+                f"({time.monotonic() - t_ev:.1f}s){tag}\n"
+                f"     domains (p0/tok_step): {dom_summary}",
+                flush=True,
+            )
+        if is_new_best:
+            best_val_tok_step = cur_score
+            best_val_step = step_num
+            export_dfly21_sidecar_safetensors(
+                model,
+                args.output,
+                only_trainable=args.export_only_trainable,
+                metadata=_build_meta(step_num, val_m),
+            )
+        elif not save_best_only and (is_final or (args.save_every > 0 and step_num % args.save_every == 0)):
+            export_dfly21_sidecar_safetensors(
+                model,
+                args.output,
+                only_trainable=args.export_only_trainable,
+                metadata=_build_meta(step_num, val_m),
+            )
 
     optimizer.zero_grad()
     micro_in_accum = 0
     opt_step = 0
+    last_eval_step = 0
     accum_log: dict[str, float] = defaultdict(float)
     t0 = time.monotonic()
 
@@ -2390,6 +3094,8 @@ def run_training_cli(argv: list[str] | None = None) -> int:
                     dfly_cfg.block_size,
                     args.num_anchors,
                     rng,
+                    think_end_pos=int(item.get("think_end_pos", -1)),
+                    stratify_think_answer=not args.no_stratify_think_answer,
                 )
                 if not anchors:
                     continue
@@ -2427,29 +3133,21 @@ def run_training_cli(argv: list[str] | None = None) -> int:
                     dt = time.monotonic() - t0
                     print(
                         f"[step {opt_step:04d}/{est_opt_steps:04d} ep={epoch+1}] "
-                        f"loss={accum_log['loss']:.4f} lk={accum_log['lk_dpace_loss']:.4f} "
-                        f"e2e={accum_log['e2e_tv_loss']:.4f} conf={accum_log['conf_bce']:.4f} "
-                        f"E[tok/step]={accum_log['expected_tok_per_step']:.3f} "
-                        f"slot0_a={accum_log['slot0_alpha']:.3f} "
+                        f"loss={accum_log['loss']:.4f} dist={accum_log['distill_loss']:.4f} "
+                        f"conf={accum_log['conf_bce']:.4f} "
+                        f"serve_E[tok/step]={accum_log['serve_tok_per_step']:.3f} "
+                        f"p0={accum_log['serve_slot0_p1']:.3f} "
                         f"lr={ost['lr']:.2e} gnorm={ost['grad_norm']:.3f} ({dt:.1f}s)",
                         flush=True,
                     )
                 accum_log.clear()
 
-                if args.save_every > 0 and opt_step % args.save_every == 0:
-                    export_dfly21_sidecar_safetensors(
-                        model,
-                        args.output,
-                        only_trainable=args.export_only_trainable,
-                        metadata={
-                            "step": str(opt_step),
-                            "stage": str(args.stage),
-                            "temperature": str(args.temperature),
-                            "lk_eta": str(args.lk_eta),
-                            "dpace_alpha": str(args.dpace_alpha),
-                            "e2e_tv_weight": str(args.e2e_tv_weight),
-                        },
-                    )
+                if holdout_entries:
+                    if args.eval_every > 0 and opt_step % args.eval_every == 0:
+                        _maybe_eval_and_checkpoint(opt_step, is_final=False)
+                        last_eval_step = opt_step
+                elif args.save_every > 0 and opt_step % args.save_every == 0:
+                    _maybe_eval_and_checkpoint(opt_step, is_final=False)
 
                 if 0 < args.max_steps <= opt_step:
                     break
@@ -2461,23 +3159,19 @@ def run_training_cli(argv: list[str] | None = None) -> int:
         optimizer.zero_grad()
         opt_step += 1
 
-    export_dfly21_sidecar_safetensors(
-        model,
-        args.output,
-        only_trainable=args.export_only_trainable,
-        metadata={
-            "step": str(opt_step),
-            "stage": str(args.stage),
-            "optimizer": args.optimizer,
-            "temperature": str(args.temperature),
-            "topk": str(args.topk),
-            "lk_eta": str(args.lk_eta),
-            "dpace_alpha": str(args.dpace_alpha),
-            "e2e_tv_weight": str(args.e2e_tv_weight),
-        },
-    )
+    if opt_step != last_eval_step or not holdout_entries:
+        _maybe_eval_and_checkpoint(opt_step, is_final=True)
+
     if rank == 0:
-        print(f"[done] Exported consolidated BF16 DFly2.1 sidecar ({opt_step} steps) -> {args.output}")
+        if holdout_entries:
+            print(
+                f"[done] Best holdout step={best_val_step}/{opt_step} "
+                f"serve_E[tok/step]={best_val_tok_step:.4f} (stock={stock_val_tok_step:.4f}, "
+                f"delta={best_val_tok_step - stock_val_tok_step:+.4f}) -> {args.output}",
+                flush=True,
+            )
+        else:
+            print(f"[done] Exported consolidated BF16 DFly2.1 sidecar ({opt_step} steps) -> {args.output}")
     return 0
 
 
