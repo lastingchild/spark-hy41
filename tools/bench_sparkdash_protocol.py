@@ -410,8 +410,11 @@ def run_decode_bench(
                 flush=True,
             )
         base_prompt = DECODE_PROMPTS[ptype]
-        min_reps = math.ceil(min_decode_samples / c) if min_decode_samples > 0 else 1
-        reps = max(1, decode_repeats, min_reps)
+        if c >= 4:
+            reps = 1
+        else:
+            min_reps = math.ceil(min_decode_samples / c) if min_decode_samples > 0 else 1
+            reps = max(1, decode_repeats, min_reps)
         run_mean_tps: list[float] = []
         run_agg_tps: list[float] = []
         all_ttfts: list[float] = []
