@@ -692,60 +692,61 @@ def test_w8a16_mla_and_ue8m0_linear(device: torch.device) -> None:
 def test_mrope_norm_and_moe_mul_sum(device: torch.device) -> None:
     torch.manual_seed(202612)
     # 1. fused_mrope_norm_hy41_bf16 + rope_into_hy41_bf16 (strided split & misaligned views, int32/int64 pos, BF16/FP32 cache)
-    for m, pos_dt, cs_dt in (
-        (1, torch.int64, torch.bfloat16),
-        (8, torch.int64, torch.bfloat16),
-        (37, torch.int32, torch.float32),
-        (129, torch.int64, torch.bfloat16),
-    ):
-        qkv = torch.randn((m, 2112), dtype=torch.bfloat16, device=device)
-        q_c, kv_lora = qkv.split([1536, 576], dim=-1)  # strided views (stride=(2112, 1))!
-        q_w = torch.randn((1536,), dtype=torch.bfloat16, device=device)
-        kv_w = torch.randn((512,), dtype=torch.bfloat16, device=device)
-        pos = torch.randint(0, 512, (m,), dtype=pos_dt, device=device)
-        cs = torch.randn((512, 64), dtype=cs_dt, device=device)
-        q_out = torch.empty((m, 1536), dtype=torch.bfloat16, device=device)
-        kv_out = torch.empty((m, 512), dtype=torch.bfloat16, device=device)
-        k_pe_out = torch.empty((m, 1, 64), dtype=torch.bfloat16, device=device)
+    for q_dim in (1024, 1536):
+        for m, pos_dt, cs_dt in (
+            (1, torch.int64, torch.bfloat16),
+            (8, torch.int64, torch.bfloat16),
+            (37, torch.int32, torch.float32),
+            (129, torch.int64, torch.bfloat16),
+        ):
+            qkv = torch.randn((m, q_dim + 576), dtype=torch.bfloat16, device=device)
+            q_c, kv_lora = qkv.split([q_dim, 576], dim=-1)  # strided views!
+            q_w = torch.randn((q_dim,), dtype=torch.bfloat16, device=device)
+            kv_w = torch.randn((512,), dtype=torch.bfloat16, device=device)
+            pos = torch.randint(0, 512, (m,), dtype=pos_dt, device=device)
+            cs = torch.randn((512, 64), dtype=cs_dt, device=device)
+            q_out = torch.empty((m, q_dim), dtype=torch.bfloat16, device=device)
+            kv_out = torch.empty((m, 512), dtype=torch.bfloat16, device=device)
+            k_pe_out = torch.empty((m, 1, 64), dtype=torch.bfloat16, device=device)
 
-        torch.ops.hy41_sm121.fused_mrope_norm_hy41_bf16(
-            q_c, kv_lora, q_w, kv_w, pos, cs, 1e-6, 1e-6, q_out, kv_out, k_pe_out
-        )
+            torch.ops.hy41_sm121.fused_mrope_norm_hy41_bf16(
+                q_c, kv_lora, q_w, kv_w, pos, cs, 1e-6, 1e-6, q_out, kv_out, k_pe_out
+            )
 
-        qf = q_c.float()
-        ref_q = (qf * torch.rsqrt((qf * qf).mean(dim=-1, keepdim=True) + 1e-6) * q_w.float()).to(
-            torch.bfloat16
-        )
-        kvf = kv_lora[:, :512].float()
-        ref_kv = (
-            kvf * torch.rsqrt((kvf * kvf).mean(dim=-1, keepdim=True) + 1e-6) * kv_w.float()
-        ).to(torch.bfloat16)
-        kpe = kv_lora[:, 512:].float()
-        cs_sel = cs[pos.long()].float()
-        cos, sin = cs_sel[:, :32], cs_sel[:, 32:]
-        x1, x2 = kpe[:, 0::2], kpe[:, 1::2]
-        ref_kpe = torch.stack((x1 * cos - x2 * sin, x2 * cos + x1 * sin), dim=-1).reshape(
-            m, 1, 64
-        ).to(torch.bfloat16)
+            qf = q_c.float()
+            ref_q = (qf * torch.rsqrt((qf * qf).mean(dim=-1, keepdim=True) + 1e-6) * q_w.float()).to(
+                torch.bfloat16
+            )
+            kvf = kv_lora[:, :512].float()
+            ref_kv = (
+                kvf * torch.rsqrt((kvf * kvf).mean(dim=-1, keepdim=True) + 1e-6) * kv_w.float()
+            ).to(torch.bfloat16)
+            kpe = kv_lora[:, 512:].float()
+            cs_sel = cs[pos.long()].float()
+            cos, sin = cs_sel[:, :32], cs_sel[:, 32:]
+            x1, x2 = kpe[:, 0::2], kpe[:, 1::2]
+            ref_kpe = torch.stack((x1 * cos - x2 * sin, x2 * cos + x1 * sin), dim=-1).reshape(
+                m, 1, 64
+            ).to(torch.bfloat16)
 
-        assert (q_out.view(torch.int16) - ref_q.view(torch.int16)).abs().max().item() <= 1
-        assert (kv_out.view(torch.int16) - ref_kv.view(torch.int16)).abs().max().item() <= 1
-        assert (k_pe_out.view(torch.int16) - ref_kpe.view(torch.int16)).abs().max().item() <= 1
+            assert (q_out.view(torch.int16) - ref_q.view(torch.int16)).abs().max().item() <= 1
+            assert (kv_out.view(torch.int16) - ref_kv.view(torch.int16)).abs().max().item() <= 1
+            assert (k_pe_out.view(torch.int16) - ref_kpe.view(torch.int16)).abs().max().item() <= 1
 
-        for heads in (16, 32):
-            q_full = torch.randn((m, heads, 256), dtype=torch.bfloat16, device=device)
-            q_ref = q_full.clone()
-            q_pe = q_full[..., 192:]  # strided in-place view!
-            torch.ops.hy41_sm121.rope_into_hy41_bf16(pos, q_pe, cs, q_pe)
+            for heads in (16, 32):
+                q_full = torch.randn((m, heads, 256), dtype=torch.bfloat16, device=device)
+                q_ref = q_full.clone()
+                q_pe = q_full[..., 192:]  # strided in-place view!
+                torch.ops.hy41_sm121.rope_into_hy41_bf16(pos, q_pe, cs, q_pe)
 
-            qx1 = q_ref[..., 192::2].float()
-            qx2 = q_ref[..., 193::2].float()
-            ref_qpe = torch.stack(
-                (qx1 * cos[:, None, :] - qx2 * sin[:, None, :], qx2 * cos[:, None, :] + qx1 * sin[:, None, :]),
-                dim=-1,
-            ).reshape(m, heads, 64).to(torch.bfloat16)
-            assert torch.equal(q_full[..., :192], q_ref[..., :192])
-            assert (q_pe.view(torch.int16) - ref_qpe.view(torch.int16)).abs().max().item() <= 1
+                qx1 = q_ref[..., 192::2].float()
+                qx2 = q_ref[..., 193::2].float()
+                ref_qpe = torch.stack(
+                    (qx1 * cos[:, None, :] - qx2 * sin[:, None, :], qx2 * cos[:, None, :] + qx1 * sin[:, None, :]),
+                    dim=-1,
+                ).reshape(m, heads, 64).to(torch.bfloat16)
+                assert torch.equal(q_full[..., :192], q_ref[..., :192])
+                assert (q_pe.view(torch.int16) - ref_qpe.view(torch.int16)).abs().max().item() <= 1
     print("[PASS] fused_mrope_norm_hy41_bf16 & rope_into_hy41_bf16 (strided views, <=1 ULP)")
 
     # 2. moe_mul_sum_top16_k1536_bf16 (decode M<=96 32-thread & prefill M>96 64-thread + -1 padding skip)

@@ -6067,15 +6067,15 @@ __device__ __forceinline__ void store_bf16x8_f32(
   }
 }
 
-template <typename PosT, typename CacheT>
-__global__ void __launch_bounds__(256, 4) fused_mrope_norm_hy41_bf16_kernel(
-    const __nv_bfloat16* __restrict__ q_c_ptr,       // [M, 1536] strided
+template <int kQDim, typename PosT, typename CacheT>
+__global__ void __launch_bounds__((kQDim / 8) + 64, 4) fused_mrope_norm_hy41_bf16_kernel(
+    const __nv_bfloat16* __restrict__ q_c_ptr,       // [M, kQDim] strided (1024 or 1536)
     const __nv_bfloat16* __restrict__ kv_lora_ptr,   // [M, 576] strided
-    const __nv_bfloat16* __restrict__ q_norm_w_ptr,  // [1536] contiguous
+    const __nv_bfloat16* __restrict__ q_norm_w_ptr,  // [kQDim] contiguous
     const __nv_bfloat16* __restrict__ kv_norm_w_ptr, // [512] contiguous
     const PosT* __restrict__ pos_ptr,                // [M] contiguous
     const CacheT* __restrict__ cos_sin_ptr,          // [cache_rows, 64]
-    __nv_bfloat16* __restrict__ q_out_ptr,           // [M, 1536] contiguous
+    __nv_bfloat16* __restrict__ q_out_ptr,           // [M, kQDim] contiguous
     __nv_bfloat16* __restrict__ kv_out_ptr,          // [M, 512] strided/contiguous
     __nv_bfloat16* __restrict__ k_pe_out_ptr,        // [M, 1, 64] strided/contiguous
     int64_t q_c_stride0,
@@ -6086,7 +6086,10 @@ __global__ void __launch_bounds__(256, 4) fused_mrope_norm_hy41_bf16_kernel(
     int64_t cache_rows,
     float q_eps,
     float kv_eps) {
-  __shared__ float smQ[6];
+  static_assert(kQDim == 1024 || kQDim == 1536, "kQDim must be 1024 or 1536");
+  constexpr int kQThreads = kQDim / 8;
+  constexpr int kQWarps = kQThreads / 32;
+  __shared__ float smQ[kQWarps];
   __shared__ float smKV[2];
 
   const int64_t tok = static_cast<int64_t>(blockIdx.x);
@@ -6097,7 +6100,7 @@ __global__ void __launch_bounds__(256, 4) fused_mrope_norm_hy41_bf16_kernel(
   float v0, v1, v2, v3, v4, v5, v6, v7;
   float w0, w1, w2, w3, w4, w5, w6, w7;
 
-  if (tx < 192) {
+  if (tx < kQThreads) {
     load_bf16x8_f32(q_c_ptr + tok * q_c_stride0 + tx * 8, v0, v1, v2, v3, v4, v5, v6, v7);
     load_bf16x8_f32(q_norm_w_ptr + tx * 8, w0, w1, w2, w3, w4, w5, w6, w7);
     float sq = ((v0 * v0 + v1 * v1) + (v2 * v2 + v3 * v3)) +
@@ -6110,7 +6113,7 @@ __global__ void __launch_bounds__(256, 4) fused_mrope_norm_hy41_bf16_kernel(
       smQ[warp_id] = sq;
     }
   } else {
-    const int sub = tx - 192;  // 0..63 -> 512 dims of kv_c
+    const int sub = tx - kQThreads;  // 0..63 -> 512 dims of kv_c
     const __nv_bfloat16* kv_row = kv_lora_ptr + tok * kv_lora_stride0;
     load_bf16x8_f32(kv_row + sub * 8, v0, v1, v2, v3, v4, v5, v6, v7);
     load_bf16x8_f32(kv_norm_w_ptr + sub * 8, w0, w1, w2, w3, w4, w5, w6, w7);
@@ -6121,9 +6124,9 @@ __global__ void __launch_bounds__(256, 4) fused_mrope_norm_hy41_bf16_kernel(
       sq += __shfl_xor_sync(0xffffffffu, sq, mask);
     }
     if (lane == 0) {
-      smKV[warp_id - 6] = sq;
+      smKV[warp_id - kQWarps] = sq;
     }
-    if (warp_id == 7) {
+    if (warp_id == kQWarps + 1) {
       int64_t pos = static_cast<int64_t>(pos_ptr[tok]);
       pos = (pos < 0) ? 0 : ((pos >= cache_rows) ? (cache_rows - 1) : pos);
       const CacheT* cs = cos_sin_ptr + pos * cos_sin_stride0;
@@ -6140,17 +6143,20 @@ __global__ void __launch_bounds__(256, 4) fused_mrope_norm_hy41_bf16_kernel(
   }
   __syncthreads();
 
-  if (tx < 192) {
-    const float sum_q = ((smQ[0] + smQ[1]) + (smQ[2] + smQ[3])) + (smQ[4] + smQ[5]);
-    const float rstd_q = rsqrtf(sum_q * (1.0f / 1536.0f) + q_eps);
+  if (tx < kQThreads) {
+    float sum_q = (smQ[0] + smQ[1]) + (smQ[2] + smQ[3]);
+    if constexpr (kQWarps == 6) {
+      sum_q += (smQ[4] + smQ[5]);
+    }
+    const float rstd_q = rsqrtf(sum_q * (1.0f / static_cast<float>(kQDim)) + q_eps);
     store_bf16x8_f32(
-        q_out_ptr + tok * 1536 + tx * 8,
+        q_out_ptr + tok * kQDim + tx * 8,
         (v0 * rstd_q) * w0, (v1 * rstd_q) * w1,
         (v2 * rstd_q) * w2, (v3 * rstd_q) * w3,
         (v4 * rstd_q) * w4, (v5 * rstd_q) * w5,
         (v6 * rstd_q) * w6, (v7 * rstd_q) * w7);
   } else {
-    const int sub = tx - 192;
+    const int sub = tx - kQThreads;
     const float rstd_kv = rsqrtf((smKV[0] + smKV[1]) * (1.0f / 512.0f) + kv_eps);
     store_bf16x8_f32(
         kv_out_ptr + tok * kv_out_stride0 + sub * 8,
@@ -6286,16 +6292,17 @@ void fused_mrope_norm_hy41_bf16(
                   kv_norm_w.is_cuda() && rope_pos.is_cuda() && cos_sin.is_cuda() &&
                   q_out.is_cuda() && kv_out.is_cuda() && k_pe_out.is_cuda(),
               "fused_mrope_norm_hy41_bf16 requires CUDA tensors");
-  TORCH_CHECK(q_c.dim() == 2 && q_c.size(1) == 1536 && q_c.stride(1) == 1 &&
-                  q_c.scalar_type() == at::kBFloat16 &&
+  TORCH_CHECK(q_c.dim() == 2 && (q_c.size(1) == 1024 || q_c.size(1) == 1536) &&
+                  q_c.stride(1) == 1 && q_c.scalar_type() == at::kBFloat16 &&
                   kv_lora.dim() == 2 && kv_lora.size(0) == M && kv_lora.size(1) == 576 &&
                   kv_lora.stride(1) == 1 && kv_lora.scalar_type() == at::kBFloat16,
-              "fused_mrope_norm_hy41_bf16 expects BF16 q_c [M, 1536] and kv_lora [M, 576]");
-  TORCH_CHECK(q_norm_w.is_contiguous() && q_norm_w.numel() == 1536 &&
+              "fused_mrope_norm_hy41_bf16 expects BF16 q_c [M, 1024|1536] and kv_lora [M, 576]");
+  const int64_t q_dim = q_c.size(1);
+  TORCH_CHECK(q_norm_w.is_contiguous() && q_norm_w.numel() == q_dim &&
                   q_norm_w.scalar_type() == at::kBFloat16 &&
                   kv_norm_w.is_contiguous() && kv_norm_w.numel() == 512 &&
                   kv_norm_w.scalar_type() == at::kBFloat16,
-              "fused_mrope_norm_hy41_bf16 expects BF16 q_norm_w [1536] and kv_norm_w [512]");
+              "fused_mrope_norm_hy41_bf16 expects BF16 q_norm_w [1024|1536] and kv_norm_w [512]");
   TORCH_CHECK(rope_pos.is_contiguous() && rope_pos.dim() == 1 && rope_pos.size(0) >= M &&
                   (rope_pos.scalar_type() == at::kLong || rope_pos.scalar_type() == at::kInt),
               "fused_mrope_norm_hy41_bf16 expects contiguous 1D int32/int64 rope_pos [>=M]");
@@ -6304,7 +6311,7 @@ void fused_mrope_norm_hy41_bf16(
                   (cos_sin.scalar_type() == at::kBFloat16 || cos_sin.scalar_type() == at::kFloat),
               "fused_mrope_norm_hy41_bf16 expects BF16/FP32 cos_sin [N, 64]");
   TORCH_CHECK(q_out.is_contiguous() && q_out.dim() == 2 &&
-                  q_out.size(0) == M && q_out.size(1) == 1536 &&
+                  q_out.size(0) == M && q_out.size(1) == q_dim &&
                   q_out.scalar_type() == at::kBFloat16 &&
                   kv_out.dim() == 2 && kv_out.size(0) == M && kv_out.size(1) == 512 &&
                   kv_out.stride(1) == 1 && (kv_out.stride(0) & 7) == 0 &&
@@ -6324,24 +6331,45 @@ void fused_mrope_norm_hy41_bf16(
   auto launch = [&](auto pos_tag, auto cache_tag) {
     using PosT = decltype(pos_tag);
     using CacheT = decltype(cache_tag);
-    fused_mrope_norm_hy41_bf16_kernel<PosT, CacheT><<<grid_m, 256, 0, stream>>>(
-        reinterpret_cast<const __nv_bfloat16*>(q_c.data_ptr()),
-        reinterpret_cast<const __nv_bfloat16*>(kv_lora.data_ptr()),
-        reinterpret_cast<const __nv_bfloat16*>(q_norm_w.data_ptr()),
-        reinterpret_cast<const __nv_bfloat16*>(kv_norm_w.data_ptr()),
-        rope_pos.data_ptr<PosT>(),
-        reinterpret_cast<const CacheT*>(cos_sin.data_ptr()),
-        reinterpret_cast<__nv_bfloat16*>(q_out.data_ptr()),
-        reinterpret_cast<__nv_bfloat16*>(kv_out.data_ptr()),
-        reinterpret_cast<__nv_bfloat16*>(k_pe_out.data_ptr()),
-        q_c.stride(0),
-        kv_lora.stride(0),
-        cos_sin.stride(0),
-        kv_out.stride(0),
-        k_pe_out.stride(0),
-        cache_rows,
-        q_eps_f,
-        kv_eps_f);
+    if (q_dim == 1024) {
+      fused_mrope_norm_hy41_bf16_kernel<1024, PosT, CacheT><<<grid_m, 192, 0, stream>>>(
+          reinterpret_cast<const __nv_bfloat16*>(q_c.data_ptr()),
+          reinterpret_cast<const __nv_bfloat16*>(kv_lora.data_ptr()),
+          reinterpret_cast<const __nv_bfloat16*>(q_norm_w.data_ptr()),
+          reinterpret_cast<const __nv_bfloat16*>(kv_norm_w.data_ptr()),
+          rope_pos.data_ptr<PosT>(),
+          reinterpret_cast<const CacheT*>(cos_sin.data_ptr()),
+          reinterpret_cast<__nv_bfloat16*>(q_out.data_ptr()),
+          reinterpret_cast<__nv_bfloat16*>(kv_out.data_ptr()),
+          reinterpret_cast<__nv_bfloat16*>(k_pe_out.data_ptr()),
+          q_c.stride(0),
+          kv_lora.stride(0),
+          cos_sin.stride(0),
+          kv_out.stride(0),
+          k_pe_out.stride(0),
+          cache_rows,
+          q_eps_f,
+          kv_eps_f);
+    } else {
+      fused_mrope_norm_hy41_bf16_kernel<1536, PosT, CacheT><<<grid_m, 256, 0, stream>>>(
+          reinterpret_cast<const __nv_bfloat16*>(q_c.data_ptr()),
+          reinterpret_cast<const __nv_bfloat16*>(kv_lora.data_ptr()),
+          reinterpret_cast<const __nv_bfloat16*>(q_norm_w.data_ptr()),
+          reinterpret_cast<const __nv_bfloat16*>(kv_norm_w.data_ptr()),
+          rope_pos.data_ptr<PosT>(),
+          reinterpret_cast<const CacheT*>(cos_sin.data_ptr()),
+          reinterpret_cast<__nv_bfloat16*>(q_out.data_ptr()),
+          reinterpret_cast<__nv_bfloat16*>(kv_out.data_ptr()),
+          reinterpret_cast<__nv_bfloat16*>(k_pe_out.data_ptr()),
+          q_c.stride(0),
+          kv_lora.stride(0),
+          cos_sin.stride(0),
+          kv_out.stride(0),
+          k_pe_out.stride(0),
+          cache_rows,
+          q_eps_f,
+          kv_eps_f);
+    }
   };
 
   if (rope_pos.scalar_type() == at::kLong) {
