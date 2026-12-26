@@ -1,0 +1,2332 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""2x DGX Spark (TP=2) DFly2.1 Sidecar Continual Pre-Training / Fine-Tuning Pipeline.
+
+Implements the validated Tencent AngelSpec (`arXiv:2607.25852v1`), DFly2 (`arXiv:2611.34776v1`),
+and `pierrelouisdelx/deepseek-v4.1-flash-angelspec-drafter` acceptance-aligned recipe for
+`Hy4.1-flash`'s built-in 5-layer `DFly2.1` drafter (`0.85B`, 91 BF16 tensors under
+`model.dfly_layers.*`), while keeping the `153.64 GiB` `Xylolabs-Hy4.1-flash-NVFP4` target
+checkpoint untouched on disk (`KL = 0` target distribution):
+
+  1. `HeadwiseMuonAdamW` Optimizer:
+       - FP32 master weights over BF16 parameters, global grad clip (`0.5`), cosine warmup/decay.
+       - 5-step quintic Newton-Schulz `(3.4445, -4.7750, 2.0315)` with Moonshot RMS-matched LR
+         scaling (`lr * sqrt(max(A, B)) * 0.2`).
+       - Head-wise Newton-Schulz on `self_attn.q_b_proj` (`[H_loc, 256, 1024]`),
+         `self_attn.linear_gate` (`[H_loc, 256, 3072]`), and `self_attn.kv_b_proj` (split
+         per-head into `W_UK` `[H_loc, 192, 512]` and `W_UV` `[H_loc, 256, 512]`), preventing
+         attention-head and K/V subspace mixing (`0` TP communication on head-sharded matrices;
+         exact TP AllGather on `o_proj`, `gate_proj`, `up_proj`, `down_proj`).
+       - Routes 1-D norms, `learnable_sink_param`, `mtp_fusion.{gate,gate1,gate2}`,
+         `logit_correction.slot_scale`, `logit_correction.out_proj`, and `confidence_head`
+         to FP32-master `AdamW`.
+
+  2. Temperature-Scaled (`T = 0.9`) Acceptance-Aligned Composite Objective (`DFly21AcceptanceLoss`):
+       - Zero-Full-Vocab-AllGather TP=2 Sharded Loss (`< 64 KB` RoCE wire per chunk, mathematically
+         identical to single-GPU `V = 120,832` forward & backward gradients).
+       - Top-K (`K = 10,000`) `lk_hybrid` (`eta = 3.0`) with `(K + 1)`-th residual tail-mass
+         conservation (`sum(p) == sum(q) == 1` across all 120,832 tokens):
+             alpha_k  = 1 - TV(p_k, q_k) = sum_c min(p_{k,c}, q_{k,c})
+             lambda_k = exp(-eta * sg[alpha_k])
+             ell_k    = lambda_k * KL(p_k || q_k) + (1 - lambda_k) * TV(p_k, q_k)
+       - `reach_worth` (`D-PACE`, Eq. 16-18):
+             s_tilde_{i,k} = (1 - rho) * sg[alpha_{i,k}] + rho     (rho = 0.5)
+             w_bar_{i,k}   = sum_{m=k}^{D-1} prod_{r=0}^m s_tilde_{i,r}
+       - `e2e_tv = 0.5` (AngelSpec Eq. 9-10, vocab-chunked exact full-vocab streaming overlap):
+             L_e2e  = 1 - (1 / (|I| * D)) * sum_i sum_{m=0}^{D-1} prod_{r=0}^m alpha^full_{i,r}
+             L_dist = (1 - beta_e2e) * L_LK_DPACE + beta_e2e * L_e2e
+       - `L_conf` (`T = 0.9` `confidence_head` BCE calibration):
+             Trains `confidence_head([norm_hidden.detach() ; lc_low.detach()])` (`3200 -> 1`)
+             against `sg[alpha^full_{i,k}]` so `AdaptiveVerification` & `dfly_conf_survival_gate`
+             accurately prune doomed prose slots at `T = 0.9`.
+
+  3. Consolidated BF16 Sidecar Export (`dfly21_override.safetensors`):
+       - Gathers TP=2 shards to Rank 0 and writes all 91 canonical `model.dfly_layers.*` BF16
+         tensors, hot-loaded in `scripts/tp2.sh` via `DFLY_OVERRIDE_PATH=...` BEFORE
+         `SPARK_HY41_DFLY_ONLOAD_FP8=1` quantizes DFly linears to PTPC FP8.
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections import defaultdict
+from dataclasses import dataclass
+import json
+import math
+import os
+from pathlib import Path
+import random
+import time
+from typing import Any
+
+import torch
+import torch.distributed as dist
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
+
+
+# -----------------------------------------------------------------------------
+# 1. Exact Hy4.1-flash DFly2.1 Configuration & 91-Key Canonical Schema
+# -----------------------------------------------------------------------------
+
+
+@dataclass
+class DFly21Config:
+    vocab_size: int = 120832
+    hidden_size: int = 3072
+    intermediate_size: int = 9216
+    num_hidden_layers: int = 5
+    num_attention_heads: int = 32
+    q_lora_rank: int = 1024
+    kv_lora_rank: int = 512
+    qk_nope_head_dim: int = 192
+    qk_rope_head_dim: int = 64
+    v_head_dim: int = 256
+    rms_norm_eps: float = 1e-5
+    block_size: int = 8  # anchor + 7 mask slots
+    logit_correction_num_slots: int = 7
+    logit_correction_rank: int = 128
+    logit_correction_intermediate_size: int = 3072
+    mask_token_id: int = 120009
+    sample_from_anchor: bool = True
+    confidence_head_with_lc: bool = True
+    attn_post_proj_norm: bool = True
+    learnable_sink: bool = True
+    gated_mla: bool = True
+    target_index_topk: int = 2048
+    target_kv_layers: tuple[int, ...] = (25, 29, 33, 37, 41)
+    rope_theta: float = 10_000_000.0
+    mrope_section: tuple[int, int, int] = (12, 10, 10)
+    mrope_interleaved: bool = True
+
+    @property
+    def qk_head_dim(self) -> int:
+        return self.qk_nope_head_dim + self.qk_rope_head_dim
+
+    @property
+    def confidence_input_dim(self) -> int:
+        return self.hidden_size + (
+            self.logit_correction_rank if self.confidence_head_with_lc else 0
+        )
+
+    def expected_serving_shapes(self) -> dict[str, tuple[int, ...]]:
+        """Exact 91 `model.dfly_layers.*` tensor shapes matching `tencent/Hy4.1-flash`."""
+        H = self.hidden_size
+        I = self.intermediate_size
+        nh = self.num_attention_heads
+        q_r = self.q_lora_rank
+        kv_r = self.kv_lora_rank
+        qk_d = self.qk_head_dim
+        nope_d = self.qk_nope_head_dim
+        rope_d = self.qk_rope_head_dim
+        v_d = self.v_head_dim
+
+        shapes: dict[str, tuple[int, ...]] = {}
+        for l_idx in range(self.num_hidden_layers):
+            pfx = f"model.dfly_layers.{l_idx}."
+            shapes[pfx + "input_layernorm.weight"] = (H,)
+            shapes[pfx + "post_attention_layernorm.weight"] = (H,)
+            shapes[pfx + "self_attn.q_a_proj.weight"] = (q_r, H)
+            shapes[pfx + "self_attn.q_a_layernorm.weight"] = (q_r,)
+            shapes[pfx + "self_attn.q_b_proj.weight"] = (nh * qk_d, q_r)
+            shapes[pfx + "self_attn.kv_a_proj_with_mqa.weight"] = (kv_r + rope_d, H)
+            shapes[pfx + "self_attn.kv_a_layernorm.weight"] = (kv_r,)
+            shapes[pfx + "self_attn.kv_b_proj.weight"] = (nh * (nope_d + v_d), kv_r)
+            shapes[pfx + "self_attn.linear_gate.weight"] = (nh * v_d, H)
+            shapes[pfx + "self_attn.o_proj.weight"] = (H, nh * v_d)
+            shapes[pfx + "self_attn.post_proj_norm.weight"] = (H,)
+            shapes[pfx + "self_attn.learnable_sink_param"] = (nh,)
+            shapes[pfx + "mlp.gate_proj.weight"] = (I, H)
+            shapes[pfx + "mlp.up_proj.weight"] = (I, H)
+            shapes[pfx + "mlp.down_proj.weight"] = (H, I)
+
+        p = "model.dfly_layers."
+        shapes[p + "mtp_fusion.enorm.weight"] = (H,)
+        shapes[p + "mtp_fusion.hnorm.weight"] = (H,)
+        shapes[p + "mtp_fusion.eh_proj.weight"] = (H, 2 * H)
+        shapes[p + "mtp_fusion.gate"] = (H,)
+        shapes[p + "mtp_fusion.gate1"] = (H,)
+        shapes[p + "mtp_fusion.gate2"] = (H,)
+        shapes[p + "final_norm.weight"] = (H,)
+
+        lc_i = self.logit_correction_intermediate_size
+        lc_r = self.logit_correction_rank
+        shapes[p + "logit_correction.hidden_norm.weight"] = (H,)
+        shapes[p + "logit_correction.embed_norm.weight"] = (H,)
+        shapes[p + "logit_correction.gate_proj.weight"] = (lc_i, 2 * H)
+        shapes[p + "logit_correction.up_proj.weight"] = (lc_i, 2 * H)
+        shapes[p + "logit_correction.down_proj.weight"] = (lc_r, lc_i)
+        shapes[p + "logit_correction.out_proj.weight"] = (self.vocab_size, lc_r)
+        shapes[p + "logit_correction.slot_scale"] = (self.logit_correction_num_slots,)
+        shapes[p + "confidence_head.proj.weight"] = (1, self.confidence_input_dim)
+        shapes[p + "confidence_head.proj.bias"] = (1,)
+        return shapes
+
+    @classmethod
+    def from_hf_config(cls, raw_cfg: dict[str, Any]) -> "DFly21Config":
+        tc = raw_cfg.get("text_config") or raw_cfg
+        rope = tc.get("rope_parameters") or {}
+        if "deepseek_sparse_attention" in rope and isinstance(rope["deepseek_sparse_attention"], dict):
+            rope = rope["deepseek_sparse_attention"]
+        sec = rope.get("mrope_section") or (12, 10, 10)
+        return cls(
+            vocab_size=int(tc.get("vocab_size", 120832)),
+            hidden_size=int(tc.get("hidden_size", 3072)),
+            intermediate_size=int(raw_cfg.get("dfly_intermediate_size", tc.get("dfly_intermediate_size", 9216))),
+            num_hidden_layers=int(raw_cfg.get("dfly_num_hidden_layers", tc.get("dfly_num_hidden_layers", 5))),
+            num_attention_heads=int(tc.get("num_attention_heads", 32)),
+            q_lora_rank=int(tc.get("q_lora_rank", 1024)),
+            kv_lora_rank=int(tc.get("kv_lora_rank", 512)),
+            qk_nope_head_dim=int(tc.get("qk_nope_head_dim", 192)),
+            qk_rope_head_dim=int(tc.get("qk_rope_head_dim", 64)),
+            v_head_dim=int(tc.get("v_head_dim", 256)),
+            rms_norm_eps=float(raw_cfg.get("dfly_rms_norm_eps", tc.get("rms_norm_eps", 1e-5))),
+            block_size=int(raw_cfg.get("dfly_block_size", 8)),
+            logit_correction_num_slots=int(raw_cfg.get("dfly_logit_correction_num_slots", 7)),
+            logit_correction_rank=int(raw_cfg.get("dfly_logit_correction_rank", 128)),
+            logit_correction_intermediate_size=int(
+                raw_cfg.get("dfly_logit_correction_intermediate_size", 3072)
+            ),
+            mask_token_id=int(raw_cfg.get("dfly_mask_token_id", 120009)),
+            sample_from_anchor=bool(raw_cfg.get("dfly_sample_from_anchor", True)),
+            confidence_head_with_lc=bool(raw_cfg.get("dfly_confidence_head_with_lc", True)),
+            attn_post_proj_norm=bool(raw_cfg.get("dfly_attn_post_proj_norm", True)),
+            target_index_topk=int(raw_cfg.get("dfly_target_index_topk", tc.get("index_topk", 2048))),
+            target_kv_layers=tuple(int(x) for x in raw_cfg.get("dfly_target_kv_layers", (25, 29, 33, 37, 41))),
+            rope_theta=float(rope.get("rope_theta", tc.get("rope_theta", 10_000_000.0))),
+            mrope_section=(int(sec[0]), int(sec[1]), int(sec[2])),
+            mrope_interleaved=bool(rope.get("mrope_interleaved", True)),
+        )
+
+
+CANONICAL_DFLY21_SHAPES: dict[str, tuple[int, ...]] = DFly21Config().expected_serving_shapes()
+
+
+# -----------------------------------------------------------------------------
+# 2. Exact Megatron-Style TP Autograd Primitives (`g_TP`, `f_TP`, `TPLogSumExp`)
+# -----------------------------------------------------------------------------
+
+
+class _TPCopyToParallelRegion(torch.autograd.Function):
+    """Megatron `g_TP`: identity in forward, AllReduce(SUM) across TP ranks in backward."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, tp_group: Any, tp_size: int) -> torch.Tensor:
+        ctx.tp_group = tp_group
+        ctx.tp_size = tp_size
+        return x
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor) -> tuple[torch.Tensor, None, None]:
+        if ctx.tp_size <= 1:
+            return grad_output, None, None
+        g = grad_output.contiguous().clone()
+        dist.all_reduce(g, op=dist.ReduceOp.SUM, group=ctx.tp_group)
+        return g, None, None
+
+
+class _TPReduceFromParallelRegion(torch.autograd.Function):
+    """Megatron `f_TP`: AllReduce(SUM) across TP ranks in forward, identity in backward."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, tp_group: Any, tp_size: int) -> torch.Tensor:
+        if tp_size <= 1:
+            return x
+        out = x.contiguous().clone()
+        dist.all_reduce(out, op=dist.ReduceOp.SUM, group=tp_group)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor) -> tuple[torch.Tensor, None, None]:
+        return grad_output, None, None
+
+
+class _TPLogSumExp(torch.autograd.Function):
+    """Exact global `logsumexp` over vocab-sharded `[..., V_local]` FP32 logits without full gather."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        logits_local_f32: torch.Tensor,
+        tp_group: Any,
+        tp_size: int,
+    ) -> torch.Tensor:
+        local_lse = torch.logsumexp(logits_local_f32, dim=-1, keepdim=True)
+        if tp_size <= 1:
+            global_lse = local_lse
+        else:
+            parts = [torch.empty_like(local_lse) for _ in range(tp_size)]
+            dist.all_gather(parts, local_lse.contiguous(), group=tp_group)
+            global_lse = torch.logsumexp(torch.cat(parts, dim=-1), dim=-1, keepdim=True)
+        ctx.save_for_backward(logits_local_f32, global_lse)
+        return global_lse
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor) -> tuple[torch.Tensor, None, None]:
+        logits_local_f32, global_lse = ctx.saved_tensors
+        # Replicated scalar loss -> every rank already holds exact dL / d(global_lse).
+        grad_logits = grad_out * torch.exp(logits_local_f32 - global_lse)
+        return grad_logits, None, None
+
+
+def tp_copy_to_parallel(x: torch.Tensor, tp_group: Any, tp_size: int) -> torch.Tensor:
+    return _TPCopyToParallelRegion.apply(x, tp_group, tp_size) if tp_size > 1 else x
+
+
+def tp_reduce_from_parallel(x: torch.Tensor, tp_group: Any, tp_size: int) -> torch.Tensor:
+    return _TPReduceFromParallelRegion.apply(x, tp_group, tp_size) if tp_size > 1 else x
+
+
+def tp_vocab_logsumexp(logits_local_f32: torch.Tensor, tp_group: Any, tp_size: int) -> torch.Tensor:
+    if tp_size <= 1:
+        return torch.logsumexp(logits_local_f32, dim=-1, keepdim=True)
+    # `global_lse` is replicated and enters sharded vocab sums closed by `tp_reduce_from_parallel`,
+    # so bracket with `tp_copy_to_parallel` (`g_TP`) to AllReduce shard partial derivatives in backward.
+    global_lse = _TPLogSumExp.apply(logits_local_f32, tp_group, tp_size)
+    return tp_copy_to_parallel(global_lse, tp_group, tp_size)
+
+
+# -----------------------------------------------------------------------------
+# 3. Differentiable DFly2.1 Modules (Exact Match to `tencent/Hy4.1-flash`)
+# -----------------------------------------------------------------------------
+
+
+class DFlyRMSNorm(nn.Module):
+    def __init__(self, hidden_size: int, eps: float = 1e-5, dtype: torch.dtype = torch.bfloat16) -> None:
+        super().__init__()
+        self.eps = float(eps)
+        self.weight = nn.Parameter(torch.ones(hidden_size, dtype=dtype))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        xf = x.float()
+        rstd = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+        return (xf * rstd).to(self.weight.dtype) * self.weight
+
+
+class Hy41MRotaryEmbedding(nn.Module):
+    """Interleaved M-RoPE matching `angelspec.models.ops.mrope.MRotaryEmbedding` & HYV4 MLA."""
+
+    def __init__(
+        self,
+        dim: int,
+        rope_theta: float = 10_000_000.0,
+        mrope_section: tuple[int, int, int] = (12, 10, 10),
+        interleaved: bool = True,
+    ) -> None:
+        super().__init__()
+        if sum(mrope_section) * 2 != dim:
+            # Fallback proportionally for non-64 miniature unit-test configs
+            half = dim // 2
+            s0 = half - 2 * (half // 3)
+            s1 = half // 3
+            s2 = half // 3
+            mrope_section = (s0, s1, s2)
+        self.dim = int(dim)
+        self.base = float(rope_theta)
+        self.section = mrope_section
+        self.interleaved = bool(interleaved)
+        inv_freq = 1.0 / (self.base ** (torch.arange(0, self.dim, 2, dtype=torch.float32) / self.dim))
+        self.register_buffer("inv_freq", inv_freq, persistent=False)
+
+    @torch.no_grad()
+    def forward(self, position_ids: torch.Tensor, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+        # position_ids: [B, S] or [B, 3, S] -> returns cos, sin of shape [B, S, dim]
+        if position_ids.ndim == 2:
+            pos3 = position_ids[:, None, :].expand(-1, 3, -1)
+        else:
+            pos3 = position_ids
+        inv = self.inv_freq.to(device=device, dtype=torch.float32)
+        freqs = pos3.to(device=device, dtype=torch.float32).unsqueeze(-1) * inv.view(1, 1, 1, -1)
+        if self.interleaved:
+            idx = torch.arange(self.dim // 2, device=device)
+            h_mask = (idx % 3 == 1) & (idx < 3 * self.section[1])
+            w_mask = (idx % 3 == 2) & (idx < 3 * self.section[2])
+            freqs_2d = torch.where(w_mask, freqs[:, 2], torch.where(h_mask, freqs[:, 1], freqs[:, 0]))
+        else:
+            freqs_2d = torch.cat(
+                [part[:, axis] for axis, part in enumerate(freqs.split(self.section, dim=-1))],
+                dim=-1,
+            )
+        emb = torch.cat((freqs_2d, freqs_2d), dim=-1)
+        return emb.cos(), emb.sin()
+
+
+def apply_hy41_interleaved_rope(
+    x: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+) -> torch.Tensor:
+    """Apply HYV4 interleaved RoPE to `x` of shape `[B, S, H, D]` or `[B, S, D]`.
+
+    Matches `angelspec.models.draft.mtp._interleaved_to_split_rope` + `_apply_rope_split`
+    and maps back to interleaved layout so dot products match both AngelSpec split latents
+    and vLLM in-place interleaved MLA KV latents identically.
+    """
+    orig_dtype = x.dtype
+    has_head = x.ndim == 4
+    if not has_head:
+        x = x.unsqueeze(2)  # [B, S, 1, D]
+    # Permute [re0, im0, re1, im1, ...] -> [re0, re1, ..., im0, im1, ...]
+    d = x.shape[-1]
+    x_split = x.reshape(*x.shape[:-1], d // 2, 2).transpose(-2, -1).reshape(x.shape).float()
+    c = cos.float().unsqueeze(2)  # [B, S, 1, D]
+    s = sin.float().unsqueeze(2)
+    x1, x2 = x_split[..., : d // 2], x_split[..., d // 2 :]
+    rot_split = x_split * c + torch.cat((-x2, x1), dim=-1) * s
+    # Inverse permute [re_all, im_all] -> [re0, im0, re1, im1, ...]
+    rot_interleaved = (
+        rot_split.reshape(*x.shape[:-1], 2, d // 2).transpose(-2, -1).reshape(x.shape).to(orig_dtype)
+    )
+    return rot_interleaved if has_head else rot_interleaved.squeeze(2)
+
+
+class DFly21MTPFusion(nn.Module):
+    """`fuse012` MTP fusion: gates `[enorm(anchor_embed); hnorm(prev_target_hidden)]` into slots 0, 1, 2."""
+
+    def __init__(self, config: DFly21Config, dtype: torch.dtype = torch.bfloat16) -> None:
+        super().__init__()
+        H = config.hidden_size
+        self.enorm = DFlyRMSNorm(H, eps=config.rms_norm_eps, dtype=dtype)
+        self.hnorm = DFlyRMSNorm(H, eps=config.rms_norm_eps, dtype=dtype)
+        self.eh_proj = nn.Linear(2 * H, H, bias=False, dtype=dtype)
+        self.gate = nn.Parameter(torch.zeros(H, dtype=dtype))
+        self.gate1 = nn.Parameter(torch.zeros(H, dtype=dtype))
+        self.gate2 = nn.Parameter(torch.zeros(H, dtype=dtype))
+
+    def forward(self, blocks: torch.Tensor, prev_target_hidden: torch.Tensor) -> torch.Tensor:
+        # blocks: [B, block_size, H], prev_target_hidden: [B, H] (target prenorm hidden at anchor - 1)
+        anchor_emb = blocks[:, 0, :]
+        cat_in = torch.cat(
+            (self.enorm(anchor_emb), self.hnorm(prev_target_hidden.to(anchor_emb.dtype))),
+            dim=-1,
+        )
+        fused = self.eh_proj(cat_in)  # [B, H]
+        slot_gates = [torch.zeros_like(self.gate) for _ in range(blocks.shape[1])]
+        slot_gates[0] = self.gate
+        if blocks.shape[1] > 1:
+            slot_gates[1] = self.gate1
+        if blocks.shape[1] > 2:
+            slot_gates[2] = self.gate2
+        gate_stack = torch.stack(slot_gates, dim=0).to(fused.dtype)  # [block_size, H]
+        return blocks + fused.unsqueeze(1) * gate_stack.unsqueeze(0)
+
+
+class DFly21GatedMLAAttention(nn.Module):
+    """Matrix-absorbed Gated-MLA over shared target `top-2048` KV latents + causal block latents."""
+
+    def __init__(
+        self,
+        config: DFly21Config,
+        *,
+        tp_size: int = 1,
+        tp_group: Any = None,
+        dtype: torch.dtype = torch.bfloat16,
+    ) -> None:
+        super().__init__()
+        if config.num_attention_heads % tp_size != 0:
+            raise ValueError(
+                f"num_attention_heads={config.num_attention_heads} not divisible by tp_size={tp_size}"
+            )
+        self.config = config
+        self.tp_size = int(tp_size)
+        self.tp_group = tp_group
+        self.num_heads_total = int(config.num_attention_heads)
+        self.num_heads_local = self.num_attention_heads_local = self.num_heads_total // self.tp_size
+        self.q_lora_rank = int(config.q_lora_rank)
+        self.kv_lora_rank = int(config.kv_lora_rank)
+        self.qk_nope_head_dim = int(config.qk_nope_head_dim)
+        self.qk_rope_head_dim = int(config.qk_rope_head_dim)
+        self.qk_head_dim = config.qk_head_dim
+        self.v_head_dim = int(config.v_head_dim)
+        self.scaling = float(self.qk_head_dim ** -0.5)
+
+        H = config.hidden_size
+        H_loc = self.num_heads_local
+        # Replicated low-rank input projections
+        self.q_a_proj = nn.Linear(H, self.q_lora_rank, bias=False, dtype=dtype)
+        self.q_a_layernorm = DFlyRMSNorm(self.q_lora_rank, eps=config.rms_norm_eps, dtype=dtype)
+        self.kv_a_proj_with_mqa = nn.Linear(
+            H, self.kv_lora_rank + self.qk_rope_head_dim, bias=False, dtype=dtype
+        )
+        self.kv_a_layernorm = DFlyRMSNorm(self.kv_lora_rank, eps=config.rms_norm_eps, dtype=dtype)
+
+        # Head-sharded TP projections
+        self.q_b_proj = nn.Linear(self.q_lora_rank, H_loc * self.qk_head_dim, bias=False, dtype=dtype)
+        self.kv_b_proj = nn.Linear(
+            self.kv_lora_rank,
+            H_loc * (self.qk_nope_head_dim + self.v_head_dim),
+            bias=False,
+            dtype=dtype,
+        )
+        self.linear_gate = nn.Linear(H, H_loc * self.v_head_dim, bias=False, dtype=dtype)
+        self.o_proj = nn.Linear(H_loc * self.v_head_dim, H, bias=False, dtype=dtype)
+        self.learnable_sink_param = nn.Parameter(torch.zeros(H_loc, dtype=dtype))
+        self.post_proj_norm = (
+            DFlyRMSNorm(H, eps=config.rms_norm_eps, dtype=dtype)
+            if config.attn_post_proj_norm
+            else None
+        )
+
+    def muon_head_specs(self) -> dict[str, tuple[int, tuple[int, ...]]]:
+        """Declare per-head row splits so `HeadwiseMuonAdamW` never mixes attention heads or K/V."""
+        return {
+            "q_b_proj.weight": (self.qk_head_dim, (self.qk_head_dim,)),
+            "linear_gate.weight": (self.v_head_dim, (self.v_head_dim,)),
+            "kv_b_proj.weight": (
+                self.qk_nope_head_dim + self.v_head_dim,
+                (self.qk_nope_head_dim, self.v_head_dim),
+            ),
+        }
+
+    def forward(
+        self,
+        h_norm: torch.Tensor,  # [B, S, H]
+        cos_block: torch.Tensor,  # [B, S, rope_d]
+        sin_block: torch.Tensor,  # [B, S, rope_d]
+        ctx_ckv_kpe: torch.Tensor,  # [B, K_ctx, kv_r + rope_d]
+        ctx_valid_mask: torch.Tensor,  # [B, K_ctx] bool
+    ) -> torch.Tensor:
+        bsz, q_len, _ = h_norm.shape
+        H_loc = self.num_heads_local
+
+        # 1. Query LoRA projection + interleaved M-RoPE
+        q_a = self.q_a_layernorm(self.q_a_proj(h_norm))
+        q_a_par = tp_copy_to_parallel(q_a, self.tp_group, self.tp_size)
+        q = self.q_b_proj(q_a_par).view(bsz, q_len, H_loc, self.qk_head_dim)
+        q_nope, q_pe = torch.split(q, [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
+        q_pe = apply_hy41_interleaved_rope(q_pe, cos_block, sin_block)
+
+        # 2. Draft block's own KV latent + interleaved M-RoPE
+        kv_raw = self.kv_a_proj_with_mqa(h_norm)
+        blk_ckv_raw, blk_kpe_raw = torch.split(
+            kv_raw, [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1
+        )
+        blk_ckv = tp_copy_to_parallel(
+            self.kv_a_layernorm(blk_ckv_raw), self.tp_group, self.tp_size
+        )
+        blk_kpe = tp_copy_to_parallel(
+            apply_hy41_interleaved_rope(blk_kpe_raw, cos_block, sin_block),
+            self.tp_group,
+            self.tp_size,
+        )
+
+        # 3. Concatenate frozen target context latents [B, K_ctx, 576] + draft block latents [B, S, 576]
+        ctx_ckv, ctx_kpe = torch.split(
+            ctx_ckv_kpe.to(blk_ckv.dtype), [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1
+        )
+        all_ckv = torch.cat((ctx_ckv, blk_ckv), dim=1)  # [B, K_ctx + S, 512]
+        all_kpe = torch.cat((ctx_kpe, blk_kpe), dim=1)  # [B, K_ctx + S, 64]
+
+        # 4. Matrix-absorbed MLA attention (never decompresses [B, K_ctx + S, H_loc, 448]!)
+        kv_b_w = self.kv_b_proj.weight.view(
+            H_loc, self.qk_nope_head_dim + self.v_head_dim, self.kv_lora_rank
+        )
+        w_uk, w_uv = torch.split(kv_b_w, [self.qk_nope_head_dim, self.v_head_dim], dim=1)
+        q_absorbed = torch.einsum("bshd,hdk->bshk", q_nope, w_uk)  # [B, S, H_loc, 512]
+
+        scores_f32 = (
+            torch.einsum("bshk,btk->bhst", q_absorbed.float(), all_ckv.float())
+            + torch.einsum("bshr,btr->bhst", q_pe.float(), all_kpe.float())
+        ) * self.scaling
+
+        # Build [B, 1, S, K_ctx + S] keep mask: valid target top-2048 keys + intra-block causal triangle
+        k_ctx = ctx_valid_mask.shape[1]
+        ctx_keep = ctx_valid_mask[:, None, None, :].expand(bsz, 1, q_len, k_ctx)
+        blk_keep = torch.tril(
+            torch.ones((q_len, q_len), dtype=torch.bool, device=h_norm.device)
+        ).view(1, 1, q_len, q_len).expand(bsz, 1, q_len, q_len)
+        keep_mask = torch.cat((ctx_keep, blk_keep), dim=-1)
+        neg_inf = -1.0e30
+        scores_f32 = scores_f32.masked_fill(~keep_mask, neg_inf)
+
+        # Learnable per-head sink in denominator: total = logaddexp(lse, sink)
+        lse = torch.logsumexp(scores_f32, dim=-1, keepdim=True)
+        sink = self.learnable_sink_param.float().view(1, H_loc, 1, 1)
+        denom = torch.logaddexp(lse, sink)
+        probs = torch.exp(scores_f32 - denom).to(all_ckv.dtype)
+
+        attn_latent = torch.einsum("bhst,btk->bshk", probs, all_ckv)  # [B, S, H_loc, 512]
+        attn_out = torch.einsum("bshk,hvk->bshv", attn_latent, w_uv)  # [B, S, H_loc, 256]
+
+        # 5. Elementwise sigmoid output gate + RowParallel o_proj + Sandwich post_proj_norm
+        h_gate_in = tp_copy_to_parallel(h_norm, self.tp_group, self.tp_size)
+        gate = torch.sigmoid(self.linear_gate(h_gate_in)).view(bsz, q_len, H_loc, self.v_head_dim)
+        gated = (attn_out * gate).reshape(bsz, q_len, H_loc * self.v_head_dim)
+        o_partial = self.o_proj(gated)
+        o_out = tp_reduce_from_parallel(o_partial, self.tp_group, self.tp_size)
+        if self.post_proj_norm is not None:
+            o_out = self.post_proj_norm(o_out)
+        return o_out
+
+
+class DFly21DenseMLP(nn.Module):
+    def __init__(
+        self,
+        hidden_size: int,
+        intermediate_size: int,
+        *,
+        tp_size: int = 1,
+        tp_group: Any = None,
+        dtype: torch.dtype = torch.bfloat16,
+    ) -> None:
+        super().__init__()
+        if intermediate_size % tp_size != 0:
+            raise ValueError(
+                f"intermediate_size={intermediate_size} not divisible by tp_size={tp_size}"
+            )
+        self.tp_size = int(tp_size)
+        self.tp_group = tp_group
+        i_loc = intermediate_size // self.tp_size
+        self.gate_proj = nn.Linear(hidden_size, i_loc, bias=False, dtype=dtype)
+        self.up_proj = nn.Linear(hidden_size, i_loc, bias=False, dtype=dtype)
+        self.down_proj = nn.Linear(i_loc, hidden_size, bias=False, dtype=dtype)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x_par = tp_copy_to_parallel(x, self.tp_group, self.tp_size)
+        act = F.silu(self.gate_proj(x_par)) * self.up_proj(x_par)
+        out_partial = self.down_proj(act)
+        return tp_reduce_from_parallel(out_partial, self.tp_group, self.tp_size)
+
+
+class DFly21DecoderLayer(nn.Module):
+    def __init__(
+        self,
+        config: DFly21Config,
+        *,
+        tp_size: int = 1,
+        tp_group: Any = None,
+        dtype: torch.dtype = torch.bfloat16,
+    ) -> None:
+        super().__init__()
+        self.input_layernorm = DFlyRMSNorm(config.hidden_size, eps=config.rms_norm_eps, dtype=dtype)
+        self.self_attn = DFly21GatedMLAAttention(
+            config, tp_size=tp_size, tp_group=tp_group, dtype=dtype
+        )
+        self.post_attention_layernorm = DFlyRMSNorm(
+            config.hidden_size, eps=config.rms_norm_eps, dtype=dtype
+        )
+        self.mlp = DFly21DenseMLP(
+            config.hidden_size,
+            config.intermediate_size,
+            tp_size=tp_size,
+            tp_group=tp_group,
+            dtype=dtype,
+        )
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        cos_block: torch.Tensor,
+        sin_block: torch.Tensor,
+        ctx_ckv_kpe: torch.Tensor,
+        ctx_valid_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        h_attn = self.self_attn(
+            self.input_layernorm(hidden_states),
+            cos_block,
+            sin_block,
+            ctx_ckv_kpe,
+            ctx_valid_mask,
+        )
+        hidden_states = hidden_states + h_attn
+        hidden_states = hidden_states + self.mlp(self.post_attention_layernorm(hidden_states))
+        return hidden_states
+
+
+class DFly21LogitCorrection(nn.Module):
+    """Low-rank (`rank=128`) predecessor-token-conditioned logit residual with 7-slot scale."""
+
+    def __init__(
+        self,
+        config: DFly21Config,
+        *,
+        tp_size: int = 1,
+        tp_group: Any = None,
+        dtype: torch.dtype = torch.bfloat16,
+    ) -> None:
+        super().__init__()
+        H = config.hidden_size
+        lc_i = config.logit_correction_intermediate_size
+        lc_r = config.logit_correction_rank
+        if lc_i % tp_size != 0 or config.vocab_size % tp_size != 0:
+            raise ValueError(
+                f"lc_intermediate={lc_i} and vocab_size={config.vocab_size} must divide tp_size={tp_size}"
+            )
+        self.tp_size = int(tp_size)
+        self.tp_group = tp_group
+        self.rank = lc_r
+        self.num_slots = int(config.logit_correction_num_slots)
+        i_loc = lc_i // self.tp_size
+        v_loc = config.vocab_size // self.tp_size
+
+        self.hidden_norm = DFlyRMSNorm(H, eps=config.rms_norm_eps, dtype=dtype)
+        self.embed_norm = DFlyRMSNorm(H, eps=config.rms_norm_eps, dtype=dtype)
+        self.gate_proj = nn.Linear(2 * H, i_loc, bias=False, dtype=dtype)
+        self.up_proj = nn.Linear(2 * H, i_loc, bias=False, dtype=dtype)
+        self.down_proj = nn.Linear(i_loc, lc_r, bias=False, dtype=dtype)
+        self.out_proj = nn.Linear(lc_r, v_loc, bias=False, dtype=dtype)
+        self.slot_scale = nn.Parameter(torch.ones(self.num_slots, dtype=dtype))
+
+    def forward_low(self, step_hidden: torch.Tensor, prev_embed: torch.Tensor) -> torch.Tensor:
+        # step_hidden, prev_embed: [B, D_slots, H] -> returns scaled lc_low [B, D_slots, rank]
+        comb = torch.cat(
+            (self.hidden_norm(step_hidden), self.embed_norm(prev_embed.to(step_hidden.dtype))),
+            dim=-1,
+        )
+        comb_par = tp_copy_to_parallel(comb, self.tp_group, self.tp_size)
+        mid = F.silu(self.gate_proj(comb_par)) * self.up_proj(comb_par)
+        low = tp_reduce_from_parallel(self.down_proj(mid), self.tp_group, self.tp_size)
+        slots = step_hidden.shape[1]
+        scale = self.slot_scale[:slots].to(low.dtype).view(1, slots, 1)
+        return low * scale
+
+    def project_vocab_local(self, lc_low: torch.Tensor) -> torch.Tensor:
+        low_par = tp_copy_to_parallel(lc_low, self.tp_group, self.tp_size)
+        return self.out_proj(low_par)
+
+
+class DFly21ConfidenceHead(nn.Module):
+    def __init__(self, input_dim: int, dtype: torch.dtype = torch.bfloat16) -> None:
+        super().__init__()
+        self.proj = nn.Linear(input_dim, 1, bias=True, dtype=dtype)
+
+    def forward(self, features: torch.Tensor) -> torch.Tensor:
+        return self.proj(features).squeeze(-1)
+
+
+class TrainableDFly21Model(nn.Module):
+    """Complete 91-parameter differentiable `DFly2.1` drafter with frozen target embed & LM head."""
+
+    def __init__(
+        self,
+        config: DFly21Config,
+        *,
+        tp_rank: int = 0,
+        tp_size: int = 1,
+        tp_group: Any = None,
+        dtype: torch.dtype = torch.bfloat16,
+        gradient_checkpointing: bool = True,
+        own_frozen_embeddings: bool = True,
+    ) -> None:
+        super().__init__()
+        if config.vocab_size % tp_size != 0:
+            raise ValueError(f"vocab_size={config.vocab_size} must divide tp_size={tp_size}")
+        self.config = config
+        self.tp_rank = int(tp_rank)
+        self.tp_size = int(tp_size)
+        self.tp_group = tp_group
+        self.vocab_per_rank = config.vocab_size // self.tp_size
+        self.vocab_start = self.tp_rank * self.vocab_per_rank
+        self.vocab_end = self.vocab_start + self.vocab_per_rank
+        self.gradient_checkpointing = bool(gradient_checkpointing)
+
+        self.rotary_emb = Hy41MRotaryEmbedding(
+            config.qk_rope_head_dim,
+            rope_theta=config.rope_theta,
+            mrope_section=config.mrope_section,
+            interleaved=config.mrope_interleaved,
+        )
+        self.mtp_fusion = DFly21MTPFusion(config, dtype=dtype)
+        self.layers = nn.ModuleList(
+            [
+                DFly21DecoderLayer(config, tp_size=tp_size, tp_group=tp_group, dtype=dtype)
+                for _ in range(config.num_hidden_layers)
+            ]
+        )
+        self.final_norm = DFlyRMSNorm(config.hidden_size, eps=config.rms_norm_eps, dtype=dtype)
+        self.logit_correction = DFly21LogitCorrection(
+            config, tp_size=tp_size, tp_group=tp_group, dtype=dtype
+        )
+        self.confidence_head = DFly21ConfidenceHead(config.confidence_input_dim, dtype=dtype)
+
+        # Frozen target embed_tokens (full [V, H] or externally bound callback) & local lm_head shard [V_loc, H]
+        self._external_embed_fn: Any = None
+        if own_frozen_embeddings:
+            self.register_buffer(
+                "frozen_embed_weight",
+                torch.zeros((config.vocab_size, config.hidden_size), dtype=dtype),
+                persistent=False,
+            )
+            self.register_buffer(
+                "frozen_lm_head_local",
+                torch.zeros((self.vocab_per_rank, config.hidden_size), dtype=dtype),
+                persistent=False,
+            )
+        else:
+            self.frozen_embed_weight = None
+            self.frozen_lm_head_local = None
+
+    def bind_frozen_target_heads(
+        self,
+        *,
+        embed_fn: Any = None,
+        embed_weight: torch.Tensor | None = None,
+        lm_head_local_weight: torch.Tensor,
+    ) -> None:
+        self._external_embed_fn = embed_fn
+        if embed_weight is not None:
+            self.register_buffer("frozen_embed_weight", embed_weight.detach(), persistent=False)
+        self.register_buffer("frozen_lm_head_local", lm_head_local_weight.detach(), persistent=False)
+
+    @torch.no_grad()
+    def embed_tokens(self, token_ids: torch.Tensor) -> torch.Tensor:
+        if self._external_embed_fn is not None:
+            return self._external_embed_fn(token_ids)
+        assert self.frozen_embed_weight is not None
+        return F.embedding(token_ids, self.frozen_embed_weight)
+
+    def configure_stage(self, stage: int) -> tuple[int, int]:
+        """Stage 1 = heads/fusion only (~65M); Stage 2 = full 5L + heads (~0.85B)."""
+        if stage not in (1, 2):
+            raise ValueError(f"stage must be 1 or 2, got {stage}")
+        train_trunk = stage == 2
+        for p in self.layers.parameters():
+            p.requires_grad = train_trunk
+        for mod in (self.mtp_fusion, self.final_norm, self.logit_correction, self.confidence_head):
+            for p in mod.parameters():
+                p.requires_grad = True
+        trainable = sum(p.numel() for p in self.parameters() if p.requires_grad)
+        total = sum(p.numel() for p in self.parameters())
+        return trainable, total
+
+    def tp_shard_axis_map(self) -> dict[str, int]:
+        """Map trainable parameter names to their global TP concat dim (0 or 1) if sharded."""
+        if self.tp_size <= 1:
+            return {}
+        axes: dict[str, int] = {}
+        for l_idx in range(self.config.num_hidden_layers):
+            p = f"layers.{l_idx}."
+            axes[p + "self_attn.q_b_proj.weight"] = 0
+            axes[p + "self_attn.kv_b_proj.weight"] = 0
+            axes[p + "self_attn.linear_gate.weight"] = 0
+            axes[p + "self_attn.learnable_sink_param"] = 0
+            axes[p + "self_attn.o_proj.weight"] = 1
+            axes[p + "mlp.gate_proj.weight"] = 0
+            axes[p + "mlp.up_proj.weight"] = 0
+            axes[p + "mlp.down_proj.weight"] = 1
+        axes["logit_correction.gate_proj.weight"] = 0
+        axes["logit_correction.up_proj.weight"] = 0
+        axes["logit_correction.down_proj.weight"] = 1
+        axes["logit_correction.out_proj.weight"] = 0
+        return axes
+
+    def forward_blocks(
+        self,
+        anchor_tokens: torch.Tensor,  # [B] int64 (x_{a_i})
+        anchor_positions: torch.Tensor,  # [B] int64 (a_i)
+        prev_target_hidden: torch.Tensor,  # [B, H] target prenorm hidden at a_i - 1
+        teacher_previous_ids: torch.Tensor,  # [B, 7] int64 ([x_{a_i}, ..., x_{a_i + 6}])
+        layer_ctx_ckv_kpe: list[torch.Tensor],  # 5 x [B, K_ctx, 576]
+        layer_ctx_valid: list[torch.Tensor],  # 5 x [B, K_ctx] bool
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Returns `(student_logits_local [B, 7, V_loc], conf_logits [B, 7], step_hidden [B, 7, H])`."""
+        assert self.frozen_lm_head_local is not None, "Call bind_frozen_target_heads first"
+        bsz = int(anchor_tokens.shape[0])
+        bw = self.config.block_size
+        num_slots = self.config.logit_correction_num_slots
+        dev = anchor_tokens.device
+
+        # Construct block input tokens: [x_{a_i}, mask, mask, ..., mask] of width 8
+        mask_cols = torch.full(
+            (bsz, bw - 1), self.config.mask_token_id, dtype=anchor_tokens.dtype, device=dev
+        )
+        block_ids = torch.cat((anchor_tokens.unsqueeze(1), mask_cols), dim=1)  # [B, 8]
+        offsets = torch.arange(bw, device=dev, dtype=anchor_positions.dtype).unsqueeze(0)
+        block_pos = anchor_positions.unsqueeze(1) + offsets  # [B, 8]
+
+        with torch.no_grad():
+            raw_embeds = self.embed_tokens(block_ids)  # [B, 8, H]
+            prev_embeds = self.embed_tokens(teacher_previous_ids)  # [B, 7, H]
+
+        cos_blk, sin_blk = self.rotary_emb(block_pos, dev)
+        hidden = self.mtp_fusion(raw_embeds, prev_target_hidden)
+
+        for l_idx, layer in enumerate(self.layers):
+            ctx_kv = layer_ctx_ckv_kpe[l_idx]
+            ctx_m = layer_ctx_valid[l_idx]
+            if self.gradient_checkpointing and torch.is_grad_enabled() and hidden.requires_grad:
+                hidden = checkpoint(
+                    layer,
+                    hidden,
+                    cos_blk,
+                    sin_blk,
+                    ctx_kv,
+                    ctx_m,
+                    use_reentrant=False,
+                )
+            else:
+                hidden = layer(hidden, cos_blk, sin_blk, ctx_kv, ctx_m)
+
+        slot_offset = 0 if self.config.sample_from_anchor else 1
+        step_hidden = self.final_norm(hidden[:, slot_offset : slot_offset + num_slots, :])  # [B, 7, H]
+
+        # Base shared-head local logits + predecessor-conditioned LogitCorrection local delta
+        step_h_par = tp_copy_to_parallel(step_hidden, self.tp_group, self.tp_size)
+        base_logits_local = F.linear(step_h_par, self.frozen_lm_head_local)
+        lc_low = self.logit_correction.forward_low(step_hidden, prev_embeds)  # [B, 7, 128]
+        lc_delta_local = self.logit_correction.project_vocab_local(lc_low)
+        student_logits_local = base_logits_local + lc_delta_local
+
+        # Detached features into confidence_head so BCE calibrates acceptance without perturbing trunk
+        if self.config.confidence_head_with_lc:
+            conf_in = torch.cat((step_hidden.detach(), lc_low.detach()), dim=-1)
+        else:
+            conf_in = step_hidden.detach()
+        conf_logits = self.confidence_head(conf_in)  # [B, 7]
+        return student_logits_local, conf_logits, step_hidden
+
+
+# -----------------------------------------------------------------------------
+# 4. Head-Wise `MuonAdamW` Optimizer (`AngelSpec` + `pierrelouisdelx` Recipe)
+# -----------------------------------------------------------------------------
+
+
+def adjust_lr_for_muon(lr: float, matrix_shape: tuple[int, int], matched_adamw_rms: float = 0.2) -> float:
+    a_dim, b_dim = int(matrix_shape[0]), int(matrix_shape[1])
+    return float(lr) * math.sqrt(max(a_dim, b_dim)) * float(matched_adamw_rms)
+
+
+def zeropower_via_newtonschulz5(
+    grad: torch.Tensor,
+    steps: int = 5,
+    work_dtype: torch.dtype = torch.bfloat16,
+) -> torch.Tensor:
+    """5-step quintic Newton-Schulz orthogonalization over leading batch dims `[..., M, N]`."""
+    if grad.ndim < 2:
+        raise ValueError(f"Newton-Schulz requires >=2-D tensor, got {tuple(grad.shape)}")
+    a, b, c = (3.4445, -4.7750, 2.0315)
+    x = grad.to(work_dtype)
+    transpose = x.size(-2) > x.size(-1)
+    if transpose:
+        x = x.mT
+    denom = x.float().norm(dim=(-2, -1), keepdim=True).clamp_min(1e-7).to(work_dtype)
+    x = x / denom
+    for _ in range(steps):
+        gram = x @ x.mT
+        poly = b * gram + c * (gram @ gram)
+        x = a * x + poly @ x
+    if transpose:
+        x = x.mT
+    return x
+
+
+def is_dfly21_muon_param(name: str, param: torch.Tensor) -> bool:
+    """Exclude 1-D norms/gates/scales, vocab readouts (`out_proj`), and `confidence_head`."""
+    if param.ndim != 2:
+        return False
+    low = name.lower()
+    for excluded in (
+        "embed_tokens",
+        "lm_head",
+        "logit_correction.out_proj",
+        "confidence_head",
+    ):
+        if excluded in low:
+            return False
+    return True
+
+
+class HeadwiseMuonAdamW:
+    """FP32-master hybrid optimizer combining Head-Wise Newton-Schulz Muon and AdamW."""
+
+    def __init__(
+        self,
+        model: TrainableDFly21Model,
+        *,
+        lr: float = 1.0e-5,
+        min_lr: float = 1.0e-6,
+        total_steps: int = 1000,
+        warmup_ratio: float = 0.03,
+        optimizer_type: str = "muon",
+        adamw_weight_decay: float = 0.0,
+        muon_weight_decay: float = 0.01,
+        max_grad_norm: float = 0.5,
+        betas: tuple[float, float] = (0.9, 0.999),
+        muon_momentum: float = 0.95,
+        muon_nesterov: bool = True,
+        muon_ns_steps: int = 5,
+        muon_matched_adamw_rms: float = 0.2,
+    ) -> None:
+        self.model = model
+        self.optimizer_type = optimizer_type.lower()
+        if self.optimizer_type not in ("muon", "adamw"):
+            raise ValueError(f"Unsupported optimizer_type={optimizer_type!r}")
+        self.base_lr = float(lr)
+        self.min_lr = float(min_lr)
+        self.total_steps = max(1, int(total_steps))
+        self.warmup_steps = max(0, int(round(warmup_ratio * self.total_steps)))
+        self.max_grad_norm = float(max_grad_norm)
+        self.muon_weight_decay = float(muon_weight_decay)
+        self.muon_momentum = float(muon_momentum)
+        self.muon_nesterov = bool(muon_nesterov)
+        self.muon_ns_steps = int(muon_ns_steps)
+        self.muon_matched_adamw_rms = float(muon_matched_adamw_rms)
+        self.step_count = 0
+
+        named = [(n, p) for n, p in model.named_parameters() if p.requires_grad]
+        if not named:
+            raise ValueError("Model has 0 trainable parameters")
+        self.param_names = [n for n, _ in named]
+        self.model_params = [p for _, p in named]
+        self.fp32_params = [p.detach().clone().to(torch.float32) for p in self.model_params]
+        for mp in self.fp32_params:
+            mp.requires_grad = True
+
+        self.tp_shard_axes = model.tp_shard_axis_map()
+        self.head_specs: dict[str, tuple[int, tuple[int, ...]]] = {}
+        for prefix, mod in model.named_modules():
+            fn = getattr(mod, "muon_head_specs", None)
+            if callable(fn):
+                for rel_name, spec in fn().items():
+                    full_name = f"{prefix}.{rel_name}" if prefix else rel_name
+                    if full_name in self.param_names:
+                        self.head_specs[full_name] = spec
+
+        if self.optimizer_type == "muon":
+            self.muon_indices = [
+                i
+                for i, (n, mp) in enumerate(zip(self.param_names, self.fp32_params))
+                if is_dfly21_muon_param(n, mp)
+            ]
+        else:
+            self.muon_indices = []
+        muon_set = set(self.muon_indices)
+        self.adamw_indices = [i for i in range(len(self.fp32_params)) if i not in muon_set]
+        self.muon_bufs = {i: torch.zeros_like(self.fp32_params[i]) for i in self.muon_indices}
+
+        adamw_params = [self.fp32_params[i] for i in self.adamw_indices]
+        self.adamw = (
+            torch.optim.AdamW(
+                adamw_params,
+                lr=self.base_lr,
+                betas=betas,
+                weight_decay=adamw_weight_decay,
+            )
+            if adamw_params
+            else None
+        )
+        self._apply_scheduled_lr()
+
+    def current_lr(self) -> float:
+        s = self.step_count
+        if self.warmup_steps > 0 and s < self.warmup_steps:
+            return self.base_lr * float(s + 1) / float(self.warmup_steps)
+        denom = max(1, self.total_steps - self.warmup_steps)
+        prog = min(1.0, max(0.0, float(s - self.warmup_steps) / float(denom)))
+        cosine = 0.5 * (1.0 + math.cos(math.pi * prog))
+        return self.min_lr + (self.base_lr - self.min_lr) * cosine
+
+    def _apply_scheduled_lr(self) -> float:
+        lr = self.current_lr()
+        if self.adamw is not None:
+            for g in self.adamw.param_groups:
+                g["lr"] = lr
+        return lr
+
+    def zero_grad(self) -> None:
+        if self.adamw is not None:
+            self.adamw.zero_grad(set_to_none=True)
+        for p in self.model_params:
+            p.grad = None
+        for mp in self.fp32_params:
+            mp.grad = None
+
+    def _compute_global_grad_norm(self) -> float:
+        tp_size = self.model.tp_size
+        tp_group = self.model.tp_group
+        rep_sq = torch.zeros((), dtype=torch.float64, device=self.fp32_params[0].device)
+        sh_sq = torch.zeros((), dtype=torch.float64, device=self.fp32_params[0].device)
+        for name, mp in zip(self.param_names, self.fp32_params):
+            if mp.grad is None:
+                continue
+            sq = mp.grad.double().pow(2).sum()
+            if name in self.tp_shard_axes:
+                sh_sq = sh_sq + sq
+            else:
+                rep_sq = rep_sq + sq
+        if tp_size > 1:
+            dist.all_reduce(sh_sq, op=dist.ReduceOp.SUM, group=tp_group)
+        total_norm = torch.sqrt(rep_sq + sh_sq).item()
+        if self.max_grad_norm > 0.0 and total_norm > self.max_grad_norm:
+            clip_coef = self.max_grad_norm / (total_norm + 1e-12)
+            for mp in self.fp32_params:
+                if mp.grad is not None:
+                    mp.grad.mul_(clip_coef)
+        return float(total_norm)
+
+    @torch.no_grad()
+    def _orthogonalize_matrix(self, name: str, update: torch.Tensor, lr: float) -> None:
+        """Apply head-wise or TP-gathered 2-D Newton-Schulz update in-place onto `mp`."""
+        idx = self.param_names.index(name)
+        mp = self.fp32_params[idx]
+        tp_size = self.model.tp_size
+        tp_rank = self.model.tp_rank
+        tp_group = self.model.tp_group
+
+        if name in self.head_specs:
+            # Head-sharded along dim 0: every rank owns whole attention heads -> 0 TP comm!
+            head_rows, sub_splits = self.head_specs[name]
+            n_heads_loc = update.shape[0] // head_rows
+            by_head = update.view(n_heads_loc, head_rows, update.shape[1])
+            mp_head = mp.data.view(n_heads_loc, head_rows, mp.shape[1])
+            mp.data.mul_(1.0 - lr * self.muon_weight_decay)
+            col_off = 0
+            for sub_r in sub_splits:
+                sub_upd = by_head[:, col_off : col_off + sub_r, :]  # [H_loc, sub_r, in_dim]
+                ortho = zeropower_via_newtonschulz5(sub_upd, steps=self.muon_ns_steps)
+                adj_lr = adjust_lr_for_muon(
+                    lr, (sub_r, update.shape[1]), self.muon_matched_adamw_rms
+                )
+                mp_head[:, col_off : col_off + sub_r, :].add_(
+                    ortho.to(mp.dtype), alpha=-adj_lr
+                )
+                col_off += sub_r
+            return
+
+        # Standard 2-D linear projection: AllGather full matrix if TP-sharded so NS is exact
+        shard_axis = self.tp_shard_axes.get(name)
+        if tp_size > 1 and shard_axis is not None:
+            parts = [torch.empty_like(update) for _ in range(tp_size)]
+            dist.all_gather(parts, update.contiguous(), group=tp_group)
+            full_upd = torch.cat(parts, dim=shard_axis)
+            full_ortho = zeropower_via_newtonschulz5(full_upd, steps=self.muon_ns_steps)
+            full_shape = (int(full_upd.shape[0]), int(full_upd.shape[1]))
+            local_ortho = full_ortho.chunk(tp_size, dim=shard_axis)[tp_rank]
+        else:
+            local_ortho = zeropower_via_newtonschulz5(update, steps=self.muon_ns_steps)
+            full_shape = (int(update.shape[0]), int(update.shape[1]))
+
+        adj_lr = adjust_lr_for_muon(lr, full_shape, self.muon_matched_adamw_rms)
+        mp.data.mul_(1.0 - lr * self.muon_weight_decay)
+        mp.data.add_(local_ortho.to(mp.dtype), alpha=-adj_lr)
+
+    @torch.no_grad()
+    def step(self) -> dict[str, float]:
+        lr = self._apply_scheduled_lr()
+        for p, mp in zip(self.model_params, self.fp32_params):
+            mp.grad = p.grad.detach().to(torch.float32) if p.grad is not None else None
+
+        grad_norm = self._compute_global_grad_norm()
+        if math.isfinite(grad_norm) and grad_norm > 0.0:
+            for i in self.muon_indices:
+                mp = self.fp32_params[i]
+                g = mp.grad
+                if g is None:
+                    continue
+                buf = self.muon_bufs[i]
+                buf.mul_(self.muon_momentum).add_(g)
+                upd = g.add(buf, alpha=self.muon_momentum) if self.muon_nesterov else buf
+                self._orthogonalize_matrix(self.param_names[i], upd, lr)
+            if self.adamw is not None:
+                self.adamw.step()
+
+        for p, mp in zip(self.model_params, self.fp32_params):
+            p.data.copy_(mp.data.to(p.dtype))
+            p.grad = None
+            mp.grad = None
+
+        self.step_count += 1
+        return {"grad_norm": grad_norm, "lr": lr}
+
+
+# -----------------------------------------------------------------------------
+# 5. Exact `AngelSpec` + `pierrelouisdelx` Composite Loss (`T = 0.9` Calibrated)
+# -----------------------------------------------------------------------------
+
+
+def compute_dpace_reach_worth_weights(
+    slot_survival: torch.Tensor,  # [..., D] detached survival in [0, 1]
+    dpace_alpha: float = 0.5,
+) -> torch.Tensor:
+    """AngelSpec Eq. 16-18 (`_dpace_position_weights`): `w_{i,k} = sum_{m=k}^{D-1} prod_{r=0}^m s_tilde_{i,r}`."""
+    if not 0.0 <= dpace_alpha <= 1.0:
+        raise ValueError(f"dpace_alpha must be in [0, 1], got {dpace_alpha}")
+    with torch.no_grad():
+        smoothed = (1.0 - dpace_alpha) * slot_survival.float().clamp(0.0, 1.0) + dpace_alpha
+        prefix_prod = torch.cumprod(smoothed, dim=-1)
+        weights = torch.flip(
+            torch.cumsum(torch.flip(prefix_prod, dims=[-1]), dim=-1),
+            dims=[-1],
+        )
+        return weights
+
+
+class DFly21AcceptanceLoss(nn.Module):
+    """Composite `lk_hybrid(eta=3.0)` + `reach_worth` D-PACE + `e2e_tv=0.5` + `L_conf` BCE at `T`."""
+
+    def __init__(
+        self,
+        *,
+        temperature: float = 0.9,
+        topk: int = 10000,
+        topk_tail_bucket: bool = True,
+        lk_eta: float = 3.0,
+        dpace_alpha: float = 0.5,
+        e2e_tv_weight: float = 0.5,
+        loss_blend: str = "convex",
+        e2e_warmup_steps: int = 0,
+        conf_loss_weight: float = 0.1,
+        vocab_chunk: int = 8192,
+        tp_size: int = 1,
+        tp_group: Any = None,
+    ) -> None:
+        super().__init__()
+        if temperature <= 0.0:
+            raise ValueError(f"temperature must be > 0, got {temperature}")
+        if loss_blend not in ("convex", "additive"):
+            raise ValueError(f"loss_blend must be 'convex' or 'additive', got {loss_blend!r}")
+        self.temperature = float(temperature)
+        self.topk = int(topk)
+        self.topk_tail_bucket = bool(topk_tail_bucket)
+        self.lk_eta = float(lk_eta)
+        self.dpace_alpha = float(dpace_alpha)
+        self.e2e_tv_weight = float(e2e_tv_weight)
+        self.loss_blend = loss_blend
+        self.e2e_warmup_steps = int(e2e_warmup_steps)
+        self.conf_loss_weight = float(conf_loss_weight)
+        self.vocab_chunk = int(vocab_chunk)
+        self.tp_size = int(tp_size)
+        self.tp_group = tp_group
+
+    def _effective_e2e_weight(self, step: int) -> float:
+        if self.e2e_tv_weight <= 0.0:
+            return 0.0
+        if self.e2e_warmup_steps <= 0 or step >= self.e2e_warmup_steps:
+            return self.e2e_tv_weight
+        return self.e2e_tv_weight * (float(step) / float(self.e2e_warmup_steps))
+
+    def _streaming_full_vocab_alpha(
+        self,
+        s_scaled: torch.Tensor,  # [B, D, V_loc] fp32 (grad)
+        t_scaled: torch.Tensor,  # [B, D, V_loc] fp32 (no grad)
+        s_lse: torch.Tensor,  # [B, D, 1] fp32 (grad)
+        t_lse: torch.Tensor,  # [B, D, 1] fp32 (no grad)
+    ) -> torch.Tensor:
+        """Exact `alpha_full = sum_{v=1}^V min(P_T(v), Q_T(v))` streamed in chunks & TP-reduced."""
+        v_loc = int(s_scaled.shape[-1])
+        step = self.vocab_chunk if self.vocab_chunk > 0 else v_loc
+        alpha_loc = torch.zeros(s_scaled.shape[:-1], dtype=torch.float32, device=s_scaled.device)
+        for start in range(0, v_loc, step):
+            end = min(start + step, v_loc)
+            p_chunk = torch.exp(t_scaled[..., start:end] - t_lse)
+            q_chunk = torch.exp(s_scaled[..., start:end] - s_lse)
+            alpha_loc = alpha_loc + torch.minimum(p_chunk, q_chunk).sum(dim=-1)
+        return tp_reduce_from_parallel(alpha_loc, self.tp_group, self.tp_size)
+
+    def _topk_lk_hybrid_per_slot(
+        self,
+        s_scaled: torch.Tensor,  # [B, D, V_loc] fp32 (grad)
+        t_scaled: torch.Tensor,  # [B, D, V_loc] fp32 (no grad)
+        s_lse: torch.Tensor,  # [B, D, 1] fp32 (grad)
+        t_lse: torch.Tensor,  # [B, D, 1] fp32 (no grad)
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Per-slot `lk_hybrid(eta)` + Top-K TV distance with exact tail-mass bucket across TP."""
+        bsz, d_slots, v_loc = s_scaled.shape
+        total_v = v_loc * self.tp_size
+        use_topk = 0 < self.topk < total_v
+        eps = 1e-12
+
+        if not use_topk or not self.topk_tail_bucket and self.tp_size > 1 and not use_topk:
+            # Exact full-vocab streaming KL + TV across TP shards
+            step = self.vocab_chunk if self.vocab_chunk > 0 else v_loc
+            kl_loc = torch.zeros((bsz, d_slots), dtype=torch.float32, device=s_scaled.device)
+            tv_loc = torch.zeros((bsz, d_slots), dtype=torch.float32, device=s_scaled.device)
+            for start in range(0, v_loc, step):
+                end = min(start + step, v_loc)
+                t_logp = t_scaled[..., start:end] - t_lse
+                s_logp = s_scaled[..., start:end] - s_lse
+                p = torch.exp(t_logp)
+                q = torch.exp(s_logp)
+                kl_loc = kl_loc + (p * (t_logp - s_logp)).sum(dim=-1)
+                tv_loc = tv_loc + 0.5 * (p - q).abs().sum(dim=-1)
+            kl = tp_reduce_from_parallel(kl_loc, self.tp_group, self.tp_size)
+            tv = tp_reduce_from_parallel(tv_loc, self.tp_group, self.tp_size)
+            alpha = (1.0 - tv).detach().clamp(0.0, 1.0)
+            lam = torch.exp(-self.lk_eta * alpha)
+            return lam * kl + (1.0 - lam) * tv, tv
+
+        if self.tp_size == 1:
+            topk_idx = t_scaled.topk(self.topk, dim=-1).indices  # [B, D, K]
+            t_sub = t_scaled.gather(-1, topk_idx)
+            s_sub = s_scaled.gather(-1, topk_idx)
+            if not self.topk_tail_bucket:
+                # AngelSpec Variant-A subspace renormalization
+                t_logp = F.log_softmax(t_sub, dim=-1)
+                s_logp = F.log_softmax(s_sub, dim=-1)
+                p = t_logp.exp()
+                q = s_logp.exp()
+                tv = 0.5 * (p - q).abs().sum(dim=-1)
+                kl = (p * (t_logp - s_logp)).sum(dim=-1)
+            else:
+                # Exact full-vocab probability on Top-K + (K+1)-th residual tail-mass bucket
+                t_logp_k = t_sub - t_lse
+                s_logp_k = s_sub - s_lse
+                p_k = torch.exp(t_logp_k)
+                q_k = torch.exp(s_logp_k)
+                p_tail = (1.0 - p_k.sum(dim=-1, keepdim=True)).clamp_min(0.0)
+                q_tail = (1.0 - q_k.sum(dim=-1, keepdim=True)).clamp_min(eps)
+                tv = 0.5 * ((p_k - q_k).abs().sum(dim=-1) + (p_tail - q_tail).abs().squeeze(-1))
+                kl_k = (p_k * (t_logp_k - s_logp_k)).sum(dim=-1)
+                kl_tail = torch.where(
+                    p_tail.squeeze(-1) > eps,
+                    p_tail.squeeze(-1) * (p_tail.clamp_min(eps).log().squeeze(-1) - q_tail.log().squeeze(-1)),
+                    torch.zeros_like(kl_k),
+                )
+                kl = kl_k + kl_tail
+            alpha = (1.0 - tv).detach().clamp(0.0, 1.0)
+            lam = torch.exp(-self.lk_eta * alpha)
+            return lam * kl + (1.0 - lam) * tv, tv
+
+        # TP >= 2 exact global Top-K mask without AllGathering [B, D, V]:
+        # Exchange only local Top-min(K, V_loc) teacher values + global IDs to determine exact K winners.
+        k_loc = min(self.topk, v_loc)
+        loc_vals, loc_idx = t_scaled.topk(k_loc, dim=-1)  # [B, D, k_loc]
+        rank = dist.get_rank(self.tp_group)
+        loc_gids = loc_idx + rank * v_loc
+        vals_parts = [torch.empty_like(loc_vals) for _ in range(self.tp_size)]
+        gids_parts = [torch.empty_like(loc_gids) for _ in range(self.tp_size)]
+        dist.all_gather(vals_parts, loc_vals.contiguous(), group=self.tp_group)
+        dist.all_gather(gids_parts, loc_gids.contiguous(), group=self.tp_group)
+        all_vals = torch.cat(vals_parts, dim=-1)
+        all_gids = torch.cat(gids_parts, dim=-1)
+        win_pos = all_vals.topk(self.topk, dim=-1).indices
+        win_gids = all_gids.gather(-1, win_pos)  # [B, D, K] exact global winner token IDs
+
+        v_lo = rank * v_loc
+        v_hi = v_lo + v_loc
+        in_shard = (win_gids >= v_lo) & (win_gids < v_hi)  # [B, D, K] bool
+        safe_local_idx = (win_gids - v_lo).clamp(0, v_loc - 1)
+        m_f = in_shard.float()
+
+        t_sel = t_scaled.gather(-1, safe_local_idx)
+        s_sel = s_scaled.gather(-1, safe_local_idx)
+
+        if not self.topk_tail_bucket:
+            # Subspace renorm across the exact global K winners
+            neg = -1.0e30
+            lse_t_sub_loc = torch.logsumexp(t_sel.masked_fill(~in_shard, neg), dim=-1, keepdim=True)
+            parts_t = [torch.empty_like(lse_t_sub_loc) for _ in range(self.tp_size)]
+            dist.all_gather(parts_t, lse_t_sub_loc.contiguous(), group=self.tp_group)
+            lse_t_sub = torch.logsumexp(torch.cat(parts_t, dim=-1), dim=-1, keepdim=True)
+
+            # Differentiable subspace logsumexp over the K winners
+            s_exp_sum = tp_reduce_from_parallel(
+                (torch.exp(s_sel - s_lse) * m_f).sum(dim=-1, keepdim=True),
+                self.tp_group,
+                self.tp_size,
+            ).clamp_min(eps)
+            lse_s_sub = s_lse + torch.log(s_exp_sum)
+
+            t_logp_k = (t_sel - lse_t_sub) * m_f
+            s_logp_k = (s_sel - lse_s_sub) * m_f
+            p_k = torch.exp(t_sel - lse_t_sub) * m_f
+            q_k = torch.exp(s_sel - lse_s_sub) * m_f
+            tv = tp_reduce_from_parallel(0.5 * (p_k - q_k).abs().sum(dim=-1), self.tp_group, self.tp_size)
+            kl = tp_reduce_from_parallel((p_k * (t_logp_k - s_logp_k)).sum(dim=-1), self.tp_group, self.tp_size)
+        else:
+            t_logp_k = (t_sel - t_lse) * m_f
+            s_logp_k = (s_sel - s_lse) * m_f
+            p_k = torch.exp(t_sel - t_lse) * m_f
+            q_k = torch.exp(s_sel - s_lse) * m_f
+
+            p_sum = tp_reduce_from_parallel(p_k.sum(dim=-1), self.tp_group, self.tp_size)
+            q_sum = tp_reduce_from_parallel(q_k.sum(dim=-1), self.tp_group, self.tp_size)
+            p_tail = (1.0 - p_sum).clamp_min(0.0)
+            q_tail = (1.0 - q_sum).clamp_min(eps)
+
+            tv_k = tp_reduce_from_parallel(0.5 * (p_k - q_k).abs().sum(dim=-1), self.tp_group, self.tp_size)
+            tv = tv_k + 0.5 * (p_tail - q_tail).abs()
+
+            kl_k = tp_reduce_from_parallel((p_k * (t_logp_k - s_logp_k)).sum(dim=-1), self.tp_group, self.tp_size)
+            kl_tail = torch.where(
+                p_tail > eps,
+                p_tail * (p_tail.clamp_min(eps).log() - q_tail.log()),
+                torch.zeros_like(kl_k),
+            )
+            kl = kl_k + kl_tail
+
+        alpha = (1.0 - tv).detach().clamp(0.0, 1.0)
+        lam = torch.exp(-self.lk_eta * alpha)
+        return lam * kl + (1.0 - lam) * tv, tv
+
+    def forward(
+        self,
+        student_logits_local: torch.Tensor,  # [B, D, V_loc]
+        teacher_logits_local: torch.Tensor,  # [B, D, V_loc] (detached)
+        conf_logits: torch.Tensor | None = None,  # [B, D]
+        valid_mask: torch.Tensor | None = None,  # [B, D] bool/float
+        step: int = 0,
+    ) -> tuple[torch.Tensor, dict[str, Any]]:
+        bsz, d_slots, _ = student_logits_local.shape
+        if valid_mask is None:
+            mask = torch.ones((bsz, d_slots), dtype=torch.float32, device=student_logits_local.device)
+        else:
+            mask = valid_mask.float()
+
+        inv_t = 1.0 / self.temperature
+        s_scaled = student_logits_local.float() * inv_t
+        with torch.no_grad():
+            t_scaled = teacher_logits_local.detach().float() * inv_t
+            t_lse = tp_vocab_logsumexp(t_scaled, self.tp_group, self.tp_size)
+
+        s_lse = tp_vocab_logsumexp(s_scaled, self.tp_group, self.tp_size)
+
+        # 1. Exact full-vocab overlap alpha_full = sum_v min(P_T(v), Q_T(v)) for e2e_tv & L_conf
+        alpha_full = self._streaming_full_vocab_alpha(s_scaled, t_scaled, s_lse, t_lse)  # [B, D]
+
+        # 2. Top-K lk_hybrid(eta=3.0) + D-PACE reach_worth weighting
+        ell_lk, tv_topk = self._topk_lk_hybrid_per_slot(s_scaled, t_scaled, s_lse, t_lse)
+        reach_w = compute_dpace_reach_worth_weights(alpha_full.detach(), self.dpace_alpha) * mask
+        lk_dpace_loss = (ell_lk * reach_w).sum() / reach_w.sum().clamp_min(1e-6)
+
+        # 3. End-to-end multi-step TV acceptance-length loss (AngelSpec Eq. 9)
+        alpha_eff = alpha_full * mask + (1.0 - mask)
+        prefix_surv = torch.cumprod(alpha_eff, dim=-1)  # [B, D]
+        valid_per_blk = mask.sum(dim=-1).clamp_min(1.0)
+        accept_len_per_blk = (prefix_surv * mask).sum(dim=-1)  # expected draft accepted tokens in [0, D]
+        e2e_per_blk = 1.0 - accept_len_per_blk / valid_per_blk
+        blk_valid = (mask.sum(dim=-1) > 0).float()
+        e2e_tv_loss = (e2e_per_blk * blk_valid).sum() / blk_valid.sum().clamp_min(1.0)
+
+        beta_e2e = self._effective_e2e_weight(step)
+        if self.loss_blend == "convex":
+            distill_loss = (1.0 - beta_e2e) * lk_dpace_loss + beta_e2e * e2e_tv_loss
+        else:
+            distill_loss = lk_dpace_loss + beta_e2e * e2e_tv_loss
+
+        # 4. Confidence head BCE calibration against detached true T=0.9 overlap acceptance alpha_full
+        conf_bce = student_logits_local.new_zeros((), dtype=torch.float32)
+        if conf_logits is not None and self.conf_loss_weight > 0.0:
+            raw_bce = F.binary_cross_entropy_with_logits(
+                conf_logits.float(),
+                alpha_full.detach().clamp(0.0, 1.0),
+                reduction="none",
+            )
+            conf_bce = (raw_bce * mask).sum() / mask.sum().clamp_min(1.0)
+
+        total_loss = distill_loss + self.conf_loss_weight * conf_bce
+
+        with torch.no_grad():
+            slot_cnt = mask.sum(dim=0).clamp_min(1.0)
+            slot_alpha = ((alpha_full.detach() * mask).sum(dim=0) / slot_cnt).tolist()
+            expected_draft_accept = (
+                (accept_len_per_blk.detach() * blk_valid).sum() / blk_valid.sum().clamp_min(1.0)
+            ).item()
+            metrics: dict[str, Any] = {
+                "loss": float(total_loss.detach().item()),
+                "lk_dpace_loss": float(lk_dpace_loss.detach().item()),
+                "e2e_tv_loss": float(e2e_tv_loss.detach().item()),
+                "conf_bce": float(conf_bce.detach().item()),
+                "mean_tv_full": float((1.0 - alpha_full.detach()).mul(mask).sum().div(mask.sum().clamp_min(1.0)).item()),
+                "mean_tv_topk": float((tv_topk.detach() * mask).sum().div(mask.sum().clamp_min(1.0)).item()),
+                "expected_draft_accept": float(expected_draft_accept),
+                "expected_tok_per_step": float(1.0 + expected_draft_accept),
+                "slot0_alpha": float(slot_alpha[0]) if slot_alpha else 0.0,
+                "slot_alphas": [round(float(x), 4) for x in slot_alpha],
+            }
+        return total_loss, metrics
+
+
+# -----------------------------------------------------------------------------
+# 6. Selective Checkpoint Loader & Consolidated `dfly21_override.safetensors` Exporter
+# -----------------------------------------------------------------------------
+
+
+def _internal_to_serving_key(internal_name: str) -> str:
+    if internal_name.startswith("layers."):
+        return "model.dfly_layers." + internal_name[len("layers.") :]
+    return "model.dfly_layers." + internal_name
+
+
+def load_dfly21_from_checkpoint(
+    model: TrainableDFly21Model,
+    checkpoint_dir: Path,
+    *,
+    load_frozen_heads: bool = True,
+    resume_override: Path | None = None,
+) -> int:
+    """Load ONLY the 91 `model.dfly_layers.*` tensors (+ optional embed/lm_head) from a checkpoint."""
+    from safetensors import safe_open
+
+    index_path = checkpoint_dir / "model.safetensors.index.json"
+    single_file = checkpoint_dir / "model.safetensors"
+    shard_to_keys: dict[Path, list[tuple[str, str]]] = defaultdict(list)
+
+    expected = model.config.expected_serving_shapes()
+    if index_path.is_file():
+        wm: dict[str, str] = json.loads(index_path.read_text(encoding="utf-8"))["weight_map"]
+        for skey in expected:
+            for candidate in (skey, "language_model." + skey):
+                if candidate in wm:
+                    shard_to_keys[checkpoint_dir / wm[candidate]].append((skey, candidate))
+                    break
+        if load_frozen_heads:
+            for logical, cands in (
+                ("__embed__", ("model.embed_tokens.weight", "language_model.model.embed_tokens.weight")),
+                ("__lm_head__", ("lm_head.weight", "language_model.lm_head.weight", "model.embed_tokens.weight")),
+            ):
+                for c in cands:
+                    if c in wm:
+                        shard_to_keys[checkpoint_dir / wm[c]].append((logical, c))
+                        break
+    elif single_file.is_file():
+        with safe_open(str(single_file), framework="pt", device="cpu") as f:
+            present = set(f.keys())
+        for skey in expected:
+            for candidate in (skey, "language_model." + skey):
+                if candidate in present:
+                    shard_to_keys[single_file].append((skey, candidate))
+                    break
+    else:
+        raise FileNotFoundError(f"No safetensors index or model.safetensors in {checkpoint_dir}")
+
+    raw_tensors: dict[str, torch.Tensor] = {}
+    for sh_path, pairs in sorted(shard_to_keys.items()):
+        with safe_open(str(sh_path), framework="pt", device="cpu") as f:
+            for logical_key, file_key in pairs:
+                raw_tensors[logical_key] = f.get_tensor(file_key)
+
+    if resume_override is not None and resume_override.is_file():
+        with safe_open(str(resume_override), framework="pt", device="cpu") as f:
+            for rk in f.keys():
+                norm_k = rk
+                if norm_k.startswith("language_model."):
+                    norm_k = norm_k[len("language_model.") :]
+                if not norm_k.startswith("model.dfly_layers."):
+                    if norm_k.startswith("dfly_layers."):
+                        norm_k = "model." + norm_k
+                    elif norm_k.startswith("layers."):
+                        norm_k = "model.dfly_layers." + norm_k[len("layers.") :]
+                    else:
+                        norm_k = "model.dfly_layers." + norm_k
+                raw_tensors[norm_k] = f.get_tensor(rk)
+
+    loaded_cnt = apply_consolidated_dict_to_trainable_dfly(model, raw_tensors)
+
+    if load_frozen_heads and "__embed__" in raw_tensors and "__lm_head__" in raw_tensors:
+        emb = raw_tensors["__embed__"].to(dtype=torch.bfloat16)
+        lm_full = raw_tensors["__lm_head__"].to(dtype=torch.bfloat16)
+        lm_loc = lm_full[model.vocab_start : model.vocab_end].contiguous()
+        dev = next(model.parameters()).device
+        model.bind_frozen_target_heads(
+            embed_weight=emb.to(dev),
+            lm_head_local_weight=lm_loc.to(dev),
+        )
+    return loaded_cnt
+
+
+@torch.no_grad()
+def apply_consolidated_dict_to_trainable_dfly(
+    model: TrainableDFly21Model,
+    consolidated: dict[str, torch.Tensor],
+) -> int:
+    """Shard and copy consolidated `model.dfly_layers.*` tensors into `TrainableDFly21Model`."""
+    axes = model.tp_shard_axis_map()
+    tp_size = model.tp_size
+    tp_rank = model.tp_rank
+    cnt = 0
+    for iname, param in model.named_parameters():
+        skey = _internal_to_serving_key(iname)
+        if skey not in consolidated:
+            continue
+        full_t = consolidated[skey]
+        if iname in axes and tp_size > 1:
+            ax = axes[iname]
+            shard_t = full_t.chunk(tp_size, dim=ax)[tp_rank].contiguous()
+        else:
+            shard_t = full_t
+        if tuple(shard_t.shape) != tuple(param.shape):
+            raise ValueError(
+                f"Shape mismatch for {skey} ({iname}): checkpoint shard {tuple(shard_t.shape)} vs model {tuple(param.shape)}"
+            )
+        param.data.copy_(shard_t.to(device=param.device, dtype=param.dtype))
+        cnt += 1
+    return cnt
+
+
+@torch.no_grad()
+def gather_consolidated_dfly21_state_dict(
+    model: TrainableDFly21Model,
+    *,
+    only_trainable: bool = False,
+    out_dtype: torch.dtype = torch.bfloat16,
+) -> dict[str, torch.Tensor]:
+    """Gather TP-sharded parameters across `tp_group` into canonical `model.dfly_layers.*` BF16 tensors."""
+    axes = model.tp_shard_axis_map()
+    expected = model.config.expected_serving_shapes()
+    tp_size = model.tp_size
+    tp_group = model.tp_group
+    consolidated: dict[str, torch.Tensor] = {}
+
+    for iname, param in model.named_parameters():
+        if only_trainable and not param.requires_grad:
+            continue
+        skey = _internal_to_serving_key(iname)
+        local_t = param.detach().to(dtype=out_dtype).contiguous()
+        if tp_size > 1 and iname in axes:
+            ax = axes[iname]
+            parts = [torch.empty_like(local_t) for _ in range(tp_size)]
+            dist.all_gather(parts, local_t, group=tp_group)
+            full_t = torch.cat(parts, dim=ax).cpu().contiguous()
+        else:
+            full_t = local_t.cpu().clone().contiguous()
+        if skey in expected and tuple(full_t.shape) != expected[skey]:
+            raise ValueError(
+                f"Export shape mismatch for {skey}: got {tuple(full_t.shape)}, expected {expected[skey]}"
+            )
+        consolidated[skey] = full_t
+    return consolidated
+
+
+def export_dfly21_sidecar_safetensors(
+    model: TrainableDFly21Model,
+    output_path: Path,
+    *,
+    only_trainable: bool = False,
+    metadata: dict[str, str] | None = None,
+) -> dict[str, torch.Tensor]:
+    """All ranks participate in TP gather; Rank 0 writes atomic `dfly21_override.safetensors`."""
+    from safetensors.torch import save_file
+
+    state = gather_consolidated_dfly21_state_dict(model, only_trainable=only_trainable)
+    is_rank0 = (not dist.is_initialized()) or dist.get_rank() == 0
+    if is_rank0:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = output_path.with_suffix(output_path.suffix + ".tmp")
+        meta = {"format": "pt", "schema": "hy41_dfly21_sidecar_v1"}
+        if metadata:
+            meta.update({str(k): str(v) for k, v in metadata.items()})
+        save_file(state, str(tmp_path), metadata=meta)
+        tmp_path.replace(output_path)
+    if dist.is_initialized():
+        dist.barrier()
+    return state
+
+
+# -----------------------------------------------------------------------------
+# 7. Anchor Sampling & Online `TP=2` vLLM / Offline-Cache Training Loops
+# -----------------------------------------------------------------------------
+
+
+def sample_response_anchors(
+    prompt_len: int,
+    total_len: int,
+    block_size: int,
+    num_anchors: int,
+    rng: random.Random,
+) -> list[int]:
+    """Sample valid response anchor positions `a in [max(1, prompt_len - 1), total_len - block_size]`."""
+    lo = max(1, int(prompt_len) - 1)
+    hi = int(total_len) - int(block_size)
+    if hi < lo:
+        return []
+    candidates = list(range(lo, hi + 1))
+    if len(candidates) <= num_anchors:
+        return candidates
+    chosen = sorted(rng.sample(candidates, num_anchors))
+    return chosen
+
+
+def build_anchor_batch_tensors(
+    *,
+    token_ids: torch.Tensor,  # [L] int64 on device
+    anchors: list[int],
+    target_prenorm: torch.Tensor,  # [L, H] bf16
+    target_postnorm: torch.Tensor,  # [L, H] bf16
+    paired_ckv_kpe: list[torch.Tensor],  # 5 x [L, 576] bf16
+    paired_topk_idx: list[torch.Tensor],  # 5 x [L, K_ctx] int32 (-1 padded)
+    num_slots: int,
+) -> dict[str, Any]:
+    dev = token_ids.device
+    a_t = torch.tensor(anchors, dtype=torch.long, device=dev)  # [Nb]
+    nb = int(a_t.numel())
+    slot_offs = torch.arange(num_slots, dtype=torch.long, device=dev).unsqueeze(0)  # [1, 7]
+    pos_grid = a_t.unsqueeze(1) + slot_offs  # [Nb, 7]
+
+    anchor_tokens = token_ids[a_t]  # [Nb]
+    prev_target_hidden = target_prenorm[a_t - 1]  # [Nb, H]
+    teacher_prev_ids = token_ids[pos_grid]  # [Nb, 7] ([x_a, ..., x_{a+6}])
+    teacher_post_h = target_postnorm[pos_grid]  # [Nb, 7, H]
+
+    layer_ctx_kv: list[torch.Tensor] = []
+    layer_ctx_valid: list[torch.Tensor] = []
+    max_pos = (a_t - 1).unsqueeze(1)  # [Nb, 1]
+    for l_kv, l_idx in zip(paired_ckv_kpe, paired_topk_idx):
+        raw_idx = l_idx[a_t - 1]  # [Nb, K_ctx]
+        valid = (raw_idx >= 0) & (raw_idx <= max_pos) & (raw_idx < l_kv.shape[0])
+        safe_idx = raw_idx.clamp(0, max(0, l_kv.shape[0] - 1)).long()
+        gathered_kv = l_kv[safe_idx]  # [Nb, K_ctx, 576]
+        layer_ctx_kv.append(gathered_kv)
+        layer_ctx_valid.append(valid)
+
+    return {
+        "num_blocks": nb,
+        "anchor_tokens": anchor_tokens,
+        "anchor_positions": a_t,
+        "prev_target_hidden": prev_target_hidden,
+        "teacher_prev_ids": teacher_prev_ids,
+        "teacher_post_h": teacher_post_h,
+        "layer_ctx_kv": layer_ctx_kv,
+        "layer_ctx_valid": layer_ctx_valid,
+    }
+
+
+class VllmTP2TargetFeatureExtractor:
+    """In-memory frozen `Hy4.1-flash-NVFP4` TP=2 target feature extractor on 2x DGX Spark."""
+
+    def __init__(
+        self,
+        model_path: str,
+        dfly_cfg: DFly21Config,
+        *,
+        max_seq_len: int = 4096,
+        kv_cache_memory_bytes: int = 4 * (1024 ** 3),
+        device: torch.device,
+    ) -> None:
+        from vllm.engine.arg_utils import EngineArgs
+        from vllm.v1.worker.gpu_worker import Worker
+
+        self.dfly_cfg = dfly_cfg
+        self.device = device
+        self.rotary = Hy41MRotaryEmbedding(
+            dfly_cfg.qk_rope_head_dim,
+            rope_theta=dfly_cfg.rope_theta,
+            mrope_section=dfly_cfg.mrope_section,
+            interleaved=dfly_cfg.mrope_interleaved,
+        )
+
+        tp_size = dist.get_world_size() if dist.is_initialized() else 1
+        rank = dist.get_rank() if dist.is_initialized() else 0
+        local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+
+        engine_args = EngineArgs(
+            model=model_path,
+            tensor_parallel_size=tp_size,
+            kv_cache_dtype="fp8_ds_mla",
+            max_model_len=max_seq_len + 128,
+            max_num_seqs=1,
+            max_num_batched_tokens=max_seq_len + 128,
+            enforce_eager=True,
+            trust_remote_code=True,
+            kv_cache_memory_bytes=kv_cache_memory_bytes,
+        )
+        vllm_config = engine_args.create_engine_config()
+        self.worker = Worker(
+            vllm_config=vllm_config,
+            local_rank=local_rank,
+            rank=rank,
+            distributed_init_method="env://",
+            is_driver_worker=(rank == 0),
+        )
+        self.worker.init_device()
+        self.worker.load_model()
+        self.worker.initialize_from_config(self.worker.determine_available_memory())
+
+        runner = self.worker.model_runner
+        root_model = runner.model
+        self.lang_model = getattr(root_model, "language_model", root_model)
+        self.inner_model = getattr(self.lang_model, "model", self.lang_model)
+
+        self._captured_prenorm: torch.Tensor | None = None
+        self._captured_postnorm: torch.Tensor | None = None
+        self._captured_attn_in: dict[int, torch.Tensor] = {}
+        self._captured_phys_topk: dict[int, torch.Tensor] = {}
+        self._hooks: list[Any] = []
+        self._install_hooks()
+
+    def _install_hooks(self) -> None:
+        norm_mod = self.inner_model.norm
+
+        def _norm_hook(_mod: Any, inputs: tuple[Any, ...], output: Any) -> None:
+            x0 = inputs[0]
+            if len(inputs) > 1 and isinstance(inputs[1], torch.Tensor):
+                self._captured_prenorm = (x0 + inputs[1]).detach()
+            else:
+                self._captured_prenorm = x0.detach()
+            post = output[0] if isinstance(output, tuple) else output
+            self._captured_postnorm = post.detach()
+
+        self._hooks.append(norm_mod.register_forward_hook(_norm_hook))
+
+        for t_layer_id in self.dfly_cfg.target_kv_layers:
+            attn_mod = self.inner_model.layers[t_layer_id].self_attn
+
+            def _make_pre(lid: int):
+                def _pre(_m: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
+                    hs = kwargs.get("hidden_states")
+                    if hs is None and len(args) >= 2:
+                        hs = args[1]
+                    elif hs is None and len(args) == 1:
+                        hs = args[0]
+                    if isinstance(hs, torch.Tensor):
+                        self._captured_attn_in[lid] = hs.detach()
+
+                return _pre
+
+            def _make_post(lid: int):
+                def _post(m: Any, _args: tuple[Any, ...], _out: Any) -> None:
+                    buf = getattr(m, "topk_indices_buffer", None)
+                    if isinstance(buf, torch.Tensor):
+                        self._captured_phys_topk[lid] = buf.detach()
+
+                return _post
+
+            self._hooks.append(attn_mod.register_forward_pre_hook(_make_pre(t_layer_id), with_kwargs=True))
+            self._hooks.append(attn_mod.register_forward_hook(_make_post(t_layer_id)))
+
+    def get_frozen_target_heads(self) -> tuple[Any, torch.Tensor]:
+        emb_mod = self.inner_model.embed_tokens
+        lm_head = self.lang_model.lm_head
+        lm_w = lm_head.weight.detach()
+        return emb_mod, lm_w
+
+    @torch.no_grad()
+    def extract_sequence_features(self, token_ids_1d: torch.Tensor) -> dict[str, Any]:
+        """Run one frozen target prefill and return BF16 paired KV latents + top-2048 indices."""
+        seq_len = int(token_ids_1d.numel())
+        positions = torch.arange(seq_len, dtype=torch.long, device=self.device)
+        self._captured_prenorm = None
+        self._captured_postnorm = None
+        self._captured_attn_in.clear()
+        self._captured_phys_topk.clear()
+
+        # Direct eager model forward (`set_forward_context` with empty prefill or runner helper)
+        from vllm.forward_context import set_forward_context
+
+        vcfg = self.worker.vllm_config
+        with set_forward_context(None, vcfg):
+            _ = self.lang_model(input_ids=token_ids_1d, positions=positions)
+
+        assert self._captured_prenorm is not None and self._captured_postnorm is not None
+        cos_seq, sin_seq = self.rotary(positions.unsqueeze(0), self.device)  # [1, L, 64]
+
+        paired_ckv_kpe: list[torch.Tensor] = []
+        paired_topk_idx: list[torch.Tensor] = []
+        k_top = self.dfly_cfg.target_index_topk
+        kv_r = self.dfly_cfg.kv_lora_rank
+        rope_d = self.dfly_cfg.qk_rope_head_dim
+
+        # Precompute dense causal fallback for positions < k_top
+        dense_idx = torch.full((seq_len, k_top), -1, dtype=torch.int32, device=self.device)
+        for pos_i in range(seq_len):
+            cnt = min(pos_i + 1, k_top)
+            start_p = pos_i + 1 - cnt
+            dense_idx[pos_i, :cnt] = torch.arange(start_p, pos_i + 1, dtype=torch.int32, device=self.device)
+
+        for lid in self.dfly_cfg.target_kv_layers:
+            attn_mod = self.inner_model.layers[lid].self_attn
+            x_in = self._captured_attn_in[lid][:seq_len]
+            if hasattr(attn_mod, "fused_qkv_a_proj"):
+                qkv_out, _ = attn_mod.fused_qkv_a_proj(x_in)
+                kv_raw = qkv_out[:, -kv_r - rope_d :]
+            else:
+                kv_raw, _ = attn_mod.kv_a_proj_with_mqa(x_in)
+            ckv = attn_mod.kv_a_layernorm(kv_raw[:, :kv_r].contiguous())
+            kpe = apply_hy41_interleaved_rope(
+                kv_raw[:, kv_r:].unsqueeze(0), cos_seq, sin_seq
+            ).squeeze(0)
+            paired_ckv_kpe.append(torch.cat((ckv, kpe), dim=-1).to(torch.bfloat16).detach())
+
+            # Use indexer scores if available when seq_len > k_top, else exact causal dense_idx
+            idx_buf = self._captured_phys_topk.get(lid)
+            if (
+                seq_len > k_top
+                and isinstance(idx_buf, torch.Tensor)
+                and idx_buf.shape[0] >= seq_len
+                and int((idx_buf[:seq_len] >= 0).sum().item()) > 0
+                and int(idx_buf[:seq_len].max().item()) < seq_len
+            ):
+                paired_topk_idx.append(idx_buf[:seq_len, :k_top].to(torch.int32).clone())
+            else:
+                paired_topk_idx.append(dense_idx.clone())
+
+        return {
+            "target_prenorm": self._captured_prenorm[:seq_len].to(torch.bfloat16).clone(),
+            "target_postnorm": self._captured_postnorm[:seq_len].to(torch.bfloat16).clone(),
+            "paired_ckv_kpe": paired_ckv_kpe,
+            "paired_topk_idx": paired_topk_idx,
+        }
+
+
+def load_rollouts_jsonl(path: Path, max_seq_len: int) -> list[dict[str, Any]]:
+    records: list[dict[str, Any]] = []
+    with path.open("r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            obj = json.loads(line)
+            ids = obj.get("token_ids")
+            if not isinstance(ids, list) or len(ids) < 16:
+                continue
+            clipped = [int(x) for x in ids[:max_seq_len]]
+            p_len = min(int(obj.get("prompt_len", 1)), max(1, len(clipped) - 10))
+            if len(clipped) - p_len < 9:
+                continue
+            records.append(
+                {
+                    "prompt_id": str(obj.get("prompt_id", f"row_{len(records)}")),
+                    "domain": str(obj.get("domain", "general")),
+                    "thinking_mode": str(obj.get("thinking_mode", "high")),
+                    "prompt_len": p_len,
+                    "token_ids": clipped,
+                }
+            )
+    return records
+
+
+def train_step_on_sequence_features(
+    model: TrainableDFly21Model,
+    loss_fn: DFly21AcceptanceLoss,
+    batch_pack: dict[str, Any],
+    *,
+    anchor_chunk: int,
+    grad_accum_scale: float,
+    global_step: int,
+) -> dict[str, float]:
+    """Chunked forward+backward across `Nb` anchor blocks to bound peak activation memory."""
+    assert model.frozen_lm_head_local is not None
+    nb = int(batch_pack["num_blocks"])
+    chunk = max(1, min(int(anchor_chunk), nb))
+
+    weighted_metrics: dict[str, float] = defaultdict(float)
+    total_w = 0.0
+    last_slot_alphas: list[float] = []
+
+    for start in range(0, nb, chunk):
+        end = min(start + chunk, nb)
+        w = float(end - start) / float(nb)
+        sl = slice(start, end)
+        with torch.no_grad():
+            teacher_logits_local = F.linear(
+                batch_pack["teacher_post_h"][sl], model.frozen_lm_head_local
+            )
+        student_logits_local, conf_logits, _ = model.forward_blocks(
+            anchor_tokens=batch_pack["anchor_tokens"][sl],
+            anchor_positions=batch_pack["anchor_positions"][sl],
+            prev_target_hidden=batch_pack["prev_target_hidden"][sl],
+            teacher_previous_ids=batch_pack["teacher_prev_ids"][sl],
+            layer_ctx_ckv_kpe=[x[sl] for x in batch_pack["layer_ctx_kv"]],
+            layer_ctx_valid=[x[sl] for x in batch_pack["layer_ctx_valid"]],
+        )
+        loss, m = loss_fn(
+            student_logits_local,
+            teacher_logits_local,
+            conf_logits=conf_logits,
+            step=global_step,
+        )
+        (loss * (w * grad_accum_scale)).backward()
+        for k, v in m.items():
+            if isinstance(v, (int, float)):
+                weighted_metrics[k] += float(v) * float(end - start)
+        last_slot_alphas = m["slot_alphas"]
+        total_w += float(end - start)
+
+    out = {k: v / max(1.0, total_w) for k, v in weighted_metrics.items()}
+    out["num_blocks"] = float(nb)
+    if last_slot_alphas:
+        out["slot0_alpha"] = float(last_slot_alphas[0])
+    return out
+
+
+def run_training_cli(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument(
+        "--mode",
+        choices=("online-vllm", "extract-cache", "train-cache", "synthetic-smoke"),
+        default="online-vllm",
+    )
+    ap.add_argument("--model", type=Path, default=Path("/models/hy41"))
+    ap.add_argument("--rollouts", type=Path, default=None, help="Rollouts JSONL from tools/rollout_dfly21_corpus.py")
+    ap.add_argument("--cache-dir", type=Path, default=None, help="Feature cache directory for extract-cache / train-cache")
+    ap.add_argument("--resume-override", type=Path, default=None, help="Optional existing dfly21_override.safetensors to resume from")
+    ap.add_argument("--output", type=Path, required=True, help="Output consolidated BF16 sidecar (.safetensors)")
+    ap.add_argument("--stage", type=int, choices=(1, 2), default=2, help="1=heads only (~65M), 2=full 5L+heads (~0.85B)")
+    ap.add_argument("--optimizer", choices=("muon", "adamw"), default="muon")
+    ap.add_argument("--lr", type=float, default=1.0e-5)
+    ap.add_argument("--min-lr", type=float, default=1.0e-6)
+    ap.add_argument("--warmup-ratio", type=float, default=0.03)
+    ap.add_argument("--muon-weight-decay", type=float, default=0.01)
+    ap.add_argument("--adamw-weight-decay", type=float, default=0.0)
+    ap.add_argument("--max-grad-norm", type=float, default=0.5)
+    ap.add_argument("--epochs", type=int, default=2)
+    ap.add_argument("--max-steps", type=int, default=0)
+    ap.add_argument("--grad-accum", type=int, default=4)
+    ap.add_argument("--max-seq-len", type=int, default=4096)
+    ap.add_argument("--num-anchors", type=int, default=48)
+    ap.add_argument("--anchor-chunk", type=int, default=12)
+    ap.add_argument("--temperature", type=float, default=0.9)
+    ap.add_argument("--topk", type=int, default=10000)
+    ap.add_argument("--no-topk-tail-bucket", action="store_true")
+    ap.add_argument("--lk-eta", type=float, default=3.0)
+    ap.add_argument("--dpace-alpha", type=float, default=0.5)
+    ap.add_argument("--e2e-tv-weight", type=float, default=0.5)
+    ap.add_argument("--loss-blend", choices=("convex", "additive"), default="convex")
+    ap.add_argument("--e2e-warmup-steps", type=int, default=0)
+    ap.add_argument("--conf-loss-weight", type=float, default=0.1)
+    ap.add_argument("--vocab-chunk", type=int, default=8192)
+    ap.add_argument("--kv-cache-memory-bytes", type=int, default=4 * (1024 ** 3))
+    ap.add_argument("--save-every", type=int, default=100)
+    ap.add_argument("--export-only-trainable", action="store_true")
+    ap.add_argument("--seed", type=int, default=42)
+    args = ap.parse_args(argv)
+
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    rank = int(os.environ.get("RANK", "0"))
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+
+    if world_size > 1 and not dist.is_initialized():
+        backend = "nccl" if torch.cuda.is_available() else "gloo"
+        if torch.cuda.is_available():
+            torch.cuda.set_device(local_rank)
+        dist.init_process_group(backend=backend)
+
+    device = torch.device(f"cuda:{local_rank}" if torch.cuda.is_available() else "cpu")
+    tp_group = dist.group.WORLD if dist.is_initialized() else None
+    torch.manual_seed(args.seed)
+
+    if args.mode == "synthetic-smoke":
+        cfg = DFly21Config(
+            vocab_size=1024,
+            hidden_size=128,
+            intermediate_size=256,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            q_lora_rank=64,
+            kv_lora_rank=64,
+            qk_nope_head_dim=32,
+            qk_rope_head_dim=16,
+            v_head_dim=32,
+            logit_correction_intermediate_size=128,
+            logit_correction_rank=32,
+            target_index_topk=32,
+            target_kv_layers=(0, 1),
+            mask_token_id=7,
+        )
+        model = TrainableDFly21Model(
+            cfg, tp_rank=rank, tp_size=world_size, tp_group=tp_group, dtype=torch.bfloat16
+        ).to(device)
+        emb_w = torch.randn((cfg.vocab_size, cfg.hidden_size), dtype=torch.bfloat16, device=device) * 0.02
+        lm_w = torch.randn((cfg.vocab_size, cfg.hidden_size), dtype=torch.bfloat16, device=device) * 0.02
+        model.bind_frozen_target_heads(
+            embed_weight=emb_w,
+            lm_head_local_weight=lm_w[model.vocab_start : model.vocab_end].contiguous(),
+        )
+        trainable_n, total_n = model.configure_stage(args.stage)
+        steps = args.max_steps or 10
+        opt = HeadwiseMuonAdamW(
+            model,
+            lr=1e-3,
+            min_lr=1e-4,
+            total_steps=steps,
+            optimizer_type=args.optimizer,
+        )
+        loss_fn = DFly21AcceptanceLoss(
+            temperature=args.temperature,
+            topk=min(args.topk, 256),
+            topk_tail_bucket=not args.no_topk_tail_bucket,
+            lk_eta=args.lk_eta,
+            dpace_alpha=args.dpace_alpha,
+            e2e_tv_weight=args.e2e_tv_weight,
+            loss_blend=args.loss_blend,
+            conf_loss_weight=args.conf_loss_weight,
+            tp_size=world_size,
+            tp_group=tp_group,
+        )
+        seq_len = 96
+        toks = torch.randint(10, cfg.vocab_size, (seq_len,), device=device)
+        t_pre = torch.randn((seq_len, cfg.hidden_size), dtype=torch.bfloat16, device=device) * 0.1
+        t_post = F.normalize(t_pre.float(), dim=-1).to(torch.bfloat16)
+        p_kv = [
+            torch.randn((seq_len, cfg.kv_lora_rank + cfg.qk_rope_head_dim), dtype=torch.bfloat16, device=device) * 0.1
+            for _ in range(cfg.num_hidden_layers)
+        ]
+        p_idx = [
+            torch.arange(cfg.target_index_topk, dtype=torch.int32, device=device).unsqueeze(0).expand(seq_len, -1)
+            for _ in range(cfg.num_hidden_layers)
+        ]
+        pack = build_anchor_batch_tensors(
+            token_ids=toks,
+            anchors=[40, 48, 56, 64],
+            target_prenorm=t_pre,
+            target_postnorm=t_post,
+            paired_ckv_kpe=p_kv,
+            paired_topk_idx=p_idx,
+            num_slots=cfg.logit_correction_num_slots,
+        )
+        for st in range(steps):
+            opt.zero_grad()
+            m = train_step_on_sequence_features(
+                model, loss_fn, pack, anchor_chunk=4, grad_accum_scale=1.0, global_step=st
+            )
+            ost = opt.step()
+            if rank == 0:
+                print(
+                    f"[smoke step {st+1}/{steps}] loss={m['loss']:.4f} tv={m['mean_tv_full']:.4f} "
+                    f"E[tok/step]={m['expected_tok_per_step']:.3f} slot0_a={m['slot0_alpha']:.3f} "
+                    f"gnorm={ost['grad_norm']:.3f}"
+                )
+        export_dfly21_sidecar_safetensors(
+            model,
+            args.output,
+            only_trainable=args.export_only_trainable,
+            metadata={"stage": str(args.stage), "trainable_params": str(trainable_n), "total_params": str(total_n)},
+        )
+        if rank == 0:
+            print(f"[smoke ok] Exported sidecar -> {args.output}")
+        return 0
+
+    # Real checkpoint configuration
+    cfg_path = args.model / "config.json"
+    dfly_cfg = (
+        DFly21Config.from_hf_config(json.loads(cfg_path.read_text(encoding="utf-8")))
+        if cfg_path.is_file()
+        else DFly21Config()
+    )
+
+    if args.rollouts is None and args.mode in ("online-vllm", "extract-cache"):
+        raise ValueError("--rollouts is required for online-vllm and extract-cache modes")
+
+    extractor: VllmTP2TargetFeatureExtractor | None = None
+    if args.mode in ("online-vllm", "extract-cache"):
+        extractor = VllmTP2TargetFeatureExtractor(
+            str(args.model),
+            dfly_cfg,
+            max_seq_len=args.max_seq_len,
+            kv_cache_memory_bytes=args.kv_cache_memory_bytes,
+            device=device,
+        )
+
+    if args.mode == "extract-cache":
+        assert extractor is not None and args.rollouts is not None and args.cache_dir is not None
+        rollouts = load_rollouts_jsonl(args.rollouts, args.max_seq_len)
+        if rank == 0:
+            args.cache_dir.mkdir(parents=True, exist_ok=True)
+        rng = random.Random(args.seed)
+        saved = 0
+        for idx, rec in enumerate(rollouts):
+            anchors = sample_response_anchors(
+                rec["prompt_len"], len(rec["token_ids"]), dfly_cfg.block_size, args.num_anchors, rng
+            )
+            if not anchors:
+                continue
+            toks = torch.tensor(rec["token_ids"], dtype=torch.long, device=device)
+            feats = extractor.extract_sequence_features(toks)
+            pack = build_anchor_batch_tensors(
+                token_ids=toks,
+                anchors=anchors,
+                target_prenorm=feats["target_prenorm"],
+                target_postnorm=feats["target_postnorm"],
+                paired_ckv_kpe=feats["paired_ckv_kpe"],
+                paired_topk_idx=feats["paired_topk_idx"],
+                num_slots=dfly_cfg.logit_correction_num_slots,
+            )
+            if rank == 0:
+                cpu_pack = {
+                    k: ([t.cpu() for t in v] if isinstance(v, list) else (v.cpu() if isinstance(v, torch.Tensor) else v))
+                    for k, v in pack.items()
+                }
+                torch.save(cpu_pack, args.cache_dir / f"sample_{idx:06d}.pt")
+                saved += 1
+        if dist.is_initialized():
+            dist.barrier()
+        if rank == 0:
+            print(f"[extract-cache] Saved {saved} compact anchor packs -> {args.cache_dir}")
+        return 0
+
+    # Initialize TrainableDFly21Model in BF16
+    model = TrainableDFly21Model(
+        dfly_cfg,
+        tp_rank=rank,
+        tp_size=world_size,
+        tp_group=tp_group,
+        dtype=torch.bfloat16,
+        gradient_checkpointing=True,
+        own_frozen_embeddings=(extractor is None),
+    ).to(device)
+
+    if extractor is not None:
+        emb_mod, lm_w_local = extractor.get_frozen_target_heads()
+        model.bind_frozen_target_heads(embed_fn=emb_mod, lm_head_local_weight=lm_w_local)
+        load_dfly21_from_checkpoint(
+            model, args.model, load_frozen_heads=False, resume_override=args.resume_override
+        )
+    else:
+        load_dfly21_from_checkpoint(
+            model, args.model, load_frozen_heads=True, resume_override=args.resume_override
+        )
+
+    trainable_n, total_n = model.configure_stage(args.stage)
+
+    if args.mode == "train-cache":
+        if args.cache_dir is None:
+            raise ValueError("--cache-dir is required for --mode train-cache")
+        dataset_items: list[Any] = sorted(args.cache_dir.glob("sample_*.pt"))
+    else:
+        assert args.rollouts is not None
+        dataset_items = load_rollouts_jsonl(args.rollouts, args.max_seq_len)
+
+    if not dataset_items:
+        raise RuntimeError("0 valid training trajectories found")
+
+    micro_total = args.epochs * len(dataset_items)
+    est_opt_steps = max(1, (micro_total + args.grad_accum - 1) // args.grad_accum)
+    if args.max_steps > 0:
+        est_opt_steps = min(est_opt_steps, args.max_steps)
+
+    optimizer = HeadwiseMuonAdamW(
+        model,
+        lr=args.lr,
+        min_lr=args.min_lr,
+        total_steps=est_opt_steps,
+        warmup_ratio=args.warmup_ratio,
+        optimizer_type=args.optimizer,
+        adamw_weight_decay=args.adamw_weight_decay,
+        muon_weight_decay=args.muon_weight_decay,
+        max_grad_norm=args.max_grad_norm,
+    )
+    loss_fn = DFly21AcceptanceLoss(
+        temperature=args.temperature,
+        topk=args.topk,
+        topk_tail_bucket=not args.no_topk_tail_bucket,
+        lk_eta=args.lk_eta,
+        dpace_alpha=args.dpace_alpha,
+        e2e_tv_weight=args.e2e_tv_weight,
+        loss_blend=args.loss_blend,
+        e2e_warmup_steps=args.e2e_warmup_steps,
+        conf_loss_weight=args.conf_loss_weight,
+        vocab_chunk=args.vocab_chunk,
+        tp_size=world_size,
+        tp_group=tp_group,
+    )
+
+    if rank == 0:
+        print(
+            f"[DFly2.1 CPT] mode={args.mode} stage={args.stage} tp={world_size} "
+            f"trainable={trainable_n:,}/{total_n:,} opt={args.optimizer} lr={args.lr:g} "
+            f"T={args.temperature} topk={args.topk} eta={args.lk_eta} dpace={args.dpace_alpha} "
+            f"e2e_tv={args.e2e_tv_weight} samples={len(dataset_items)} opt_steps={est_opt_steps}",
+            flush=True,
+        )
+
+    optimizer.zero_grad()
+    micro_in_accum = 0
+    opt_step = 0
+    accum_log: dict[str, float] = defaultdict(float)
+    t0 = time.monotonic()
+
+    for epoch in range(args.epochs):
+        rng = random.Random(args.seed + epoch * 1009)
+        order = list(range(len(dataset_items)))
+        rng.shuffle(order)
+
+        for idx in order:
+            item = dataset_items[idx]
+            if args.mode == "train-cache":
+                raw_pack = torch.load(item, map_location=device, weights_only=True)
+                pack = {
+                    k: ([t.to(device) for t in v] if isinstance(v, list) else (v.to(device) if isinstance(v, torch.Tensor) else v))
+                    for k, v in raw_pack.items()
+                }
+            else:
+                assert extractor is not None
+                anchors = sample_response_anchors(
+                    item["prompt_len"],
+                    len(item["token_ids"]),
+                    dfly_cfg.block_size,
+                    args.num_anchors,
+                    rng,
+                )
+                if not anchors:
+                    continue
+                toks = torch.tensor(item["token_ids"], dtype=torch.long, device=device)
+                feats = extractor.extract_sequence_features(toks)
+                pack = build_anchor_batch_tensors(
+                    token_ids=toks,
+                    anchors=anchors,
+                    target_prenorm=feats["target_prenorm"],
+                    target_postnorm=feats["target_postnorm"],
+                    paired_ckv_kpe=feats["paired_ckv_kpe"],
+                    paired_topk_idx=feats["paired_topk_idx"],
+                    num_slots=dfly_cfg.logit_correction_num_slots,
+                )
+
+            m = train_step_on_sequence_features(
+                model,
+                loss_fn,
+                pack,
+                anchor_chunk=args.anchor_chunk,
+                grad_accum_scale=1.0 / float(args.grad_accum),
+                global_step=opt_step,
+            )
+            for k, v in m.items():
+                accum_log[k] += v / float(args.grad_accum)
+            micro_in_accum += 1
+
+            if micro_in_accum >= args.grad_accum:
+                ost = optimizer.step()
+                optimizer.zero_grad()
+                opt_step += 1
+                micro_in_accum = 0
+
+                if rank == 0:
+                    dt = time.monotonic() - t0
+                    print(
+                        f"[step {opt_step:04d}/{est_opt_steps:04d} ep={epoch+1}] "
+                        f"loss={accum_log['loss']:.4f} lk={accum_log['lk_dpace_loss']:.4f} "
+                        f"e2e={accum_log['e2e_tv_loss']:.4f} conf={accum_log['conf_bce']:.4f} "
+                        f"E[tok/step]={accum_log['expected_tok_per_step']:.3f} "
+                        f"slot0_a={accum_log['slot0_alpha']:.3f} "
+                        f"lr={ost['lr']:.2e} gnorm={ost['grad_norm']:.3f} ({dt:.1f}s)",
+                        flush=True,
+                    )
+                accum_log.clear()
+
+                if args.save_every > 0 and opt_step % args.save_every == 0:
+                    export_dfly21_sidecar_safetensors(
+                        model,
+                        args.output,
+                        only_trainable=args.export_only_trainable,
+                        metadata={
+                            "step": str(opt_step),
+                            "stage": str(args.stage),
+                            "temperature": str(args.temperature),
+                            "lk_eta": str(args.lk_eta),
+                            "dpace_alpha": str(args.dpace_alpha),
+                            "e2e_tv_weight": str(args.e2e_tv_weight),
+                        },
+                    )
+
+                if 0 < args.max_steps <= opt_step:
+                    break
+        if 0 < args.max_steps <= opt_step:
+            break
+
+    if micro_in_accum > 0 and (args.max_steps <= 0 or opt_step < args.max_steps):
+        optimizer.step()
+        optimizer.zero_grad()
+        opt_step += 1
+
+    export_dfly21_sidecar_safetensors(
+        model,
+        args.output,
+        only_trainable=args.export_only_trainable,
+        metadata={
+            "step": str(opt_step),
+            "stage": str(args.stage),
+            "optimizer": args.optimizer,
+            "temperature": str(args.temperature),
+            "topk": str(args.topk),
+            "lk_eta": str(args.lk_eta),
+            "dpace_alpha": str(args.dpace_alpha),
+            "e2e_tv_weight": str(args.e2e_tv_weight),
+        },
+    )
+    if rank == 0:
+        print(f"[done] Exported consolidated BF16 DFly2.1 sidecar ({opt_step} steps) -> {args.output}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(run_training_cli())
