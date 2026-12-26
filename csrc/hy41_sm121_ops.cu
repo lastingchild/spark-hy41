@@ -10916,37 +10916,41 @@ roce_oneshot_allreduce_rmsnorm_ihc_boundary_h3072_hc4_bf16_kernel(
     float sq = 0.0f;
     float m0 = 0.0f, m1 = 0.0f, m2 = 0.0f, m3 = 0.0f;
     float m4 = 0.0f, m5 = 0.0f, m6 = 0.0f, m7 = 0.0f;
-    {
-      const uint4 ru0 = ihc_fold_stream_u4(res_row[0 * 384 + tx], xu, pg.x);
-      smRu[0][tx] = ru0;
+#pragma unroll 1
+    for (int s = 0; s < 4; ++s) {
+      const float pg_s = (s == 0) ? pg.x : ((s == 1) ? pg.y : ((s == 2) ? pg.z : pg.w));
+      const uint4 ru = ihc_fold_stream_u4(res_row[s * 384 + tx], xu, pg_s);
+      smRu[s][tx] = ru;
       if (dst_res != nullptr) {
-        dst_res[0 * 384 + tx] = ru0;
+        dst_res[s * 384 + tx] = ru;
       }
-      ihc_accum_stream_dot8(ru0, ihc_weight_ptr + 0 * 3072, col, sq, m0, m1, m2, m3, m4, m5, m6, m7);
-    }
-    {
-      const uint4 ru1 = ihc_fold_stream_u4(res_row[1 * 384 + tx], xu, pg.y);
-      smRu[1][tx] = ru1;
-      if (dst_res != nullptr) {
-        dst_res[1 * 384 + tx] = ru1;
-      }
-      ihc_accum_stream_dot8(ru1, ihc_weight_ptr + 1 * 3072, col, sq, m0, m1, m2, m3, m4, m5, m6, m7);
-    }
-    {
-      const uint4 ru2 = ihc_fold_stream_u4(res_row[2 * 384 + tx], xu, pg.z);
-      smRu[2][tx] = ru2;
-      if (dst_res != nullptr) {
-        dst_res[2 * 384 + tx] = ru2;
-      }
-      ihc_accum_stream_dot8(ru2, ihc_weight_ptr + 2 * 3072, col, sq, m0, m1, m2, m3, m4, m5, m6, m7);
-    }
-    {
-      const uint4 ru3 = ihc_fold_stream_u4(res_row[3 * 384 + tx], xu, pg.w);
-      smRu[3][tx] = ru3;
-      if (dst_res != nullptr) {
-        dst_res[3 * 384 + tx] = ru3;
-      }
-      ihc_accum_stream_dot8(ru3, ihc_weight_ptr + 3 * 3072, col, sq, m0, m1, m2, m3, m4, m5, m6, m7);
+      const __nv_bfloat162* r2 = reinterpret_cast<const __nv_bfloat162*>(&ru);
+      const float2 rf0 = __bfloat1622float2(r2[0]);
+      const float2 rf1 = __bfloat1622float2(r2[1]);
+      const float2 rf2 = __bfloat1622float2(r2[2]);
+      const float2 rf3 = __bfloat1622float2(r2[3]);
+      sq += ((rf0.x * rf0.x + rf0.y * rf0.y) + (rf1.x * rf1.x + rf1.y * rf1.y)) +
+            ((rf2.x * rf2.x + rf2.y * rf2.y) + (rf3.x * rf3.x + rf3.y * rf3.y));
+      const float* w_base = ihc_weight_ptr + s * 3072;
+      auto dot_row = [&](int row_idx) -> float {
+        const float* wp = w_base + row_idx * 12288 + col;
+        const float4 wlo = *reinterpret_cast<const float4*>(wp);
+        const float4 whi = *reinterpret_cast<const float4*>(wp + 4);
+        return ((rf0.x * wlo.x + rf0.y * wlo.y) + (rf1.x * wlo.z + rf1.y * wlo.w)) +
+               ((rf2.x * whi.x + rf2.y * whi.y) + (rf3.x * whi.z + rf3.y * whi.w));
+      };
+      m0 += dot_row(0);
+      m1 += dot_row(1);
+      asm volatile("" ::: "memory");
+      m2 += dot_row(2);
+      m3 += dot_row(3);
+      asm volatile("" ::: "memory");
+      m4 += dot_row(4);
+      m5 += dot_row(5);
+      asm volatile("" ::: "memory");
+      m6 += dot_row(6);
+      m7 += dot_row(7);
+      asm volatile("" ::: "memory");
     }
 
 #pragma unroll
