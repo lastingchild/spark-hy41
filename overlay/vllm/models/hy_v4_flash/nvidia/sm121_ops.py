@@ -82,7 +82,7 @@ _ENABLE_IHC_BOUNDARY: bool = _parse_flag("SPARK_HY41_SM121_IHC_BOUNDARY", "1")
 _ENABLE_IHC_INPLACE: bool = _parse_flag("SPARK_HY41_SM121_IHC_INPLACE", "1")
 _IHC_MIN_ROWS: int = max(1, _parse_int("SPARK_HY41_SM121_IHC_MIN_ROWS", 1))
 _ENABLE_MLA_BMM_FP8: bool = _parse_flag("SPARK_HY41_MLA_BMM_FP8", "1")
-_MLA_BMM_W8A16_MAX_M: int = max(0, _parse_int("SPARK_HY41_MLA_BMM_W8A16_MAX_M", 128))
+_MLA_BMM_W8A16_MAX_M: int = max(0, _parse_int("SPARK_HY41_MLA_BMM_W8A16_MAX_M", 0))
 _MLA_DEQUANT_BUF_CACHE: dict[int, torch.Tensor] = {}
 _PTPC_DEQUANT_BUF_CACHE: dict[int, torch.Tensor] = {}
 _W8A8_RES_BUF_CACHE: dict[int, torch.Tensor] = {}
@@ -123,7 +123,7 @@ _ENABLE_ENGRAM_CARRY: bool = _parse_flag("SPARK_HY41_SM121_ENGRAM_CARRY", "1")
 _ENABLE_PREFILL_DENSE_W8A8: bool = _parse_flag("SPARK_HY41_PREFILL_DENSE_W8A8", "1")
 _PREFILL_W8A8_MIN_M: int = max(32, _parse_int("SPARK_HY41_PREFILL_W8A8_MIN_M", 129))
 _PREFILL_W8A8_SUBCHUNK_M: int = max(
-    256, _parse_int("SPARK_HY41_PREFILL_W8A8_SUBCHUNK_M", 8192)
+    256, _parse_int("SPARK_HY41_PREFILL_W8A8_SUBCHUNK_M", 4096)
 )
 _ENABLE_PREFILL_SP: bool = _parse_flag("SPARK_HY41_PREFILL_SP", "1")
 _PREFILL_SP_MIN_M: int = max(64, _parse_int("SPARK_HY41_PREFILL_SP_MIN_M", 512))
@@ -3639,15 +3639,14 @@ def run_swa_sp_full_heads_bf16(
     full_o_w_col = getattr(o_proj, "_hy41_sp_o_full_w_col", None)
     full_o_ws_row = getattr(o_proj, "_hy41_sp_o_full_ws_row", None)
     if full_o_w_col is not None and full_o_ws_row is not None:
-        gate_64h_c = gate_64h if gate_64h.is_contiguous() else gate_64h.contiguous()
         oq_full = torch.empty(
             (m_half, 16384), dtype=torch.float8_e4m3fn, device=x_2d.device
         )
         os_full = torch.empty((m_half, 1), dtype=torch.float32, device=x_2d.device)
         torch.ops.hy41_sm121.fused_sigmoid_gate_mul_fp8_quant_bf16(
-            attn_2d, gate_64h_c, oq_full, os_full
+            attn_2d, gate_64h, oq_full, os_full
         )
-        del gate_64h_c, attn_out_64h, qg_out
+        del attn_out_64h, qg_out
         out_half = _run_rowwise_w8a8_gemm_bf16(
             oq_full, os_full, full_o_w_col, full_o_ws_row, bias=o_bias
         )
