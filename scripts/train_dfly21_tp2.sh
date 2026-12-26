@@ -11,7 +11,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 [ -f "$ROOT/.env.local" ] && source "$ROOT/.env.local"
 
 REV="$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo wave13)"
-IMAGE="${IMAGE_NAME:-spark-hy41}:${REV}"
+IMAGE="${IMAGE:-${IMAGE_NAME:-spark-hy41}:${REV}}"
 
 HEAD="${HEAD:-spark-f124}"
 WORKER="${WORKER:-spark-ab5b}"
@@ -159,7 +159,7 @@ case "$cmd" in
     stop_containers
 
     common_docker=(
-      --rm --network=host --ipc=host --gpus=all
+      --rm --entrypoint "" --network=host --ipc=host --gpus=all
       --device=/dev/infiniband:/dev/infiniband:rwm
       --cap-add=IPC_LOCK --ulimit=memlock=-1:-1 --shm-size=16g
       --security-opt=seccomp=unconfined
@@ -177,6 +177,10 @@ case "$cmd" in
       -e NCCL_MNNVL_ENABLE=0
       -e NCCL_CUMEM_ENABLE=0
       -e NCCL_IGNORE_CPU_AFFINITY=1
+      -e SPARK_HY41_ENGRAM_ONLOAD_FP8=1
+      -e SPARK_HY41_NVFP4_MOE_MODE=w4a16
+      -e SPARK_HY41_MOE_BACKEND=humming
+      -e SPARK_HY41_PREFILL_SP=0
       -e SPARK_HY41_DFLY_ONLOAD_FP8=0
       -e SPARK_HY41_SM121_SPARSE_MHA_PREFILL=0
     )
