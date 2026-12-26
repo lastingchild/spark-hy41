@@ -66,7 +66,12 @@ OPENROUTER_BASE = "https://openrouter.ai/api/v1"
 DEFAULT_LITELLM_URL = "http://192.168.0.122:4000"
 DEFAULT_OR_MODEL = "tencent/hy4.1-flash"
 DEFAULT_LOCAL_MODEL = "Hy4.1-flash"
-HY41_EOS_TOKEN = "<|hy_place▁holder▁no▁2|>"
+HY41_START_TOKEN = "<\uff5chy_start:opensource\uff5c>"
+HY41_MIDDLE_TOKEN = "<\uff5chy_middle:opensource\uff5c>"
+HY41_EOS_TOKEN = "<\uff5chy_end:opensource\uff5c>"
+HY41_THINK_BEGIN = "<think:opensource>"
+HY41_THINK_END = "</think:opensource>"
+HY41_REASONING_MODE = "<\uff5creasoning_mode:opensource\uff5c>"
 
 # Official OpenRouter `Tencent` upstream pricing ($/1M tokens) for live spend reporting
 TENCENT_INPUT_USD_PER_M = 0.0350
@@ -101,6 +106,38 @@ _KO_PROSE_TOPICS: tuple[str, ...] = (
     "복잡한 기술 개념을 비전공자 독자에게 비유 없이 명료하게 설명하는 글쓰기 원칙",
     "오래된 아파트 단지의 재건축을 둘러싼 세대 간 기억의 충돌과 공존",
     "음악 공연장의 잔향과 건축 구조가 청중의 몰입감에 미치는 미학적 효과",
+    "동네 목욕탕이 사라진 자리에 생긴 피트니스 센터와 이웃 관계의 변화",
+    "고속도로 휴게소에서 마주치는 낯선 여행자들의 표정과 길 위의 시간",
+    "오픈소스 유지보수자가 무보수 기여와 번아웃 사이에서 경계를 긋는 법",
+    "골목길 낡은 인쇄소에서 풍기는 잉크 냄새와 사라져 가는 수작업 공정",
+    "초고속 배송 시대에 일부러 기다림을 선택하는 소비자들의 심리",
+    "지방 중소도시의 오래된 영화관이 지역 커뮤니티의 기억을 품는 방식",
+    "스마트폰 알림을 모두 끄고 보낸 일주일이 집중력과 불안에 미친 변화",
+    "한옥의 처마와 마당이 빛과 바람을 실내로 들이는 공간적 지혜",
+    "데이터 중심 의사결정 문화 속에서 직관과 현장 경험이 여전히 필요한 순간",
+    "겨울 새벽 김이 모락모락 나는 국밥집 풍경과 도시 노동자들의 아침",
+    "책상 위 물건의 배치가 하루의 사고 흐름과 작업 리듬에 미치는 영향",
+    "오래된 사진첩을 정리하며 마주한 가족사의 빈칸과 재구성되는 기억",
+    "자동화 도구가 늘어날수록 오히려 중요해지는 인간의 판단과 책임의 무게",
+    "도심 하천 복원 이후 산책로에 스며든 계절의 소리와 시민들의 일상",
+    "짧은 영상 플랫폼에 익숙해진 세대가 긴 글의 호흡을 다시 익히는 과정",
+    "외국어로 일하고 한국어로 생각하는 이중언어 직장인의 내면 풍경",
+    "전통 장류와 발효 음식이 가르쳐 주는 시간의 인내와 기다림의 미학",
+    "신도시의 반듯한 격자 도로와 구도심의 구불구불한 골목이 만드는 보행 경험의 차이",
+    "오래 쓴 가죽 가방이나 구두를 수선해 다시 들 때 느끼는 사물과의 애착",
+    "재무제표 숫자 너머에 숨어 있는 중소기업 현장의 진짜 숨결과 위기 신호",
+    "야간 자율학습실의 형광등 불빛과 그 시절 우리가 믿었던 노력의 공식",
+    "커피 한 잔을 내리는 핸드드립의 온도와 속도가 만들어내는 아침의 의식",
+    "무인 매장이 늘어나는 거리에서 사람 사이의 짧은 인사가 지니는 가치",
+    "장마철 눅눅한 공기 속에서 오래된 책장을 넘기며 떠올리는 여름의 기억",
+    "대규모 조직 개편 이후 남는 사람과 떠나는 사람이 각자 감당하는 침묵",
+    "섬마을 여객선 대합실에서 배 시간을 기다리며 관찰한 바닷가 사람들의 삶",
+    "코드 리뷰 문화가 단순한 버그 찾기를 넘어 팀의 신뢰를 쌓는 과정",
+    "초겨울 첫눈이 내린 저녁 퇴근길 지하철역 출구 앞에서 멈춰 선 순간",
+    "종이 신문을 구독해 아침마다 펼쳐 읽는 습관이 세상을 바라보는 시야에 주는 차이",
+    "소도시 전통시장의 5일장이 현대 대형마트와 다른 방식으로 살아남는 비결",
+    "기술 문서와 업무 보고서에서 불필요한 수식어를 덜어낼 때 드러나는 본질",
+    "은퇴 후 작은 텃밭을 가꾸며 계절의 속도를 몸으로 배우는 부모 세대의 변화",
 )
 
 _KO_PROSE_STYLES: tuple[str, ...] = (
@@ -108,6 +145,8 @@ _KO_PROSE_STYLES: tuple[str, ...] = (
     "단락마다 호흡을 달리하며 상투적인 요약 헤더 없이 매끄러운 에세이 문체로 작성해 주세요.",
     "현실적인 사례와 섬세한 심리·풍경 묘사를 엮어 문학적이면서도 명료한 산문으로 풀어내 주세요.",
     "독자와 차분히 대화하듯 자연스러운 구어적 울림과 정교한 어휘 선택을 조화시켜 써 주세요.",
+    "과장된 감탄이나 교훈적 결론을 피하고, 담담한 관찰자의 시선으로 여운이 남게 써 주세요.",
+    "시간의 흐름에 따라 공간과 인물의 변화가 자연스럽게 겹쳐 보이도록 차분한 서사로 풀어 주세요.",
 )
 
 _EN_PROSE_TOPICS: tuple[str, ...] = (
@@ -123,6 +162,30 @@ _EN_PROSE_TOPICS: tuple[str, ...] = (
     "the craft of restoring mechanical watches in a world saturated by disposable electronics",
     "what urban pocket parks reveal about informal social trust and pedestrian rhythm",
     "how translation choices reshape humor, ambiguity, and cadence in contemporary fiction",
+    "the quiet discipline of maintaining legacy software systems long after their original authors leave",
+    "why corner bakeries and late-night diners act as informal barometers of neighborhood change",
+    "the difference between walking a city with a paper map versus turn-by-turn audio directions",
+    "how archival film restoration balances historical fidelity against modern viewing expectations",
+    "the unspoken etiquette of shared workspaces, commuter trains, and quiet library reading rooms",
+    "why amateur radio operators and astronomy clubs still thrive alongside high-speed internet",
+    "the tactile pleasure of wooden hand tools in an age of CNC routers and automated fabrication",
+    "how weather forecasts shifted from local folklore to ensemble numerical models without erasing uncertainty",
+    "the emotional geography of airports at dawn compared to the hush of midnight departures",
+    "why well-designed municipal signage disappears into habit while bad signage creates daily friction",
+    "how letterpress printing studios survive as collaborative art spaces rather than commercial plants",
+    "the paradox of infinite streaming catalogs making it harder to commit to a single album",
+    "what long-distance hiking trails teach about carrying less and noticing gradual landscape shifts",
+    "how scientific notebooks evolve from messy field sketches into polished published narratives",
+    "the architectural afterlife of decommissioned lighthouses, grain silos, and water towers",
+    "why mentorship in craft professions relies as much on shared silence as on explicit instruction",
+    "the rhythm of seasonal ferry schedules and how island towns organize daily life around tides",
+    "how secondhand bookshops curate serendipity in ways recommendation algorithms rarely replicate",
+    "the changing role of handwritten correspondence when instant messaging makes distance effortless",
+    "what bridge engineering reveals about the interplay between structural necessity and civic beauty",
+    "how urban trees alter microclimates, street acoustics, and the perceived length of a walk",
+    "why board games and tabletop puzzles keep drawing people back to physical tables",
+    "the craft of editing long-form journalism so every paragraph earns its place on the page",
+    "how night-shift workers experience a parallel version of the city invisible to daytime commuters",
 )
 
 _EN_PROSE_STYLES: tuple[str, ...] = (
@@ -130,17 +193,47 @@ _EN_PROSE_STYLES: tuple[str, ...] = (
     "Explore concrete textures, subtle trade-offs, and human detail in cohesive narrative paragraphs.",
     "Adopt a reflective, perceptive essayist's voice with crisp imagery and zero filler clichés.",
     "Weave observation and analytical insight into smooth, uninterrupted long-form paragraphs.",
+    "Use understated, precise prose that lets specific scenes carry the argument rather than explicit summaries.",
+    "Write with journalistic clarity and literary restraint, balancing sensory grounding with conceptual depth.",
 )
 
 _REASONING_PROMPTS: tuple[str, ...] = (
     "2대의 GB10 (128GB UMA, 273 GB/s 메모리 대역폭, 200GbE ConnectX-7 RoCE) 노드에서 TP=2로 220B MoE(활성 10B, 512 experts top-16) 모델을 서빙할 때, M=1..8 디코드 구간과 M=4096 프리필 구간 각각의 병목(DRAM 대역폭, RoCE 지연, 커널 런치 오버헤드)을 정량적으로 분해하고 최적 커널 설계 전략을 단계별로 도출해 줘.",
     "Speculative decoding에서 타깃 분포 P_T와 드래프터 분포 Q_T 사이의 Total Variation 거리가 alpha = 1 - TV(P_T, Q_T)와 정확히 일치함을 수학적으로 증명하고, T=0.9 자유 산문에서 Forward KL 단독 학습이 꼬리 분포 분산 과대추정(mode-covering)을 일으키는 이유와 하이브리드 LK 손실이 이를 완화하는 메커니즘을 유도해 줘.",
-    "Design a lock-free or zero-CPU-sync 2-chance CLOCK-LRU expert cache in CUDA Graph mode where at most 1 top-weight cold miss stalls the main stream while secondary misses promote asynchronously on a background stream. Prove why deadlock and stale-version hazards cannot occur across graph replays.",
+    "Design a wait-free or zero-CPU-sync 2-chance CLOCK-LRU cache indexing scheme for GPU batch execution where at most 1 hot miss stalls the main stream while secondary misses promote asynchronously on a background stream. Analyze race conditions and stale-version hazards.",
     "길이가 N <= 200,000인 정수 배열과 쿼리 Q <= 200,000개가 주어질 때, 구간 [L, R]의 부분배열 중 서로 다른 원소 개수가 정확히 K개 이하이면서 합이 최대인 부분구간을 찾는 알고리듬의 시간·공간 복잡도 한계를 분석하고 가능한 준선형 또는 오프라인 분할정복 해법을 엄밀히 검토해 줘.",
     "CUDA SM121 아키텍처에서 FP8 per-token-per-channel (PTPC) W8A16 GEMV 커널을 작성할 때 레지스터 스필(STACK=0, LOCAL=0)을 보장하면서도 24 MiB L2 persisting window와 sub-warp butterfly reduction을 결합해 대역폭 효율 88% 이상을 달성하는 타일 크기와 스레드 매핑을 계산해 줘.",
     "In a 2-rank Tensor-Parallel vocab-sharded language model (V = 120,832 -> 60,416/rank), derive how to compute exact full-vocabulary temperature-scaled Gumbel-Max sampling AND exact end-to-end Total Variation overlap sum_v min(P(v), Q(v)) exchanging O(1) scalars per token row instead of AllGathering 120,832 floats, and verify gradient exactness.",
     "비동기 분산 합의 시스템에서 네트워크 파티션 복구 직후 리더 임대(lease) 시계 오차가 최대 delta ms일 때, 직렬성(strict serializability)을 깨뜨리지 않고 읽기 전용 쿼리를 로컬 처리하기 위한 최소 대기 조건과 반례를 논리적으로 검증해 줘.",
     "Derive the closed-form Newton-Schulz quintic iteration polynomial p(x) = a*x + b*x^3 + c*x^5 around singular values in (0, 1] and explain why orthogonalizing concatenated multi-head attention query projections [H*d_k, r_q] mixes head subspaces unless reshaped head-wise to [H, d_k, r_q].",
+    "한국 세법상 법인세와 종합소득세의 유효세율 구간 차이를 고려할 때, 연 순이익이 2억 원에서 10억 원 사이인 개인사업자가 법인 전환을 검토할 때 고려해야 할 세무·현금흐름·배당/급여 배분 구조의 핵심 손익분기 조건을 단계별로 분석해 줘.",
+    "Explain why Multi-Head Latent Attention (MLA) reduces KV cache memory by compressing K and V into a low-rank latent vector c_KV, and derive the exact matrix absorption trick (W_UK absorbed into Q, W_UV absorbed into O) during decode versus why standard materialized K/V can still win during long prefill.",
+    "A PostgreSQL OLTP table receives 15,000 inserts/sec and 3,000 updates/sec on a hot 24-hour partition while analytical queries scan 30 days of history. Analyze MVCC bloat, autovacuum freeze wraparound, HOT update eligibility, and BRIN vs B-tree trade-offs step by step.",
+    "연속 시간 마르코프 체인(CTMC)에서 도착률이 lambda, 서비스율이 mu인 M/M/c 대기행렬의 안정 조건과 평균 대기시간(Erlang-C)을 유도하고, LLM 추론 서버의 Continuous Batching 스케줄링에서 프리필 요청과 디코드 배치 간 Head-of-Line Blocking이 꼬리 지연(P99 TTFT/ITL)에 미치는 영향을 분석해 줘.",
+    "Prove that FlashAttention's online softmax rescaling maintains exact numerical equivalence (up to floating-point associativity) with standard materialized attention, and analyze when FP16 vs BF16 vs FP32 running max/sum accumulators lose precision on 128K-token sequences with attention sinks.",
+    "고정된 예산 B 내에서 N개의 독립적인 프로젝트에 투자할 때 각 프로젝트의 수익률이 오목(concave) 함수 f_i(x_i)로 주어진 경우, KKT 조건을 이용해 최적 배분 해의 성질을 유도하고 이산 단위(정수 투자)로 바뀔 때 그리디 알고리듬이 여전히 최적해임을 증명해 줘.",
+    "Compare Ring AllReduce, Recursive Halving-Doubling, and Direct 2-node RoCE RDMA Read/Write for message sizes from 4 KB to 64 MB over 200GbE ConnectX-7 (25 GB/s unidirectional, ~2 us RTT). Compute exact crossover thresholds between latency-bound and bandwidth-bound regimes.",
+    "혼합 정밀도 양자화에서 NVFP4(E2M1, 16-element micro-block FP8 scale)와 INT4(128-element group BF16 scale)의 비트당 정보량과 동적 범위(dynamic range), 이상치(outlier) 민감도를 수식으로 비교하고 왜 MoE 게이트/업/다운 가중치에서 NVFP4의 KL 발산이 더 작게 나오는지 설명해 줘.",
+    "Given a directed acyclic graph (DAG) with edge weights representing latency and node weights representing memory footprint, formulate the minimum-makespan schedule under a hard peak-memory budget M, prove NP-hardness via reduction, and design a practical heuristic with tight lower bounds.",
+    "한국 부가가치세법상 영세율과 면세의 구조적 차이를 매입세액공제, 환급, 거래징수, 겸영사업자의 공통매입세액 안분계산 관점에서 비교하고, 수출 기업과 내수 면세 겸영 기업의 실무상 주의점을 정리해 줘.",
+    "Analyze why RoPE (Rotary Position Embedding) exhibits extrapolation degradation beyond trained context lengths, and mathematically compare NTK-aware scaling, YaRN frequency-band interpolation, and dynamic base scaling in terms of attention score wavelength preservation.",
+    "분산 KV 캐시 프리픽스 공유 시스템에서 수천 개 에이전트 세션이 공통 시스템 프롬프트(8K 토큰)와 서로 다른 툴 로그(2K~64K 토큰)를 보낼 때, Radix Tree 기반 캐시 매칭과 LRU 퇴출 정책의 히트율·메모리 단편화 트레이드오프를 분석해 줘.",
+    "Derive the variance reduction achieved by antithetic variates and control variates in Monte Carlo estimation, and show how coupled Gumbel-Max sampling reduces rejection variance in speculative decoding without biasing target marginal probabilities.",
+    "ZFS 스토리지 풀에서 recordsize(128K vs 1M), ashift=12, LZ4 압축, ARC 메모리 상한이 대용량 모델 체크포인트(160GB safetensors) 순차 읽기 속도와 소용량 SQLite/Maildir 랜덤 쓰기 쓰기증폭(WAF)에 미치는 영향을 정량적으로 비교해 줘.",
+    "Explain the exact mathematical difference between Forward KL, Reverse KL, Jensen-Shannon Divergence, and Total Variation Distance when distilling a multimodal MoE teacher into a small 0.85B draft model, including gradient behavior when P(v) -> 0 or Q(v) -> 0.",
+    "TCP 혼잡 제어 알고리듬 CUBIC과 BBRv2가 200GbE 데이터센터 내부 링크와 고지연 광역망(RTT 150ms, 0.2% 패킷 손실)에서 각각 보이는 처리량·버퍼블로트·공정성 특성을 비교하고, RDMA RoCEv2에서 PFC(Priority Flow Control)와 ECN 임계값 설정이 잘못될 때 발생하는 혼잡 확산(congestion spreading)을 분석해 줘.",
+    "A battery-backed microgrid serves a variable hourly load L_t over a 24-hour horizon with time-of-use electricity prices c_t, solar generation s_t, charging efficiency eta_c, discharging efficiency eta_d, and degradation cost d per kWh cycled. Formulate the convex linear program and derive the shadow price interpretation of battery state-of-charge.",
+    "리눅스 커널의 페이지 캐시, 익명 페이지, kswapd, kcompactd(vm.compaction_proactiveness)가 통합 메모리(UMA) 환경에서 GPU 대형 버퍼 할당과 경합할 때 발생하는 Direct Reclaim 스톨 메커니즘을 커널 워터마크(min/low/high) 기준으로 설명해 줘.",
+    "Prove that in a Mixture-of-Experts layer with E=512 experts and top-k=16 routing under uniform token load, the expected number of distinct active experts for a batch of M tokens is E * (1 - (1 - k/E)^M), evaluate it for M=1, 4, 8, 32, 64, 256, and explain the resulting roofline transition from memory-bound to compute-bound.",
+    "K-IFRS 제1115호(고객과의 계약에서 생기는 수익)의 5단계 수익인식 모형을 SaaS 연간 구독 + 초기 커스터마이징 구축 + 사용량 기반 종량 과금이 결합된 B2B 소프트웨어 계약에 적용해 수행의무 식별과 거래가격 배분 논리를 정리해 줘.",
+    "Analyze the numerical stability of online Welford variance calculation, Kahan compensated summation, and pairwise summation when accumulating 10^7 BF16 gradients in FP32 master weights, and derive worst-case relative error bounds for each.",
+    "웹 브라우저의 TLS 1.3 0-RTT 핸드셰이크가 지연을 줄이는 원리와 재생 공격(replay attack) 취약점이 발생하는 이유를 프로토콜 메시지 흐름으로 설명하고, 멱등(idempotent) API와 비멱등 API에 대한 실무 방어 설계를 도출해 줘.",
+    "Given a 2D matrix multiplication C = A @ B on Tensor Cores with L2 cache size 24 MiB, derive the optimal swizzled CTA tile traversal order (group_m) to maximize L2 reuse of B across persistent thread blocks, and calculate the exact L2 traffic reduction factor.",
+    "확률적 경사하강법(SGD with momentum), AdamW, 그리고 Muon(직교화 모멘텀)의 업데이트 방향이 조건수(condition number)가 매우 큰 2차 볼록 목적함수에서 어떻게 다른 수렴 거동을 보이는지 고유값 분해 관점에서 분석해 줘.",
+    "Explain why B-tree write amplification grows with key randomness in LSM-tree vs B-tree storage engines (RocksDB vs PostgreSQL), and compute space amplification, read amplification, and write amplification for leveled vs tiered compaction.",
+    "소수(prime) 분포에서 에라토스테네스의 체의 구간 분할(segmented sieve) 방식이 L1/L2 캐시 지역성 측면에서 단순 체보다 몇 배 빠른지 메모리 접근 횟수와 캐시 미스율로 계산해 줘.",
+    "Analyze how speculative tree verification (e.g., 1-split Y-tree with primary chain and 1 alternative branch) alters the expected accepted token count E[L] as a function of top-1 probability p_1, top-2 probability p_2, and target-draft overlap, and derive the break-even step latency overhead.",
+    "한국 근로기준법상 포괄임금제 유효성 판단 기준과 고정OT(고정연장근로수당)의 차이를 대법원 판례 법리 관점에서 정리하고, IT 스타트업에서 실제 연장근로시간이 약정 시간을 초과했을 때 발생하는 임금 정산 리스크를 분석해 줘.",
 )
 
 _CODE_STRUCTURED_PROMPTS: tuple[str, ...] = (
@@ -150,6 +243,30 @@ _CODE_STRUCTURED_PROMPTS: tuple[str, ...] = (
     "Write a production PostgreSQL schema and window-function analytical query suite for tracking speculative decoding telemetry (`step_id`, `concurrency`, `temperature`, `draft_len`, `accepted_len`, `itl_ms`, `domain`), computing p50/p95 ITL, per-slot survival curves, and rolling 15-minute regressions.",
     "PyTorch와 Triton을 사용해 `[B, H, D]` 입력에 대해 RMSNorm과 SwiGLU 게이트 곱셈을 단일 패스로 융합하는 순방향·역방향 커널과 `torch.autograd.gradcheck` 검증 코드를 작성해 줘.",
     "Return strictly a valid JSON specification defining a 7-step CI quality gate pipeline (`stages`, `thresholds`, `rollback_policy`, `artifacts`, `alert_routing`) for an NVFP4 TP=2 LLM inference cluster.",
+    "Python 3.12와 표준 라이브러리(`sqlite3`, `asyncio`)만으로 동작하는 로컬 작업 큐 워커를 작성해 줘. 리스(lease) 타임아웃 복구, 멱등 키(idempotency_key), 데드레터 큐(DLQ), 그리고 pytest 테스트까지 포함해 줘.",
+    "Write a TypeScript strict-mode streaming SSE parser for OpenAI-compatible chat completion chunks that reconstructs `reasoning_content`, `content`, and partial JSON `tool_calls` across arbitrary UTF-8 byte splits, with Vitest unit tests.",
+    "출력은 오직 유효한 JSON 객체 하나만 반환해 줘. 중소기업 월별 재무 마감 체크리스트 스키마(`closing_period`, `tasks` 배열: id, category, owner_role, due_day, dependencies, verification_rule, automated 여부)를 12개 항목 이상으로 작성해 줘.",
+    "Write a Go 1.22 HTTP reverse proxy middleware implementing per-API-key sliding-window rate limiting, circuit breaker with half-open probing, structured JSON access logging, and graceful context cancellation.",
+    "Rust로 대용량 JSONL 파일(수십 GB)을 병렬 스트리밍 파싱하여 도메인별 토큰 길이 히스토그램(p50, p90, p95, p99)과 중복 `prompt_id`를 검출하는 CLI 도구를 작성해 줘.",
+    "Return strictly a valid JSON object representing a Kubernetes/systemd service health manifest (`cluster`, `nodes`, `services`, `alert_rules`, `maintenance_windows`) for a 6-node home GPU cluster with 200GbE interconnects.",
+    "Python으로 ZFS 스냅샷 보관 정책(일 14, 주 4, 월 6)을 시뮬레이션하고 삭제 대상 스냅샷 목록을 안전하게 dry-run/apply 하는 CLI 스크립트와 경계 조건(윤년, 월말, 연도 전환) 테스트를 작성해 줘.",
+    "Write a C++20 SIMD-friendly radix sort for `(uint32_t key, uint32_t val)` pairs (up to 1M elements) with zero heap allocations per call using a preallocated scratch buffer, plus a benchmark harness comparing against `std::sort`.",
+    "출력은 오직 유효한 JSON 객체 하나만 반환해 줘. RAG 검색 파이프라인 평가 리포트 스키마(`dataset`, `retrieval_metrics`: recall_at_k, mrr, ndcg, `latency_ms`, `failure_buckets` 배열, `recommendations`)를 현실적인 수치로 채워 줘.",
+    "Python으로 OpenAI 호환 `/v1/chat/completions` 엔드포인트에 대해 동시성 `C=1, 2, 4, 8` 부하를 걸어 TTFT, ITL p50/p95, 스트림당 및 합산 tok/s를 측정하는 비동기 벤치마크 클라이언트를 작성해 줘.",
+    "Write a Bash + jq + curl diagnostic script that inspects a multi-node Docker cluster over SSH, checks GPU memory/temperature, `MemFree`, swap usage, and container health endpoints, and outputs a structured JSON summary.",
+    "Return strictly a valid JSON schema (Draft 2020-12) validating an accounting journal entry batch (`batch_id`, `currency`, `entries` with balanced debit/credit lines, tax codes, and counterparty metadata).",
+    "Python과 `dataclasses`를 사용해 구간 트리(Segment Tree with Lazy Propagation)를 구현하고, 구간 덧셈·구간 최댓값·구간 합 쿼리를 지원하는 코드와 랜덤 브루트포스 대조 테스트를 작성해 줘.",
+    "Write a clean SQL (DuckDB/PostgreSQL) query set to compute cohort retention, rolling 28-day active users, LTV by acquisition channel, and anomaly flags from `events(user_id, event_ts, event_type, revenue_krw)`.",
+    "출력은 오직 유효한 JSON 객체 하나만 반환해 줘. 한국어·영어·코드 혼합 LLM 평가 데이터셋 메타데이터(`version`, `splits`, `domains`, `sampling_params`, `quality_gates`)를 상세히 구성해 줘.",
+    "Write a Python context manager and atomic file writer (`atomic_write_jsonl`) that writes to a temp file in the same directory, fsyncs both file and parent directory, preserves permissions, and supports crash-safe resume by line offset.",
+    "Python으로 `safetensors` 파일의 헤더 JSON만 읽어 전체 텐서 목록, dtype 분포, 총 바이트 크기, 샤드 간 키 중복 여부를 0.1초 안에 감사하는 무의존성 스크립트를 작성해 줘.",
+    "Return strictly a valid JSON array of 10 structured tool-call definitions (OpenAI function-calling schema) for a homelab operations assistant managing Proxmox VMs, PBS backups, Tailscale nodes, and systemd timers.",
+    "Write a PyTorch custom `torch.autograd.Function` implementing chunked cross-entropy loss over vocabulary size `V=120832` without materializing `[B*T, V]` FP32 logits, verified against `F.cross_entropy` on random inputs.",
+    "TypeScript와 Zod로 다중 워크스페이스 설정 파일(`manifest.repo.yaml`, `manifest.local.yaml`)을 파싱·병합하고 누락된 환경변수와 타입 오류를 사람이 읽기 쉬운 경로별 에러 메시지로 출력하는 검증기를 작성해 줘.",
+    "출력은 오직 유효한 JSON 객체 하나만 반환해 줘. 분산 학습 실행 스펙(`run_id`, `topology`, `optimizer`, `loss_terms`, `checkpointing`, `eval_hooks`)을 2노드 TP=2 환경 기준으로 작성해 줘.",
+    "Write a Python implementation of a deterministic weighted reservoir sampler and stratified train/val splitter over streaming JSONL corpora with exact domain quota guarantees and unit tests.",
+    "Go로 ConnectX-7 RoCE 링크 및 HTTP 헬스 엔드포인트를 5초 주기로 감시하고, 연속 실패 임계값 초과 시 Discord Webhook으로 중복 억제(cooldown) 알림을 보내는 경량 워치독을 작성해 줘.",
+    "Return strictly a valid JSON object summarizing an incident postmortem (`incident_id`, `severity`, `timeline`, `root_cause`, `contributing_factors`, `action_items` with owner and due_date) for a memory compaction stall on a UMA GPU server.",
 )
 
 
@@ -495,45 +612,76 @@ def format_hy41_chat_segments(
     thinking_mode: str,
     finish_reason: str | None = "stop",
 ) -> tuple[str, str, str]:
-    """Render exact `Hy4.1-flash` `(prompt_prefix, assistant_suffix, full_transcript)`.
+    """Render exact `Hy4.1-flash` (`chat_template.jinja`) `(prompt_prefix, assistant_suffix, full_transcript)`.
 
-    Follows `tools/openrouter_reference.py:_format_hy41_chat_turn`:
-      - Never appends EOS (`<|hy_place▁holder▁no▁2|>`) when `finish_reason == 'length'`.
-      - Never closes `</think>` when truncated inside `<think>` (`content == ''`).
-      - Handles inline `<think>...</think>` if the upstream did not split `reasoning`.
+    Matches `Xylolabs-Hy4.1-flash-NVFP4/chat_template.jinja` byte-for-byte:
+      - Leading system message embeds `<｜reasoning_mode:opensource｜>reasoning_effort:{high|no_think}`.
+      - `prompt_prefix` ends at the exact generation prompt boundary:
+        * `high`:     `<｜hy_start:opensource｜>assistant<｜hy_middle:opensource｜><think:opensource>`
+        * `no_think`: `<｜hy_start:opensource｜>assistant<｜hy_middle:opensource｜><think:opensource></think:opensource>`
+      - `assistant_suffix` contains ONLY model-emitted tokens:
+        * `high` (complete): `{reasoning}</think:opensource>{content}<｜hy_end:opensource｜>`
+        * `high` (truncated inside think): `{reasoning}` (no closing tag, no EOS)
+        * `no_think`: `{content}<｜hy_end:opensource｜>` (no EOS if `finish_reason == 'length'`)
     """
-    if not reasoning and content.startswith("<think>"):
-        end_tag = "</think>"
-        pos = content.find(end_tag)
-        if pos != -1:
-            reasoning = content[len("<think>") : pos].strip("\n")
-            content = content[pos + len(end_tag) :].lstrip("\n")
-        else:
-            reasoning = content[len("<think>") :].lstrip("\n")
-            content = ""
+    if not reasoning:
+        for b_tag, e_tag in ((HY41_THINK_BEGIN, HY41_THINK_END), ("<think>", "</think>")):
+            if content.startswith(b_tag):
+                pos = content.find(e_tag)
+                if pos != -1:
+                    reasoning = content[len(b_tag) : pos]
+                    content = content[pos + len(e_tag) :]
+                else:
+                    reasoning = content[len(b_tag) :]
+                    content = ""
+                break
 
-    parts: list[str] = ["<|startoftext|>"]
-    for m in messages:
+    effort = "no_think" if thinking_mode == "no_think" else "high"
+    has_leading_system = bool(messages) and messages[0].get("role") == "system"
+    parts: list[str] = []
+    if not has_leading_system:
+        parts.append(
+            f"{HY41_START_TOKEN}system{HY41_MIDDLE_TOKEN}"
+            f"{HY41_REASONING_MODE}reasoning_effort:{effort}"
+            f"{HY41_EOS_TOKEN}"
+        )
+    for i, m in enumerate(messages):
         role = m.get("role", "user")
         txt = m.get("content", "")
         if role == "system":
-            parts.append(f"<|hy_System|>{txt}")
+            if i == 0:
+                parts.append(
+                    f"{HY41_START_TOKEN}system{HY41_MIDDLE_TOKEN}"
+                    f"{txt}{HY41_REASONING_MODE}reasoning_effort:{effort}"
+                    f"{HY41_EOS_TOKEN}"
+                )
+            else:
+                parts.append(f"{HY41_START_TOKEN}system{HY41_MIDDLE_TOKEN}{txt}{HY41_EOS_TOKEN}")
         elif role == "user":
-            parts.append(f"<|hy_User|>{txt}")
+            parts.append(f"{HY41_START_TOKEN}user{HY41_MIDDLE_TOKEN}{txt}{HY41_EOS_TOKEN}")
         elif role == "assistant":
-            parts.append(f"<|hy_Assistant|>{txt}{HY41_EOS_TOKEN}")
-    parts.append("<|hy_Assistant|>")
+            parts.append(
+                f"{HY41_START_TOKEN}assistant{HY41_MIDDLE_TOKEN}"
+                f"{HY41_THINK_BEGIN}{HY41_THINK_END}{txt}{HY41_EOS_TOKEN}"
+            )
+        else:
+            parts.append(f"{HY41_START_TOKEN}{role}{HY41_MIDDLE_TOKEN}{txt}{HY41_EOS_TOKEN}")
+
+    if effort == "no_think":
+        parts.append(f"{HY41_START_TOKEN}assistant{HY41_MIDDLE_TOKEN}{HY41_THINK_BEGIN}{HY41_THINK_END}")
+    else:
+        parts.append(f"{HY41_START_TOKEN}assistant{HY41_MIDDLE_TOKEN}{HY41_THINK_BEGIN}")
     prompt_prefix = "".join(parts)
 
     is_truncated = finish_reason == "length"
     eos = "" if is_truncated else HY41_EOS_TOKEN
-    if thinking_mode == "high":
+    if effort == "high":
         if content or not is_truncated:
-            assistant_suffix = f"<think>\n{reasoning}\n</think>\n{content}{eos}"
+            assistant_suffix = f"{reasoning}{HY41_THINK_END}{content}{eos}"
         else:
-            assistant_suffix = f"<think>\n{reasoning}"
+            assistant_suffix = f"{reasoning}"
     else:
-        assistant_suffix = f"<think>\n\n</think>\n{content}{eos}"
+        assistant_suffix = f"{content}{eos}"
     return prompt_prefix, assistant_suffix, prompt_prefix + assistant_suffix
 
 
@@ -604,9 +752,15 @@ class LocalOrRemoteTokenizer:
                     rendered_prompt = None
 
                 if rendered_prompt:
-                    # Deduplicate any `<think>` prefix already emitted by `apply_chat_template`
+                    # Deduplicate any think prefix if caller passed legacy suffix
                     rem = asst_suffix
-                    for pfx in ("<think>\n\n</think>\n", "<think>\n", "<think>"):
+                    for pfx in (
+                        f"{HY41_THINK_BEGIN}{HY41_THINK_END}",
+                        HY41_THINK_BEGIN,
+                        "<think>\n\n</think>\n",
+                        "<think>\n",
+                        "<think>",
+                    ):
                         if rendered_prompt.endswith(pfx) and rem.startswith(pfx):
                             rem = rem[len(pfx) :]
                             break
@@ -1032,8 +1186,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--domain-weights", default="ko_prose=0.35,en_prose=0.25,reasoning_math_swe=0.25,code_structured=0.15")
     ap.add_argument("--temperature", type=float, default=0.9)
     ap.add_argument("--top-p", type=float, default=1.0)
-    ap.add_argument("--max-tokens", type=int, default=2048)
-    ap.add_argument("--min-response-tokens", type=int, default=32)
+    ap.add_argument("--max-tokens", type=int, default=3840)
+    ap.add_argument("--min-response-tokens", type=int, default=64)
     ap.add_argument("--concurrency", type=int, default=0, help="Concurrent workers (default: 32 for OpenRouter/LiteLLM, 8 for local tp2.sh)")
     ap.add_argument("--retries", type=int, default=4)
     ap.add_argument("--request-timeout", type=float, default=360.0)
