@@ -951,6 +951,7 @@ class HeadwiseMuonAdamW:
         muon_matched_adamw_rms: float = 0.2,
         gate12_lr_mult: float = 1.0,
         norm_1d_lr_mult: float = 1.0,
+        head_lr_mult: float = 1.0,
         conf_lr_mult: float = 1.0,
     ) -> None:
         self.model = model
@@ -969,6 +970,7 @@ class HeadwiseMuonAdamW:
         self.muon_matched_adamw_rms = float(muon_matched_adamw_rms)
         self.gate12_lr_mult = float(gate12_lr_mult)
         self.norm_1d_lr_mult = float(norm_1d_lr_mult)
+        self.head_lr_mult = float(head_lr_mult)
         self.conf_lr_mult = float(conf_lr_mult)
         self.step_count = 0
 
@@ -1017,6 +1019,9 @@ class HeadwiseMuonAdamW:
             elif mp.ndim <= 1:
                 lr_m = self.norm_1d_lr_mult
                 wd = 0.0
+            elif pname.startswith("logit_correction.") or pname.startswith("mtp_fusion.eh_proj"):
+                lr_m = self.head_lr_mult
+                wd = float(adamw_weight_decay)
             else:
                 lr_m = 1.0
                 wd = float(adamw_weight_decay)
@@ -2643,12 +2648,13 @@ def run_training_cli(argv: list[str] | None = None) -> int:
     ap.add_argument("--stage", type=int, choices=(1, 2), default=2, help="1=heads only (~65M), 2=full 5L+heads (~0.85B)")
     ap.add_argument("--objective", choices=("serving-greedy", "lk-tv"), default="serving-greedy")
     ap.add_argument("--optimizer", choices=("muon", "adamw"), default="adamw")
-    ap.add_argument("--lr", type=float, default=1.5e-5)
-    ap.add_argument("--min-lr", type=float, default=1.5e-6)
+    ap.add_argument("--lr", type=float, default=3.0e-6)
+    ap.add_argument("--min-lr", type=float, default=5.0e-7)
     ap.add_argument("--warmup-ratio", type=float, default=0.08)
-    ap.add_argument("--gate12-lr-mult", type=float, default=0.02, help="LR multiplier on tiny mtp_fusion.gate1/gate2 (~3e-4 std)")
+    ap.add_argument("--gate12-lr-mult", type=float, default=0.05, help="LR multiplier on tiny mtp_fusion.gate1/gate2 (~3e-4 std)")
     ap.add_argument("--norm-1d-lr-mult", type=float, default=0.25, help="LR multiplier on 1-D RMSNorm/gate/slot_scale/sink params")
-    ap.add_argument("--conf-lr-mult", type=float, default=4.0, help="LR multiplier on detached confidence_head calibration layer")
+    ap.add_argument("--head-lr-mult", type=float, default=2.5, help="LR multiplier on logit_correction & mtp_fusion.eh_proj heads")
+    ap.add_argument("--conf-lr-mult", type=float, default=10.0, help="LR multiplier on detached confidence_head calibration layer")
     ap.add_argument("--muon-weight-decay", type=float, default=0.01)
     ap.add_argument("--adamw-weight-decay", type=float, default=0.0)
     ap.add_argument("--max-grad-norm", type=float, default=0.5)
@@ -2659,12 +2665,12 @@ def run_training_cli(argv: list[str] | None = None) -> int:
     ap.add_argument("--num-anchors", type=int, default=48)
     ap.add_argument("--anchor-chunk", type=int, default=12)
     ap.add_argument("--temperature", type=float, default=0.9)
-    ap.add_argument("--kl-temperature", type=float, default=0.7)
-    ap.add_argument("--reverse-kl-weight", type=float, default=0.35)
-    ap.add_argument("--topk", type=int, default=256)
+    ap.add_argument("--kl-temperature", type=float, default=1.0)
+    ap.add_argument("--reverse-kl-weight", type=float, default=0.0)
+    ap.add_argument("--topk", type=int, default=1024)
     ap.add_argument("--no-topk-tail-bucket", action="store_true")
     ap.add_argument("--lk-eta", type=float, default=3.0)
-    ap.add_argument("--dpace-alpha", type=float, default=0.35)
+    ap.add_argument("--dpace-alpha", type=float, default=0.60)
     ap.add_argument("--e2e-tv-weight", type=float, default=0.5)
     ap.add_argument("--loss-blend", choices=("convex", "additive"), default="convex")
     ap.add_argument("--e2e-warmup-steps", type=int, default=0)
@@ -2894,6 +2900,7 @@ def run_training_cli(argv: list[str] | None = None) -> int:
         max_grad_norm=args.max_grad_norm,
         gate12_lr_mult=args.gate12_lr_mult,
         norm_1d_lr_mult=args.norm_1d_lr_mult,
+        head_lr_mult=args.head_lr_mult,
         conf_lr_mult=args.conf_lr_mult,
     )
     loss_fn = DFly21AcceptanceLoss(

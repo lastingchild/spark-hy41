@@ -36,29 +36,29 @@ SIDECAR_OUT="${DFLY_OVERRIDE_PATH:-$RUN_DIR/dfly21_override.safetensors}"
 TRAIN_CONTAINER="${TRAIN_CONTAINER_NAME:-hy41-dfly21-cpt}"
 SERVE_CONTAINER="${CONTAINER_NAME:-hy41-tp2}"
 
-# Serving-aligned warm-start CPT hyperparameters (`serving-greedy` Top-256 Jeffreys KL + holdout gate)
+# Serving-aligned warm-start CPT hyperparameters (`serving-greedy` Pure Top-1024 Forward KL + holdout gate)
 STAGE="${DFLY21_STAGE:-2}"                       # 1 = fast heads (mtp_fusion+logit_correction+confidence_head), 2 = full 5L+heads 0.85B CPT
-OBJECTIVE="${DFLY21_OBJECTIVE:-serving-greedy}"  # serving-greedy = scale-preserving Top-K Jeffreys KL + P_0.9(argmax) D-PACE & conf calibration
-OPTIMIZER="${DFLY21_OPTIMIZER:-adamw}"           # scale-aware FP32-master AdamW (protects 3e-4 gate1/gate2 & 0.19 RMSNorms)
-LR="${DFLY21_LR:-1.5e-5}"
-MIN_LR="${DFLY21_MIN_LR:-1.5e-6}"
+OBJECTIVE="${DFLY21_OBJECTIVE:-serving-greedy}"  # serving-greedy = marginal-exact Top-K Forward KL (T_kl=1.0, rev_kl=0.0) + P_0.9(argmax) D-PACE & conf calibration
+OPTIMIZER="${DFLY21_OPTIMIZER:-adamw}"           # scale-aware FP32-master AdamW (trunk 3e-6, heads 2.5x=7.5e-6, conf 10x=3e-5, gate1/2 0.05x)
+LR="${DFLY21_LR:-3.0e-6}"
+MIN_LR="${DFLY21_MIN_LR:-5.0e-7}"
 WARMUP_RATIO="${DFLY21_WARMUP_RATIO:-0.08}"
-EPOCHS="${DFLY21_EPOCHS:-2}"
-MAX_STEPS="${DFLY21_MAX_STEPS:-0}"               # 0 = full epochs
+EPOCHS="${DFLY21_EPOCHS:-1}"
+MAX_STEPS="${DFLY21_MAX_STEPS:-240}"             # 240 steps (~960 unique rollouts) keeps trunk inside zero-forgetting window
 GRAD_ACCUM="${DFLY21_GRAD_ACCUM:-4}"
 MAX_SEQ_LEN="${DFLY21_MAX_SEQ_LEN:-4608}"
 NUM_ANCHORS="${DFLY21_NUM_ANCHORS:-48}"
 ANCHOR_CHUNK="${DFLY21_ANCHOR_CHUNK:-12}"
 TEMPERATURE="${DFLY21_TEMPERATURE:-0.9}"
-KL_TEMPERATURE="${DFLY21_KL_TEMPERATURE:-0.7}"
-REVERSE_KL_WEIGHT="${DFLY21_REVERSE_KL_WEIGHT:-0.35}"
-TOPK="${DFLY21_TOPK:-256}"
+KL_TEMPERATURE="${DFLY21_KL_TEMPERATURE:-1.0}"
+REVERSE_KL_WEIGHT="${DFLY21_REVERSE_KL_WEIGHT:-0.0}"
+TOPK="${DFLY21_TOPK:-1024}"
 LK_ETA="${DFLY21_LK_ETA:-3.0}"
-DPACE_ALPHA="${DFLY21_DPACE_ALPHA:-0.35}"
+DPACE_ALPHA="${DFLY21_DPACE_ALPHA:-0.60}"
 E2E_TV_WEIGHT="${DFLY21_E2E_TV_WEIGHT:-0.5}"
 CONF_WEIGHT="${DFLY21_CONF_WEIGHT:-0.15}"
 VAL_ANCHORS="${DFLY21_VAL_ANCHORS:-24}"
-EVAL_EVERY="${DFLY21_EVAL_EVERY:-50}"
+EVAL_EVERY="${DFLY21_EVAL_EVERY:-30}"
 NUM_PROMPTS="${DFLY21_NUM_PROMPTS:-8000}"
 MAX_TOKENS="${DFLY21_MAX_TOKENS:-4096}"
 HIGH_THINK_RATIO="${DFLY21_HIGH_THINK_RATIO:-0.61}"
