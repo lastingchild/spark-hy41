@@ -311,7 +311,8 @@ __global__ __launch_bounds__(256) void roce_add_sys_bf16_v4_kernel(
 //    - Supports arbitrary `-1` positions (leading `-1`s in FlashWindowIndexer
 //      and trailing/interior `-1`s in FlashCompressedIndexer) via 1-pass
 //      active-chunk bitmask compaction (`capacity <= 4096` = `128` chunks).
-//    - Writes directly to `[rows, num_heads, 512]` BF16 with `__stcs` (0 transpose).
+//    - Writes directly to `[rows, num_heads, 512]` BF16 with L2-retaining 128-bit stores
+//      (0 transpose; keeps output warm in L2 for immediate `_v_up_proj` consumption).
 // =============================================================================
 
 constexpr int kMlaMaxChunks = 128;  // up to 4096 top-k / window capacity
@@ -694,9 +695,9 @@ __global__ void __launch_bounds__(256, 1) sink_mla_extend_bf16_32h_kernel(
 #pragma unroll
   for (int hi = 0; hi < 4; ++hi) {
     const int h = warp_id * 4 + hi;
-    __nv_bfloat16* dst_row = out_ptr + (row * 32 + h) * 512;
-    __stcs(reinterpret_cast<uint4*>(dst_row) + lane, sm.smK_nope[h][lane]);
-    __stcs(reinterpret_cast<uint4*>(dst_row) + 32 + lane, sm.smK_nope[h][32 + lane]);
+    uint4* dst_vec = reinterpret_cast<uint4*>(out_ptr + (row * 32 + h) * 512);
+    dst_vec[lane] = sm.smK_nope[h][lane];
+    dst_vec[32 + lane] = sm.smK_nope[h][32 + lane];
   }
 }
 
@@ -1069,9 +1070,9 @@ __global__ void __launch_bounds__(256, 1) sink_mla_extend_bf16_16h_kernel(
 #pragma unroll
   for (int hi = 0; hi < 2; ++hi) {
     const int h = warp_id * 2 + hi;
-    __nv_bfloat16* dst_row = out_ptr + (row * 16 + h) * 512;
-    __stcs(reinterpret_cast<uint4*>(dst_row) + lane, sm.smK_nope[h][lane]);
-    __stcs(reinterpret_cast<uint4*>(dst_row) + 32 + lane, sm.smK_nope[h][32 + lane]);
+    uint4* dst_vec = reinterpret_cast<uint4*>(out_ptr + (row * 16 + h) * 512);
+    dst_vec[lane] = sm.smK_nope[h][lane];
+    dst_vec[32 + lane] = sm.smK_nope[h][32 + lane];
   }
 }
 

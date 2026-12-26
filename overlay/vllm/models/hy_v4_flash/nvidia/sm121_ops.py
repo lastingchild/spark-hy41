@@ -31,9 +31,9 @@ def _parse_int(name: str, default: int) -> int:
 
 
 _MLA_EXTEND_MODE: int = _parse_int("SPARK_HY41_SM121_MLA_EXTEND", 0)
-_MLA_SWA_MIN_ROWS: int = max(1, _parse_int("SPARK_HY41_SM121_MLA_SWA_MIN_ROWS", 16))
+_MLA_SWA_MIN_ROWS: int = max(1, _parse_int("SPARK_HY41_SM121_MLA_SWA_MIN_ROWS", 65))
 _MLA_SPARSE_MIN_ROWS: int = max(
-    1, _parse_int("SPARK_HY41_SM121_MLA_SPARSE_MIN_ROWS", 32)
+    1, _parse_int("SPARK_HY41_SM121_MLA_SPARSE_MIN_ROWS", 65)
 )
 _ENABLE_ONESHOT_NORM: bool = _parse_flag("SPARK_HY41_SM121_ONESHOT_NORM")
 _ENABLE_ROCE_SPLIT_PREFILL: bool = _parse_flag(
@@ -142,7 +142,11 @@ def try_sink_mla_extend_bf16(
 ) -> torch.Tensor | None:
     """Run SM121 Tensor-Core sink-aware MLA prefill extend if eligible."""
     mode, swa_min_rows, sparse_min_rows = _mla_extend_settings()
-    if mode <= 0 or not has_sm121_op("sink_mla_extend_bf16"):
+    if (
+        mode <= 0
+        or torch.cuda.is_current_stream_capturing()
+        or not has_sm121_op("sink_mla_extend_bf16")
+    ):
         return None
     if (
         q.ndim != 3

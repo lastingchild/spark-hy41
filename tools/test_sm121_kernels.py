@@ -1275,6 +1275,156 @@ def test_wave8_sparse_16h_sink_mha_and_copy_gate(device: torch.device) -> None:
     print("[PASS] 16h Sparse swa_sink_mha_prefill_bf16 (win=2048) & copy_alloc_hy41 anti-hijack gate")
 
 
+
+
+def test_wave9b_sp_and_packed_fp4_moe_ops(device: torch.device) -> None:
+    torch.manual_seed(20261226)
+    # 1. 64h SWA SP Full-Heads (`swa_sink_mha_prefill_bf16_offset` Rank-0 + Rank-1 == 0-ULP full 64h)
+    heads = 64
+    win = 512
+    prefix_cap = 512
+    q_lens = [300, 700, 600]  # total_q = 1600 -> half_q = 800 splits right inside req 1!
+    ctx_lens = [0, 640, 128]
+    num_reqs = len(q_lens)
+    q_starts = [0]
+    for ql in q_lens:
+        q_starts.append(q_starts[-1] + ql)
+    total_q = q_starts[-1]
+    half_q = total_q // 2
+    seq_lens = [ctx_lens[i] + q_lens[i] for i in range(num_reqs)]
+
+    q_start_t = torch.tensor(q_starts, dtype=torch.int32, device=device)
+    seq_lens_t = torch.tensor(seq_lens, dtype=torch.int32, device=device)
+    q_full = (torch.randn((total_q, heads, 256), dtype=torch.float32, device=device) * 0.3).to(torch.bfloat16)
+    q_kv = (torch.randn((total_q, heads, 448), dtype=torch.float32, device=device) * 0.3).to(torch.bfloat16)
+    q_kpe = (torch.randn((total_q, 64), dtype=torch.float32, device=device) * 0.3).to(torch.bfloat16)
+    p_kv = (torch.randn((num_reqs * prefix_cap, heads, 448), dtype=torch.float32, device=device) * 0.3).to(
+        torch.bfloat16
+    )
+    p_kpe = (torch.randn((num_reqs * prefix_cap, 64), dtype=torch.float32, device=device) * 0.3).to(torch.bfloat16)
+    sinks = torch.randn((heads,), dtype=torch.float32, device=device)
+    sm_scale = 256**-0.5
+
+    out_full = torch.empty((total_q, heads, 256), dtype=torch.bfloat16, device=device)
+    torch.ops.hy41_sm121.swa_sink_mha_prefill_bf16(
+        q_full, q_kv, q_kpe, p_kv, p_kpe, q_start_t, seq_lens_t, sinks, out_full, sm_scale, win, prefix_cap
+    )
+
+    out_r0 = torch.empty((half_q, heads, 256), dtype=torch.bfloat16, device=device)
+    torch.ops.hy41_sm121.swa_sink_mha_prefill_bf16_offset(
+        q_full[:half_q],
+        q_kv[:half_q],
+        q_kpe,
+        p_kv,
+        p_kpe,
+        q_start_t,
+        seq_lens_t,
+        sinks,
+        out_r0,
+        sm_scale,
+        win,
+        prefix_cap,
+        0,
+        0,
+    )
+    kv_off_r1 = max(0, half_q - (win - 1))
+    out_r1 = torch.empty((total_q - half_q, heads, 256), dtype=torch.bfloat16, device=device)
+    torch.ops.hy41_sm121.swa_sink_mha_prefill_bf16_offset(
+        q_full[half_q:],
+        q_kv[kv_off_r1:],
+        q_kpe,
+        p_kv,
+        p_kpe,
+        q_start_t,
+        seq_lens_t,
+        sinks,
+        out_r1,
+        sm_scale,
+        win,
+        prefix_cap,
+        half_q,
+        kv_off_r1,
+    )
+    assert torch.equal(torch.cat([out_r0, out_r1], dim=0), out_full), "64h SWA SP offset kernel 0-ULP mismatch"
+
+    # 2. Strided packed `[M, 576]` `fused_mrope_norm_hy41_bf16` parity vs contiguous outputs
+    m_tok = 128
+    q_c = torch.randn((m_tok, 1536), dtype=torch.bfloat16, device=device)
+    kv_lora = torch.randn((m_tok, 576), dtype=torch.bfloat16, device=device)
+    qw = torch.ones((1536,), dtype=torch.bfloat16, device=device)
+    kvw = torch.ones((512,), dtype=torch.bfloat16, device=device)
+    rpos = torch.arange(m_tok, dtype=torch.int64, device=device)
+    cs = torch.randn((256, 64), dtype=torch.float32, device=device)
+    q_o1 = torch.empty((m_tok, 1536), dtype=torch.bfloat16, device=device)
+    kv_o1 = torch.empty((m_tok, 512), dtype=torch.bfloat16, device=device)
+    kpe_o1 = torch.empty((m_tok, 64), dtype=torch.bfloat16, device=device)
+    torch.ops.hy41_sm121.fused_mrope_norm_hy41_bf16(q_c, kv_lora, qw, kvw, rpos, cs, 1e-6, 1e-6, q_o1, kv_o1, kpe_o1)
+    q_o2 = torch.empty((m_tok, 1536), dtype=torch.bfloat16, device=device)
+    kv_pack = torch.empty((m_tok, 576), dtype=torch.bfloat16, device=device)
+    torch.ops.hy41_sm121.fused_mrope_norm_hy41_bf16(
+        q_c, kv_lora, qw, kvw, rpos, cs, 1e-6, 1e-6, q_o2, kv_pack[:, :512], kv_pack[:, 512:]
+    )
+    assert torch.equal(q_o1, q_o2) and torch.equal(kv_pack[:, :512], kv_o1) and torch.equal(kv_pack[:, 512:], kpe_o1)
+
+    # 3. `pack/unpack_moe_sp_latent_route_hy41` 0-ULP round-trip (with strided latent input)
+    big_slab = torch.randn((m_tok, 3072), dtype=torch.bfloat16, device=device)
+    lat_in = big_slab[:, :1536]  # strided!
+    tw_in = torch.rand((m_tok, 16), dtype=torch.float32, device=device)
+    ti_in = torch.randint(0, 512, (m_tok, 16), dtype=torch.int32, device=device)
+    pack_buf = torch.empty((m_tok, 1600), dtype=torch.bfloat16, device=device)
+    torch.ops.hy41_sm121.pack_moe_sp_latent_route_hy41(lat_in, tw_in, ti_in, pack_buf)
+    lat_out = torch.empty((m_tok, 1536), dtype=torch.bfloat16, device=device)
+    tw_out = torch.empty_like(tw_in)
+    ti_out = torch.empty_like(ti_in)
+    torch.ops.hy41_sm121.unpack_moe_sp_latent_route_hy41(pack_buf, lat_out, tw_out, ti_out)
+    assert torch.equal(lat_in, lat_out) and torch.equal(tw_in, tw_out) and torch.equal(ti_in, ti_out)
+
+    # 4. `build_moe_window_tiles_hy41` + `nvfp4_quant_bf16_hy41` + `clamped_swiglu_nvfp4_quant_bf16_hy41`
+    #    + `moe_l2_combine_cast_zero_f32_bf16_hy41`
+    win_m = 256
+    block_m = 64
+    max_padded = win_m * 16 + 512 * block_m
+    max_tiles = max_padded // block_m
+    counts = torch.empty((512,), dtype=torch.int32, device=device)
+    pad_starts = torch.empty((512,), dtype=torch.int32, device=device)
+    pair_slots = torch.empty((win_m * 16,), dtype=torch.int32, device=device)
+    sorted_tids = torch.empty((max_padded,), dtype=torch.int32, device=device)
+    sorted_w = torch.empty((max_padded,), dtype=torch.float32, device=device)
+    tile_exp = torch.empty((max_tiles,), dtype=torch.int32, device=device)
+    tile_moff = torch.empty((max_tiles,), dtype=torch.int32, device=device)
+    meta = torch.empty((4,), dtype=torch.int32, device=device)
+    tids_win = torch.randint(0, 512, (win_m, 16), dtype=torch.int32, device=device)
+    tw_win = torch.rand((win_m, 16), dtype=torch.float32, device=device)
+    torch.ops.hy41_sm121.build_moe_window_tiles_hy41(
+        tids_win, tw_win, counts, pad_starts, pair_slots, sorted_tids, sorted_w, tile_exp, tile_moff, meta, block_m
+    )
+    tot_padded = int(meta[0].item())
+    tot_tiles = int(meta[1].item())
+    act_exps = int(meta[2].item())
+    assert tot_padded == tot_tiles * block_m and act_exps > 0
+    valid_mask = sorted_tids[:tot_padded] >= 0
+    assert int(valid_mask.sum().item()) == win_m * 16
+
+    x_bf16 = (torch.randn((win_m, 1536), dtype=torch.float32, device=device) * 0.8).to(torch.bfloat16)
+    x_fp4 = torch.empty((win_m, 768), dtype=torch.uint8, device=device)
+    x_sf = torch.empty((win_m, 96), dtype=torch.uint8, device=device)
+    x_gs = torch.zeros((1,), dtype=torch.float32, device=device)
+    torch.ops.hy41_sm121.nvfp4_quant_bf16_hy41(x_bf16, x_fp4, x_sf, x_gs)
+    assert float(x_gs.item()) > 0.0
+
+    gu = (torch.randn((max_padded, 1536), dtype=torch.float32, device=device) * 1.5).to(torch.bfloat16)
+    inter_fp4 = torch.empty((max_padded, 384), dtype=torch.uint8, device=device)
+    inter_sf = torch.empty((max_padded, 48), dtype=torch.uint8, device=device)
+    torch.ops.hy41_sm121.clamped_swiglu_nvfp4_quant_bf16_hy41(gu, meta, inter_fp4, inter_sf, 10.0)
+
+    acc_f32 = torch.randn((win_m, 1536), dtype=torch.float32, device=device)
+    expected_bf16 = acc_f32.to(torch.bfloat16)
+    out_bf16 = torch.empty((win_m, 1536), dtype=torch.bfloat16, device=device)
+    torch.ops.hy41_sm121.moe_l2_combine_cast_zero_f32_bf16_hy41(acc_f32, out_bf16)
+    assert torch.equal(out_bf16, expected_bf16) and float(acc_f32.abs().max().item()) == 0.0
+    print("[PASS] Wave 9b 64h SWA SP offset MHA, MoE SP pack/unpack, window tiler, NVFP4 quant & L2 combine")
+
+
 def main() -> None:
     so_arg = sys.argv[1] if len(sys.argv) > 1 else None
     _load_ops(so_arg)
@@ -1297,7 +1447,8 @@ def main() -> None:
     test_wave8_linear_w8a16_ptpc(dev)
     test_wave8_engram_gated_update_carry(dev)
     test_wave8_sparse_16h_sink_mha_and_copy_gate(dev)
-    print("All 21 SM121 CUDA kernel numerical parity tests PASSED.")
+    test_wave9b_sp_and_packed_fp4_moe_ops(dev)
+    print("All 22 SM121 CUDA kernel numerical parity tests PASSED.")
 
 
 if __name__ == "__main__":

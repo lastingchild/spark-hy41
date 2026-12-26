@@ -356,8 +356,18 @@ for op_name in (
     "fused_sigmoid_gate_mul_fp8_quant_bf16",
     "unpack_swa_prefix_fp8_ds_mla_bf16",
     "swa_sink_mha_prefill_bf16",
+    "swa_sink_mha_prefill_bf16_offset",
+    "pack_moe_sp_latent_route_hy41",
+    "unpack_moe_sp_latent_route_hy41",
     "roce_split_allgather_bf16",
     "roce_split_reducescatter_rmsnorm_bf16",
+    "roce_split_rs_begin_bf16",
+    "roce_split_rs_finish_plain_bf16",
+    "build_moe_window_tiles_hy41",
+    "nvfp4_quant_bf16_hy41",
+    "clamped_swiglu_nvfp4_quant_bf16_hy41",
+    "unswizzle_humming_active_experts_fp4_hy41",
+    "moe_l2_combine_cast_zero_f32_bf16_hy41",
 ):
     assert hasattr(torch.ops.hy41_sm121, op_name), f"missing op {op_name}"
 
@@ -367,6 +377,7 @@ import vllm.models.hy_v4_flash.glp as hy_glp
 import vllm.models.hy_v4_flash.tilelang_glp as hy_tl_glp
 import vllm.models.hy_v4_flash.nvidia.l2_discard as hy_l2
 import vllm.models.hy_v4_flash.nvidia.sm121_ops as hy_sm121
+import vllm.models.hy_v4_flash.nvidia.prefill_moe_fp4 as hy_pf_moe
 import vllm.models.hy_v4_flash.nvidia.ytree_hy41 as hy_ytree
 import vllm.models.hy_v4_flash.nvidia.copy_hy41 as hy_copy
 from vllm.models.deepseek_v41.nvidia.model_state import DeepseekV41ModelState

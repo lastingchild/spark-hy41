@@ -155,3 +155,20 @@ In Wave 3A (`53.0 ms` `structured`, `56.9 ms` `prose`, `59.0 ms` `code` vs `~45.
    - Even under `draft sampling=greedy` (`draft_logits = None`), `DFly2.1` performs `1` `[7B, 120832]` AllGather in `compute_logits` + `7` `[B, 120832]` AllGathers in `logit_correction.out_proj` (`6.77 MB/step` at `C=1`, `54.1 MB/step` at `C=8`). Keeping `base_logits + delta` TP-sharded (`[B, 60416]`) and reducing local `(max_val, argmax_id)` (`16 B`) eliminates all `8` draft vocab AllGathers (`0-ULP`, **`-1.25 ms/step` at `C=1`, `-6+ ms/step` at `C=8`**).
 4. **Triton `_fused_norm_rope_kernel` Dispatch (`37.2 ms / 28 = 1.33 ms/step`, `47` calls/step)**:
    - Replacing with an AOT zero-spill `sm_121a` CUDA kernel drops `28.3 us/call` -> `~4 us/call` (**`-1.14 ms/step`**).
+
+---
+
+## 6. Wave 9b Prefill Architecture Overhaul (`wave9b` Branch over `wave8` `e8910f5`)
+
+Wave 9b closes the remaining four structural prefill gaps identified in Section 4.1 across four cleanly separated commits while keeping `M <= 64` decode (`HummingIndexedExperts` `W4A16` @ `229.2 GB/s`, `linear_w8a16_ptpc_bf16`, `FlashSM120*`, `1-Split Y-Tree`, `CopyDrafter(31)`, `TP-Local Greedy`, `AdaptiveVerification`) and `PROFILE=lossless` **100% untouched**:
+
+1. **Commit 1 — Unified SM121 Cutlass `W8A8` Dense Prefill & Co-Located Merged Slab GEMMs (`SPARK_HY41_PREFILL_DENSE_W8A8=1`)**:
+   - Routes all `16`-aligned prefill (`M >= 129`) dense FP8 linears through `per_token_fp8_quant_bf16` + `torch.ops._C.cutlass_scaled_mm` (`195.5 TFLOP/s` FP8 Tensor-Core pipe, `SUBCHUNK_M = 4096`, reusable in-place residual scratch) over the **exact same zero-hole `256-MiB` FP8 weight slabs** (`0 B` weight duplication), and co-locates `[fused_qkv_a_proj ; linear_gate]` and `[routed_expert_down_proj ; shared_experts.gate_up_proj]` for single-launch merged GEMMs.
+2. **Commit 2 — `30`-Layer SWA `64h` SP Full-Heads & `41`-Layer Local `M/2` Latent MoE Projections (`+2.233 GiB/rank` Zero-Own-Duplication Peer Shards)**:
+   - Packs peer shards for `30` SWA layers (`+1.963 GiB/rank`) and `41` `shared_experts` (`+0.270 GiB/rank`) into `256-MiB` slabs (`KV_CACHE_MAX_BYTES = 19.00 GiB`, `HY41_NON_KV_RSS_GIB = 88.4`).
+   - Eliminates `30` SWA `[M, 3072]` AllGathers + `30` ReduceScatters (`1,152 B/tok` strided `kv_pack` DirectMesh gather + window-trimmed `kv_b` + `64h` `swa_sink_mha_prefill_bf16_offset` + rank-ordered `o_proj`), and halves all `41` replicated `routed_expert_down_proj`, `router`, and `routed_expert_up_proj` projections onto local `M/2` rows (`3,200 B/row` `pack_moe_sp_latent_route_hy41` gather + `1,536d` latent RS).
+3. **Commit 3 — Zero-Duplication Phase-Split Prefill (`M >= 129`) Packed-FP4 MoE, `12 MiB` L2 Combine & Mid-`W2` 0-SM DirectMesh RS (`prefill_moe_fp4.py`)**:
+   - Keeps `38.92 GiB/rank` NVFP4 MoE weights at **`0 B` duplication**: probes zero-copy Dual-`LayerConfig` Humming (`W4A4`/`W4A8`) first, or runs `TileLang 0.1.16` SM121 `m16n8k64.kind::mxf4nvf4.scale_vec::4X` Packed-FP4 GEMMs with startup-verified 1-expert bijective unswizzling of active experts (`1.991 MiB/exp`), 1-pass `clamped_swiglu_nvfp4_quant_bf16_hy41` (`13.5 MiB` L2-resident intermediate), and `2,048`-row (`[2048, 1536]` FP32 = **`12.0 MiB < 24 MiB` L2**) atomic FP32 combine (`0` `[M*16, 1536]` DRAM scatter/gather).
+   - Executes Peer-First `2,048`-row windows and triggers 0-SM `roce_split_rs_begin_bf16` immediately after the peer half completes so Own-Half MoE windows and local `M/2` `shared_experts` overlap behind ConnectX-7 RDMA.
+4. **Commit 4 — `12`-Layer Sparse MLA `seq > 2048` Zero-Spill `16h` Extend (`SPARK_HY41_SM121_MLA_EXTEND=2`)**:
+   - Activates `sink_mla_extend_bf16_16h_kernel` (`STACK=0, LOCAL=0`, `cp.async` double-buffered `656 B` `fp8_ds_mla` gather + `-1` chunk bitmask compaction + L2-retaining output stores into `_v_up_proj`) strictly for non-capturing `M >= 65` prefills (`seq > 2048`), eliminating `Dsv41PrefillGatherSchedule` workspace copies while preserving `DFly2.1` `L25,29,33,37,41` `topk_snapshot` and `16h` `swa_sink_mha_prefill_bf16(win=2048)` on `seq <= 2048`.
