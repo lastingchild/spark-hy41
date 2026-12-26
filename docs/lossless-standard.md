@@ -2,8 +2,8 @@
 
 All engine, kernel, communication, and speculative-decoding optimizations in `spark-hy41` are governed by a **2-Stage Active Baseline Protocol (Tier 2 + Tier 3)** across **two serving profiles** (`fp8_per_channel` ON by default in both):
 
-- **`PROFILE=reference`**: Official-spec lossless serving — **`fp8_per_channel` ON** (`334` target + `35` DFly PTPC FP8 linears, matching Tencent's official `Hy4.1-flash-INT4` / `FP8` API spec with Routed MoE in `NVFP4`) + **`W4A16` Humming MoE** + **`BF16 -> FP32` target `lm_head` pinned** (`SPARK_HY41_TARGET_LM_HEAD_FP8=0`) + **`KL=0` speculative decoding** (`1x`-weight Sparse Top-8 draft + `64 B/row` TP-local `0-KLD` sparse residual verifier + `1`-Split Y-Tree + `CopyDrafter(31)`).
-- **`PROFILE=fast`** (default): **`fp8_per_channel` ON** + **`W4A16` Humming MoE** + **`KL=0` speculative decoding** (allows validated `SPARK_HY41_TARGET_LM_HEAD_FP8=1` direct `FP8 -> FP32` target `lm_head` epilogue).
+- **`PROFILE=reference`**: Official `Hy4.1-flash-INT4`-spec lossless serving: **`fp8_per_channel` ON** (`334` target + `4` `FlashEngram` + full `DFly2.1` on-load PTPC FP8 linears + `draft.lm_head`, zero-copy `W8A8` prefill on `M >= 129`) + **`W4A16` Humming decode / `W4A8` Direct-Humming prefill MoE (`SPARK_HY41_PREFILL_MOE_MODE=w4a8`)** + **`BF16 -> FP32` target `lm_head` pinned** (`SPARK_HY41_TARGET_LM_HEAD_FP8=0`) + **`KL=0` speculative decoding** (`1x`-weight Sparse Top-8 draft + `64 B/row` TP-local `0-KLD` sparse residual verifier + `1`-Split Y-Tree + `CopyDrafter(31)`). Verified on `19,574` tokens at **`Bounded KLD = 0.057393 nats <= 0.066`**.
+- **`PROFILE=fast`** (default): **`fp8_per_channel` ON** + **full `DFly2.1` PTPC FP8** + **`W4A16` Humming decode / `W4A4` Direct-Humming prefill MoE (`SPARK_HY41_PREFILL_MOE_MODE=w4a4`)** + **validated shared `FP8 -> FP32` target `lm_head` (`SPARK_HY41_TARGET_LM_HEAD_FP8=1`)** + **`KL=0` speculative decoding**.
 
 *(Note: Tier-1 local 410 GiB BF16 layer-streaming via `tools/bf16_layer_oracle.py` is archived as optional and not required for active operations.)*
 
