@@ -10763,6 +10763,7 @@ roce_oneshot_allreduce_rmsnorm_ihc_boundary_h3072_hc4_bf16_kernel(
     float rms_eps,
     float variance_eps,
     bool round_before_norm) {
+  __shared__ __align__(16) uint4 smRu[4][384];
   __shared__ float smRed[12][10];
   __shared__ float smPre[4];
   __shared__ float smScalar;
@@ -10909,26 +10910,44 @@ roce_oneshot_allreduce_rmsnorm_ihc_boundary_h3072_hc4_bf16_kernel(
 
     const int64_t row64 = static_cast<int64_t>(row);
     const uint4* res_row = res_in_vec + row64 * (4 * 384);
+    uint4* dst_res = (res_out_vec != nullptr) ? (res_out_vec + row64 * (4 * 384)) : nullptr;
     const float4 pg = *reinterpret_cast<const float4*>(post_in_ptr + row64 * 4);
-    uint4 ru0 = ihc_fold_stream_u4(res_row[0 * 384 + tx], xu, pg.x);
-    uint4 ru1 = ihc_fold_stream_u4(res_row[1 * 384 + tx], xu, pg.y);
-    uint4 ru2 = ihc_fold_stream_u4(res_row[2 * 384 + tx], xu, pg.z);
-    uint4 ru3 = ihc_fold_stream_u4(res_row[3 * 384 + tx], xu, pg.w);
-    if (res_out_vec != nullptr) {
-      uint4* dst_res = res_out_vec + row64 * (4 * 384);
-      dst_res[0 * 384 + tx] = ru0;
-      dst_res[1 * 384 + tx] = ru1;
-      dst_res[2 * 384 + tx] = ru2;
-      dst_res[3 * 384 + tx] = ru3;
-    }
 
     float sq = 0.0f;
     float m0 = 0.0f, m1 = 0.0f, m2 = 0.0f, m3 = 0.0f;
     float m4 = 0.0f, m5 = 0.0f, m6 = 0.0f, m7 = 0.0f;
-    ihc_accum_stream_dot8(ru0, ihc_weight_ptr + 0 * 3072, col, sq, m0, m1, m2, m3, m4, m5, m6, m7);
-    ihc_accum_stream_dot8(ru1, ihc_weight_ptr + 1 * 3072, col, sq, m0, m1, m2, m3, m4, m5, m6, m7);
-    ihc_accum_stream_dot8(ru2, ihc_weight_ptr + 2 * 3072, col, sq, m0, m1, m2, m3, m4, m5, m6, m7);
-    ihc_accum_stream_dot8(ru3, ihc_weight_ptr + 3 * 3072, col, sq, m0, m1, m2, m3, m4, m5, m6, m7);
+    {
+      const uint4 ru0 = ihc_fold_stream_u4(res_row[0 * 384 + tx], xu, pg.x);
+      smRu[0][tx] = ru0;
+      if (dst_res != nullptr) {
+        dst_res[0 * 384 + tx] = ru0;
+      }
+      ihc_accum_stream_dot8(ru0, ihc_weight_ptr + 0 * 3072, col, sq, m0, m1, m2, m3, m4, m5, m6, m7);
+    }
+    {
+      const uint4 ru1 = ihc_fold_stream_u4(res_row[1 * 384 + tx], xu, pg.y);
+      smRu[1][tx] = ru1;
+      if (dst_res != nullptr) {
+        dst_res[1 * 384 + tx] = ru1;
+      }
+      ihc_accum_stream_dot8(ru1, ihc_weight_ptr + 1 * 3072, col, sq, m0, m1, m2, m3, m4, m5, m6, m7);
+    }
+    {
+      const uint4 ru2 = ihc_fold_stream_u4(res_row[2 * 384 + tx], xu, pg.z);
+      smRu[2][tx] = ru2;
+      if (dst_res != nullptr) {
+        dst_res[2 * 384 + tx] = ru2;
+      }
+      ihc_accum_stream_dot8(ru2, ihc_weight_ptr + 2 * 3072, col, sq, m0, m1, m2, m3, m4, m5, m6, m7);
+    }
+    {
+      const uint4 ru3 = ihc_fold_stream_u4(res_row[3 * 384 + tx], xu, pg.w);
+      smRu[3][tx] = ru3;
+      if (dst_res != nullptr) {
+        dst_res[3 * 384 + tx] = ru3;
+      }
+      ihc_accum_stream_dot8(ru3, ihc_weight_ptr + 3 * 3072, col, sq, m0, m1, m2, m3, m4, m5, m6, m7);
+    }
 
 #pragma unroll
     for (int mask = 16; mask >= 1; mask >>= 1) {
@@ -11001,10 +11020,10 @@ roce_oneshot_allreduce_rmsnorm_ihc_boundary_h3072_hc4_bf16_kernel(
     const float p1 = smPre[1];
     const float p2 = smPre[2];
     const float p3 = smPre[3];
-    const __nv_bfloat162* r0_2 = reinterpret_cast<const __nv_bfloat162*>(&ru0);
-    const __nv_bfloat162* r1_2 = reinterpret_cast<const __nv_bfloat162*>(&ru1);
-    const __nv_bfloat162* r2_2 = reinterpret_cast<const __nv_bfloat162*>(&ru2);
-    const __nv_bfloat162* r3_2 = reinterpret_cast<const __nv_bfloat162*>(&ru3);
+    const __nv_bfloat162* r0_2 = reinterpret_cast<const __nv_bfloat162*>(&smRu[0][tx]);
+    const __nv_bfloat162* r1_2 = reinterpret_cast<const __nv_bfloat162*>(&smRu[1][tx]);
+    const __nv_bfloat162* r2_2 = reinterpret_cast<const __nv_bfloat162*>(&smRu[2][tx]);
+    const __nv_bfloat162* r3_2 = reinterpret_cast<const __nv_bfloat162*>(&smRu[3][tx]);
 
     auto mix_pair = [&](int idx) -> float2 {
       const float2 a = __bfloat1622float2(r0_2[idx]);
