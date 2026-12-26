@@ -35,6 +35,8 @@ WEIGHTLESS_STEER_ALPHA="${WEIGHTLESS_STEER_ALPHA:-}"
 if [ -z "${WEIGHTLESS_STEER_GENERATION_DEFAULTS+x}" ]; then
   WEIGHTLESS_STEER_GENERATION_DEFAULTS='{"temperature":0.6,"top_p":0.95}'
 fi
+DFLY_OVERRIDE_PATH="${DFLY_OVERRIDE_PATH:-${SPARK_HY41_DFLY_WEIGHTS_OVERRIDE:-}}"
+SPARK_HY41_DFLY_OVERRIDE_STRICT="${SPARK_HY41_DFLY_OVERRIDE_STRICT:-1}"
 MODEL="${MODEL:-$HOME/models/Xylolabs-Hy4.1-flash-NVFP4}"
 CACHE_DIR="${CACHE_DIR:-$HOME/.cache/spark-hy41-jit}"
 NAME="${CONTAINER_NAME:-hy41-tp2}"
@@ -439,6 +441,13 @@ if [ -n "${WEIGHTLESS_STEER_PATH:-}" ]; then
   [ -n "${WEIGHTLESS_STEER_ALPHA:-}" ] && env_args+=(-e "WEIGHTLESS_STEER_ALPHA=${WEIGHTLESS_STEER_ALPHA}")
   [ -n "${WEIGHTLESS_STEER_GENERATION_DEFAULTS:-}" ] && env_args+=(-e "WEIGHTLESS_STEER_GENERATION_DEFAULTS=${WEIGHTLESS_STEER_GENERATION_DEFAULTS}")
 fi
+if [ -n "${DFLY_OVERRIDE_PATH:-}" ]; then
+  run_args+=(-v "$DFLY_OVERRIDE_PATH:/models/hy41-dfly-override.safetensors:ro")
+  env_args+=(
+    -e "SPARK_HY41_DFLY_WEIGHTS_OVERRIDE=/models/hy41-dfly-override.safetensors"
+    -e "SPARK_HY41_DFLY_OVERRIDE_STRICT=${SPARK_HY41_DFLY_OVERRIDE_STRICT}"
+  )
+fi
 for m in ${EXTRA_MOUNTS:-}; do run_args+=(-v "$m"); done
 
 read -r -a _served_model_names <<<"$SERVED_MODEL_NAME"
@@ -583,11 +592,16 @@ case "${1:-}" in
         if [ -n "${WEIGHTLESS_STEER_PATH:-}" ]; then
           steer_chk="test -f $(printf '%q' "$WEIGHTLESS_STEER_PATH")"
         fi
+        dfly_ov_chk="true"
+        if [ -n "${DFLY_OVERRIDE_PATH:-}" ]; then
+          dfly_ov_chk="test -f $(printf '%q' "$DFLY_OVERRIDE_PATH")"
+        fi
         ssh "$node" "
           set -e
           docker image inspect $(printf '%q' "$image") >/dev/null
           test -f $(printf '%q' "$MODEL/config.json")
           $steer_chk
+          $dfly_ov_chk
           sudo -n systemctl stop ${NAME}-memguard.service >/dev/null 2>&1 || true
           sudo -n systemctl reset-failed ${NAME}-memguard.service >/dev/null 2>&1 || true
           sudo -n mkdir -p $(q "$CACHE_DIR/humming" "$CACHE_DIR/dj" "$CACHE_DIR/tilelang_home" "$CACHE_DIR/hy41_av_curves")

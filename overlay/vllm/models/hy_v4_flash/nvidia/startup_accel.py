@@ -358,6 +358,8 @@ _AV_KEY_ENV_VARS: tuple[str, ...] = (
     "SPARK_HY41_TARGET_LOCAL_STOCHASTIC",
     "SPARK_HY41_DFLY_SURVIVAL_MIN_KEEP",
     "SPARK_HY41_TARGET_LM_HEAD_FP8",
+    "SPARK_HY41_DFLY_WEIGHTS_OVERRIDE",
+    "SPARK_HY41_DFLY_OVERRIDE_STRICT",
     "WEIGHTLESS_STEER_PATH",
     "SPARK_HY41_AV_CACHE_TAG",
 )
@@ -374,6 +376,28 @@ def _native_ops_digest() -> str:
     except OSError:
         pass
     return "none"
+
+
+def _dfly_override_digest() -> str:
+    ov_raw = (os.environ.get("SPARK_HY41_DFLY_WEIGHTS_OVERRIDE") or "").strip()
+    if not ov_raw:
+        return "stock"
+    ov_path = Path(ov_raw)
+    try:
+        if not ov_path.is_file():
+            return f"missing:{ov_raw}"
+        st = ov_path.stat()
+        h = hashlib.sha256()
+        h.update(f"{st.st_size}:".encode("utf-8"))
+        with ov_path.open("rb") as f:
+            head = f.read(1 << 18)
+            h.update(head)
+            if st.st_size > (1 << 18):
+                f.seek(max(0, st.st_size - (1 << 18)))
+                h.update(f.read(1 << 18))
+        return h.hexdigest()[:16]
+    except OSError:
+        return f"err:{ov_raw}"
 
 
 def _compute_av_cache_file(
@@ -411,6 +435,7 @@ def _compute_av_cache_file(
         "device": dev_name,
         "sm_count": sm_count,
         "native_ops_sha256": _native_ops_digest(),
+        "dfly_override_sha256": _dfly_override_digest(),
         "env": {k: os.environ.get(k, "") for k in _AV_KEY_ENV_VARS},
     }
     digest = hashlib.sha256(

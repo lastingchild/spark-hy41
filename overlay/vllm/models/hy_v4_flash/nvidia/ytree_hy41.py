@@ -408,7 +408,7 @@ def _prepare_ytree_hy41_batch_kernel(
     is_pure_decode = (
         (computed >= prefill)
         & (q_len == l_len)
-        & (q_len >= 3)
+        & (q_len >= 2)
         & (q_len <= MAX_Q)
     )
     # Primary child of split_d sits at q_start + split_d + 1.
@@ -419,6 +419,7 @@ def _prepare_ytree_hy41_batch_kernel(
         (~disallowed)
         & (has_tree != 0)
         & is_pure_decode
+        & (q_len >= 3)
         & pool_ok
         & (split_d >= 0)
         & (split_d < eff_trunk)
