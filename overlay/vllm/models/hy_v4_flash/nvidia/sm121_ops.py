@@ -3137,11 +3137,11 @@ def run_swa_sp_full_heads_bf16(
     gate_64h = qg_out[:, qkv_n:]
 
     # 2. Local M/2 fused q_norm + kv_norm + k_pe RoPE into contiguous [m_half, 576] kv_pack
-    pos_half = sp_shard_positions(positions)
     rotary_emb = attn_layer.rotary_emb
-    rope_pos, cos_sin = token_rope(
-        rotary_emb, pos_half, rotary_emb._match_cos_sin_cache_dtype(kv_lora)
+    rope_pos_full, cos_sin = token_rope(
+        rotary_emb, positions, rotary_emb._match_cos_sin_cache_dtype(kv_lora)
     )
+    rope_pos = sp_shard_positions(rope_pos_full).contiguous()
     mrope_packed = try_fused_mrope_norm_packed_kv_hy41_bf16(
         rope_pos,
         cos_sin,
