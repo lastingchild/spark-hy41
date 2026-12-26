@@ -1425,6 +1425,222 @@ def test_wave9b_sp_and_packed_fp4_moe_ops(device: torch.device) -> None:
     print("[PASS] Wave 9b 64h SWA SP offset MHA, MoE SP pack/unpack, window tiler, NVFP4 quant & L2 combine")
 
 
+def test_wave10_track_a_decode_ops(device: torch.device) -> None:
+    torch.manual_seed(20261227)
+    f8_max = float(torch.finfo(torch.float8_e4m3fn).max)
+
+    # 1. Commit 1: `linear_w8a16_ptpc_pair_bf16` & `linear_w8a16_ptpc_gated_bf16` (0-ULP vs standalone)
+    k_in, n1, n2 = 3072, 2112, 4096
+    w1_bf = (torch.randn((n1, k_in), dtype=torch.float32, device=device) * 0.05).to(torch.bfloat16)
+    ws1 = (w1_bf.float().abs().amax(dim=-1) / f8_max).clamp(min=1e-12).contiguous()
+    w1_f8 = ((w1_bf.float() / ws1.unsqueeze(-1)).clamp(-f8_max, f8_max)).to(torch.float8_e4m3fn).contiguous()
+
+    w2_bf = (torch.randn((n2, k_in), dtype=torch.float32, device=device) * 0.05).to(torch.bfloat16)
+    ws2 = (w2_bf.float().abs().amax(dim=-1) / f8_max).clamp(min=1e-12).contiguous()
+    w2_f8 = ((w2_bf.float() / ws2.unsqueeze(-1)).clamp(-f8_max, f8_max)).to(torch.float8_e4m3fn).contiguous()
+
+    for m in (1, 8, 16, 48, 64):
+        x = torch.randn((m, k_in), dtype=torch.bfloat16, device=device)
+        o1_ref = torch.empty((m, n1), dtype=torch.bfloat16, device=device)
+        o2_ref = torch.empty((m, n2), dtype=torch.bfloat16, device=device)
+        torch.ops.hy41_sm121.linear_w8a16_ptpc_bf16(x, w1_f8, ws1, None, None, o1_ref)
+        torch.ops.hy41_sm121.linear_w8a16_ptpc_bf16(x, w2_f8, ws2, None, None, o2_ref)
+
+        o1_pair = torch.empty_like(o1_ref)
+        o2_pair = torch.empty_like(o2_ref)
+        torch.ops.hy41_sm121.linear_w8a16_ptpc_pair_bf16(
+            x, w1_f8, ws1, o1_pair, w2_f8, ws2, o2_pair
+        )
+        assert torch.equal(o1_pair, o1_ref) and torch.equal(o2_pair, o2_ref), (
+            f"linear_w8a16_ptpc_pair_bf16 0-ULP mismatch at M={m}"
+        )
+
+        gate = torch.randn((m, k_in), dtype=torch.bfloat16, device=device)
+        res = torch.randn((m, n1), dtype=torch.bfloat16, device=device)
+        xg = torch.ops.hy41_sm121.fused_sigmoid_gate_mul_bf16(x, gate)
+        og_ref = torch.empty((m, n1), dtype=torch.bfloat16, device=device)
+        torch.ops.hy41_sm121.linear_w8a16_ptpc_bf16(xg, w1_f8, ws1, None, res, og_ref)
+        og_fused = torch.empty_like(og_ref)
+        torch.ops.hy41_sm121.linear_w8a16_ptpc_gated_bf16(
+            x, gate, w1_f8, ws1, None, res, og_fused
+        )
+        assert torch.equal(og_fused, og_ref), (
+            f"linear_w8a16_ptpc_gated_bf16 0-ULP mismatch at M={m}"
+        )
+
+    # Verify M=1 vs M=64 batch invariance (row 0 in M=1 == row 0 in M=64, 0-ULP!)
+    x64 = torch.randn((64, k_in), dtype=torch.bfloat16, device=device)
+    y1 = torch.empty((1, n1), dtype=torch.bfloat16, device=device)
+    y64 = torch.empty((64, n1), dtype=torch.bfloat16, device=device)
+    torch.ops.hy41_sm121.linear_w8a16_ptpc_bf16(x64[:1], w1_f8, ws1, None, None, y1)
+    torch.ops.hy41_sm121.linear_w8a16_ptpc_bf16(x64, w1_f8, ws1, None, None, y64)
+    assert torch.equal(y1[0], y64[0]), "4-stage W8A16 PTPC BM=16 vs BM=64 0-ULP batch invariance failed"
+
+    # 2. Commit 2: `roce_oneshot_allreduce_rmsnorm_ihc_boundary_h3072_hc4_bf16` loopback 0-ULP parity
+    slots = 2
+    hca_count = 2
+    flag_stride = 64
+    slot_bytes = 64 * 3072 * 2
+    send_off = 0
+    recv_off = slots * slot_bytes
+    flag_off = recv_off + 2 * slots * slot_bytes
+    ctrl_off = flag_off + 2 * slots * hca_count * flag_stride
+    region = torch.zeros((ctrl_off + 256,), dtype=torch.uint8, device=device)
+    ar_w = torch.randn((3072,), dtype=torch.bfloat16, device=device)
+    ihc_w = (torch.randn((8, 12288), dtype=torch.float32, device=device) * 0.02).contiguous()
+    hc_scale = torch.tensor([0.85, 1.15], dtype=torch.float32, device=device)
+    hc_base = (torch.randn((8,), dtype=torch.float32, device=device) * 0.1).contiguous()
+    ihc_nw = torch.randn((3072,), dtype=torch.bfloat16, device=device)
+
+    for m_rows, grid_x, round_bn in ((1, 1, False), (5, 8, False), (37, 64, False), (8, 8, True)):
+        inp0 = torch.randn((m_rows, 3072), dtype=torch.bfloat16, device=device)
+        peer1 = torch.randn((m_rows, 3072), dtype=torch.bfloat16, device=device)
+        res0 = torch.randn((m_rows, 4, 3072), dtype=torch.bfloat16, device=device)
+        post0 = torch.randn((m_rows, 4), dtype=torch.float32, device=device)
+
+        # Populate peer rank=1 slot=1 (seq = 0 + 1 = 1 -> slot = 1) + RDMA completion flags
+        p1_off = recv_off + (1 * slots + 1) * slot_bytes
+        region[p1_off : p1_off + m_rows * 3072 * 2].copy_(
+            peer1.view(torch.uint8).reshape(-1)
+        )
+        for hca in range(hca_count):
+            f_pos = flag_off + ((1 * slots + 1) * hca_count + hca) * flag_stride
+            region[f_pos : f_pos + 4].copy_(
+                torch.tensor([1], dtype=torch.int32, device=device).view(torch.uint8)
+            )
+
+        counters_ref = torch.zeros((16,), dtype=torch.int32, device=device)
+        norm_mid = torch.empty_like(inp0)
+        torch.ops.hy41_sm121.roce_oneshot_allreduce_rmsnorm_bf16(
+            inp0, None, ar_w, norm_mid, None, counters_ref,
+            int(region.data_ptr()), recv_off, flag_off, send_off, ctrl_off, slot_bytes,
+            1, 2, 3, 4, grid_x, 2, 0, slots, flag_stride, hca_count, hca_count, False, 65536, 1e-6
+        )
+        res_ref = res0.clone()
+        hid_ref = torch.empty_like(inp0)
+        post_ref = torch.empty_like(post0)
+        torch.ops.hy41_sm121.ihc_boundary_h3072_hc4_bf16(
+            res_ref, norm_mid, post0, ihc_w, hc_scale, hc_base, ihc_nw,
+            2.0, 1e-6, 1e-6, 1e-6, 1e-20, round_bn,
+            None if round_bn else res_ref, hid_ref, post_ref
+        )
+
+        counters_fus = torch.zeros((16,), dtype=torch.int32, device=device)
+        res_fus = res0.clone()
+        hid_fus = torch.empty_like(inp0)
+        post_fus = torch.empty_like(post0)
+        torch.ops.hy41_sm121.roce_oneshot_allreduce_rmsnorm_ihc_boundary_h3072_hc4_bf16(
+            inp0, ar_w, res_fus, post0, ihc_w, hc_scale, hc_base, ihc_nw,
+            None if round_bn else res_fus, hid_fus, post_fus, counters_fus,
+            int(region.data_ptr()), recv_off, flag_off, send_off, ctrl_off, slot_bytes,
+            1, 2, 3, 4, grid_x, 2, 0, slots, flag_stride, hca_count, hca_count, False, 65536,
+            1e-6, 2.0, 1e-6, 1e-6, 1e-6, 1e-20, round_bn
+        )
+        if not round_bn:
+            assert torch.equal(res_fus, res_ref), f"fused oneshot+ihc residual mismatch M={m_rows}"
+        assert torch.equal(hid_fus, hid_ref) and torch.equal(post_fus, post_ref), (
+            f"fused oneshot+ihc hidden/post 0-ULP mismatch M={m_rows}"
+        )
+
+    # 3. Commit 2: `router_gemm_topk16_512_bf16` (BM=16 vs BM=64 0-ULP batch invariance + Top-16 parity)
+    rw_bf16 = (torch.randn((512, 3072), dtype=torch.float32, device=device) * 0.04).to(torch.bfloat16).contiguous()
+    rbias = (torch.randn((512,), dtype=torch.float32, device=device) * 0.05).contiguous()
+    logits_scratch = torch.empty((64, 512), dtype=torch.float32, device=device)
+    done_cnt = torch.zeros((1,), dtype=torch.int32, device=device)
+    rx64 = (torch.randn((64, 3072), dtype=torch.float32, device=device) * 0.5).to(torch.bfloat16).contiguous()
+
+    tw1 = torch.empty((1, 16), dtype=torch.float32, device=device)
+    ti1 = torch.empty((1, 16), dtype=torch.int32, device=device)
+    torch.ops.hy41_sm121.router_gemm_topk16_512_bf16(
+        rx64[:1], rw_bf16, rbias, None, True, 3.998, logits_scratch, done_cnt, tw1, ti1
+    )
+    assert int(done_cnt.item()) == 0
+    for m_r in (8, 16, 33, 64):
+        tw_m = torch.empty((m_r, 16), dtype=torch.float32, device=device)
+        ti_m = torch.empty((m_r, 16), dtype=torch.int32, device=device)
+        torch.ops.hy41_sm121.router_gemm_topk16_512_bf16(
+            rx64[:m_r], rw_bf16, rbias, None, True, 3.998, logits_scratch, done_cnt, tw_m, ti_m
+        )
+        assert int(done_cnt.item()) == 0
+        assert torch.equal(tw1[0], tw_m[0]) and torch.equal(ti1[0], ti_m[0]), (
+            f"router_gemm_topk16_512_bf16 BM=16 vs M={m_r} 0-ULP batch invariance failed"
+        )
+
+    # 4. Commit 3: `dfly_lc_dual_rmsnorm_cat_bf16`, `dfly_conf_survival_gate_f32`,
+    #    `dfly_out_proj_add_top2_ptpc_bf16`, and `set_stream_l2_persisting_hy41`
+    b_df = 4
+    hid_df = torch.randn((b_df, 3072), dtype=torch.bfloat16, device=device)
+    emb_df = torch.randn((b_df, 3072), dtype=torch.bfloat16, device=device)
+    hw_df = torch.randn((3072,), dtype=torch.bfloat16, device=device)
+    ew_df = torch.randn((3072,), dtype=torch.bfloat16, device=device)
+    cat_out = torch.empty((b_df, 6144), dtype=torch.bfloat16, device=device)
+    torch.ops.hy41_sm121.dfly_lc_dual_rmsnorm_cat_bf16(
+        hid_df, emb_df, hw_df, ew_df, 1e-6, 1e-5, cat_out
+    )
+    hf = hid_df.float()
+    ef = emb_df.float()
+    ref_h = (hf * torch.rsqrt((hf * hf).mean(dim=-1, keepdim=True) + 1e-6) * hw_df.float()).to(torch.bfloat16)
+    ref_e = (ef * torch.rsqrt((ef * ef).mean(dim=-1, keepdim=True) + 1e-5) * ew_df.float()).to(torch.bfloat16)
+    ref_cat = torch.cat([ref_h, ref_e], dim=-1)
+    assert (cat_out.view(torch.int16) - ref_cat.view(torch.int16)).abs().max().item() <= 1
+
+    v_loc = 4096
+    low_df = torch.randn((b_df, 128), dtype=torch.bfloat16, device=device)
+    slot_sc = torch.tensor([1.0, 0.85, 0.70], dtype=torch.bfloat16, device=device)
+    ow_bf = (torch.randn((v_loc, 128), dtype=torch.float32, device=device) * 0.05).to(torch.bfloat16)
+    ows = (ow_bf.float().abs().amax(dim=-1) / f8_max).clamp(min=1e-12).contiguous()
+    ow_f8 = ((ow_bf.float() / ows.unsqueeze(-1)).clamp(-f8_max, f8_max)).to(torch.float8_e4m3fn).contiguous()
+    base_df = torch.randn((b_df, v_loc), dtype=torch.bfloat16, device=device)
+    cta_sc = torch.empty((b_df, 64, 4), dtype=torch.float32, device=device)
+    dcnt_df = torch.zeros((b_df,), dtype=torch.int32, device=device)
+    torch.ops.hy41_sm121.set_stream_l2_persisting_hy41(int(ow_f8.data_ptr()), int(ow_f8.numel()))
+
+    # Alive gate test (`step=1 < min_keep_steps=2` -> alive=1; `step=2` with low conf -> alive=0)
+    conf_p = torch.tensor(
+        [[0.5, 0.3, 0.2], [0.4, 0.2, 0.1], [0.9, 0.9, 0.9], [0.3, 0.2, 0.1]],
+        dtype=torch.float32,
+        device=device,
+    )
+    act_df = torch.tensor([True, True, False, True], device=device)  # row 2 inactive!
+    cum_s = torch.ones((b_df,), dtype=torch.float32, device=device)
+    alive_f = torch.ones((1,), dtype=torch.int32, device=device)
+    for st in (0, 1, 2):
+        torch.ops.hy41_sm121.dfly_conf_survival_gate_f32(
+            conf_p, act_df, cum_s, alive_f, st, 2, 0.08
+        )
+        if st < 2:
+            assert int(alive_f.item()) == 1
+        else:
+            # max active survival at step 2 is 0.5*0.3*0.2 = 0.03 < 0.08 -> alive_f == 0!
+            assert int(alive_f.item()) == 0
+
+    alive_one = torch.ones((1,), dtype=torch.int32, device=device)
+    pack_fus = torch.empty((b_df, 4), dtype=torch.float32, device=device)
+    torch.ops.hy41_sm121.dfly_out_proj_add_top2_ptpc_bf16(
+        low_df, slot_sc, 1, ow_f8, ows, None, base_df, alive_one, cta_sc, dcnt_df, 60416, v_loc, pack_fus
+    )
+    assert int(dcnt_df.abs().max().item()) == 0
+
+    low_scaled = (low_df * slot_sc[1]).contiguous()
+    delta_ref = (torch.matmul(low_scaled.float(), ow_f8.to(torch.bfloat16).float().t()) * ows.unsqueeze(0)).to(
+        torch.bfloat16
+    )
+    pack_ref = torch.empty_like(pack_fus)
+    torch.ops.hy41_sm121.dfly_local_add_top2_bf16(base_df, delta_ref, 1.0, 60416, v_loc, pack_ref)
+    assert torch.equal(pack_fus[:, 1::2], pack_ref[:, 1::2]), "DFly fused out_proj Top-2 token ID mismatch"
+    assert (pack_fus[:, 0::2] - pack_ref[:, 0::2]).abs().max().item() <= 1e-2
+
+    # Dead gate early-exit check (`alive_f == 0` -> deterministic sentinel, 0 counter residue)
+    pack_dead = torch.zeros_like(pack_fus)
+    torch.ops.hy41_sm121.dfly_out_proj_add_top2_ptpc_bf16(
+        low_df, slot_sc, 2, ow_f8, ows, None, base_df, alive_f, cta_sc, dcnt_df, 60416, v_loc, pack_dead
+    )
+    assert int(dcnt_df.abs().max().item()) == 0
+    assert (pack_dead[:, 0] < -1e29).all().item()
+    torch.ops.hy41_sm121.set_stream_l2_persisting_hy41(0, 0)
+    print("[PASS] Wave 10 Track A decode ops (4-stage pair/gated PTPC, fused RoCE+iHC, 1-launch router, DFly survival-gated out_proj)")
+
+
 def main() -> None:
     so_arg = sys.argv[1] if len(sys.argv) > 1 else None
     _load_ops(so_arg)
@@ -1448,7 +1664,8 @@ def main() -> None:
     test_wave8_engram_gated_update_carry(dev)
     test_wave8_sparse_16h_sink_mha_and_copy_gate(dev)
     test_wave9b_sp_and_packed_fp4_moe_ops(dev)
-    print("All 22 SM121 CUDA kernel numerical parity tests PASSED.")
+    test_wave10_track_a_decode_ops(dev)
+    print("All 23 SM121 CUDA kernel numerical parity tests PASSED.")
 
 
 if __name__ == "__main__":

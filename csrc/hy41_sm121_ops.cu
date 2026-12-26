@@ -11628,6 +11628,565 @@ void router_gemm_topk16_512_bf16(
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+// =============================================================================
+// Wave 10 Track A (3/3): In-Graph DFly2.1 LogitCorrection & Survival-Gated Top-2
+//   A) `dfly_lc_dual_rmsnorm_cat_bf16`: 1-launch `[hidden_norm ; embed_norm]` -> `[B, 6144]`
+//   B) `dfly_conf_survival_gate_f32`: TP=2 rank-identical in-graph cumulative survival gate
+//   C) `dfly_out_proj_add_top2_ptpc_bf16`: 64-CTA 8-lane sub-warp fused `slot_scale` +
+//      `out_proj` (`[B, 128] x [60416, 128]^T` FP8) + `local_base` add + shard Top-2
+//   D) `set_stream_l2_persisting_hy41`: 8 MiB L2 persisting window for `out_proj`
+// =============================================================================
+
+__global__ void __launch_bounds__(384, 3) dfly_lc_dual_rmsnorm_cat_h3072_bf16_kernel(
+    const __nv_bfloat16* __restrict__ hidden_ptr,      // [B, 3072] BF16
+    const __nv_bfloat16* __restrict__ prev_embed_ptr,  // [B, 3072] BF16
+    const uint4* __restrict__ h_weight_vec,            // [384] uint4 (3072 BF16)
+    const uint4* __restrict__ e_weight_vec,            // [384] uint4 (3072 BF16)
+    uint4* __restrict__ out_cat_vec,                   // [B, 768] uint4 (6144 BF16)
+    int64_t hidden_stride0,
+    int64_t embed_stride0,
+    float h_eps,
+    float e_eps) {
+  __shared__ float smWarpSq[12];
+  __shared__ float smInvRms;
+
+  const int64_t row = static_cast<int64_t>(blockIdx.x);
+  const int part = static_cast<int>(blockIdx.y);  // 0 = hidden_norm, 1 = embed_norm
+  const int tx = static_cast<int>(threadIdx.x);
+  const int warp_id = tx >> 5;
+  const int lane = tx & 31;
+
+  const __nv_bfloat16* src_row =
+      (part == 0) ? (hidden_ptr + row * hidden_stride0) : (prev_embed_ptr + row * embed_stride0);
+  const uint4* w_vec = (part == 0) ? h_weight_vec : e_weight_vec;
+  const float eps = (part == 0) ? h_eps : e_eps;
+
+  uint4 xv;
+  const __nv_bfloat16* src_elem = src_row + tx * 8;
+  if ((reinterpret_cast<uintptr_t>(src_elem) & 15u) == 0u) {
+    xv = *reinterpret_cast<const uint4*>(src_elem);
+  } else {
+    const uint2 lo = *reinterpret_cast<const uint2*>(src_elem);
+    const uint2 hi = *reinterpret_cast<const uint2*>(src_elem + 4);
+    xv = make_uint4(lo.x, lo.y, hi.x, hi.y);
+  }
+
+  const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
+  const float2 xf0 = __bfloat1622float2(x2[0]);
+  const float2 xf1 = __bfloat1622float2(x2[1]);
+  const float2 xf2 = __bfloat1622float2(x2[2]);
+  const float2 xf3 = __bfloat1622float2(x2[3]);
+
+  float sq = ((xf0.x * xf0.x + xf0.y * xf0.y) + (xf1.x * xf1.x + xf1.y * xf1.y)) +
+             ((xf2.x * xf2.x + xf2.y * xf2.y) + (xf3.x * xf3.x + xf3.y * xf3.y));
+#pragma unroll
+  for (int mask = 16; mask >= 1; mask >>= 1) {
+    sq += __shfl_xor_sync(0xffffffffu, sq, mask);
+  }
+  if (lane == 0) {
+    smWarpSq[warp_id] = sq;
+  }
+  __syncthreads();
+  if (warp_id == 0) {
+    float acc = (lane < 12) ? smWarpSq[lane] : 0.0f;
+#pragma unroll
+    for (int mask = 16; mask >= 1; mask >>= 1) {
+      acc += __shfl_xor_sync(0xffffffffu, acc, mask);
+    }
+    if (lane == 0) {
+      smInvRms = rsqrtf(acc * (1.0f / 3072.0f) + eps);
+    }
+  }
+  __syncthreads();
+
+  const float inv = smInvRms;
+  const uint4 wv = w_vec[tx];
+  const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&wv);
+  const float2 wf0 = __bfloat1622float2(w2[0]);
+  const float2 wf1 = __bfloat1622float2(w2[1]);
+  const float2 wf2 = __bfloat1622float2(w2[2]);
+  const float2 wf3 = __bfloat1622float2(w2[3]);
+
+  uint4 ov;
+  __nv_bfloat162* o2 = reinterpret_cast<__nv_bfloat162*>(&ov);
+  o2[0] = __floats2bfloat162_rn((xf0.x * inv) * wf0.x, (xf0.y * inv) * wf0.y);
+  o2[1] = __floats2bfloat162_rn((xf1.x * inv) * wf1.x, (xf1.y * inv) * wf1.y);
+  o2[2] = __floats2bfloat162_rn((xf2.x * inv) * wf2.x, (xf2.y * inv) * wf2.y);
+  o2[3] = __floats2bfloat162_rn((xf3.x * inv) * wf3.x, (xf3.y * inv) * wf3.y);
+  out_cat_vec[row * 768 + part * 384 + tx] = ov;
+}
+
+void dfly_lc_dual_rmsnorm_cat_bf16(
+    const at::Tensor& hidden,
+    const at::Tensor& prev_embed,
+    const at::Tensor& h_weight,
+    const at::Tensor& e_weight,
+    double h_eps,
+    double e_eps,
+    at::Tensor& out_cat) {
+  const int64_t batch = hidden.size(0);
+  if (batch <= 0) {
+    return;
+  }
+  TORCH_CHECK(hidden.is_cuda() && prev_embed.is_cuda() &&
+                  h_weight.is_cuda() && e_weight.is_cuda() && out_cat.is_cuda(),
+              "dfly_lc_dual_rmsnorm_cat_bf16 requires CUDA tensors");
+  TORCH_CHECK(hidden.dim() == 2 && hidden.size(1) == 3072 && hidden.stride(1) == 1 &&
+                  prev_embed.dim() == 2 && prev_embed.size(0) == batch &&
+                  prev_embed.size(1) == 3072 && prev_embed.stride(1) == 1 &&
+                  hidden.scalar_type() == at::kBFloat16 &&
+                  prev_embed.scalar_type() == at::kBFloat16,
+              "dfly_lc_dual_rmsnorm_cat_bf16 expects BF16 [B, 3072] hidden & prev_embed");
+  TORCH_CHECK(h_weight.is_contiguous() && h_weight.numel() == 3072 &&
+                  h_weight.scalar_type() == at::kBFloat16 &&
+                  e_weight.is_contiguous() && e_weight.numel() == 3072 &&
+                  e_weight.scalar_type() == at::kBFloat16,
+              "dfly_lc_dual_rmsnorm_cat_bf16 expects contiguous BF16 [3072] weights");
+  TORCH_CHECK(out_cat.is_contiguous() && out_cat.dim() == 2 &&
+                  out_cat.size(0) == batch && out_cat.size(1) == 6144 &&
+                  out_cat.scalar_type() == at::kBFloat16,
+              "dfly_lc_dual_rmsnorm_cat_bf16 expects contiguous BF16 out_cat [B, 6144]");
+  TORCH_CHECK(((reinterpret_cast<uintptr_t>(h_weight.data_ptr()) |
+                reinterpret_cast<uintptr_t>(e_weight.data_ptr()) |
+                reinterpret_cast<uintptr_t>(out_cat.data_ptr())) & 15u) == 0u,
+              "dfly_lc_dual_rmsnorm_cat_bf16 requires 16B-aligned weights & out_cat");
+
+  const c10::cuda::CUDAGuard guard(hidden.device());
+  cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
+  const dim3 grid(static_cast<unsigned int>(batch), 2u);
+  dfly_lc_dual_rmsnorm_cat_h3072_bf16_kernel<<<grid, 384, 0, stream>>>(
+      reinterpret_cast<const __nv_bfloat16*>(hidden.data_ptr()),
+      reinterpret_cast<const __nv_bfloat16*>(prev_embed.data_ptr()),
+      reinterpret_cast<const uint4*>(h_weight.data_ptr()),
+      reinterpret_cast<const uint4*>(e_weight.data_ptr()),
+      reinterpret_cast<uint4*>(out_cat.data_ptr()),
+      hidden.stride(0),
+      prev_embed.stride(0),
+      static_cast<float>(h_eps),
+      static_cast<float>(e_eps));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+__global__ void __launch_bounds__(64) dfly_conf_survival_gate_f32_kernel(
+    const float* __restrict__ conf_probs_ptr,  // [>=B, num_steps] FP32
+    const uint8_t* __restrict__ active_ptr,    // [B] bool/uint8
+    float* __restrict__ cum_surv_ptr,          // [B] FP32
+    int32_t* __restrict__ alive_flag_out,      // [1] int32
+    int64_t conf_stride0,
+    int32_t batch,
+    int32_t step,
+    int32_t min_keep_steps,
+    float min_survival) {
+  const int tid = static_cast<int>(threadIdx.x);
+  bool row_alive = false;
+  if (tid < batch) {
+    const bool act = (active_ptr[tid] != 0);
+    const float p = fminf(fmaxf(conf_probs_ptr[tid * conf_stride0 + step], 0.0f), 1.0f);
+    const float prev = (step == 0) ? 1.0f : cum_surv_ptr[tid];
+    const float cur = act ? (prev * p) : 0.0f;
+    cum_surv_ptr[tid] = cur;
+    if (act && cur >= min_survival) {
+      row_alive = true;
+    }
+  }
+  const uint32_t mask0 = __ballot_sync(0xffffffffu, (tid < 32) && row_alive);
+  __shared__ uint32_t smAnyHi;
+  if (tid >= 32) {
+    const uint32_t mask1 = __ballot_sync(0xffffffffu, row_alive);
+    if (tid == 32) {
+      smAnyHi = mask1;
+    }
+  }
+  __syncthreads();
+  if (tid == 0) {
+    const bool any_alive = (step < min_keep_steps) || (mask0 != 0u) || ((batch > 32) && (smAnyHi != 0u));
+    alive_flag_out[0] = any_alive ? 1 : 0;
+  }
+}
+
+void dfly_conf_survival_gate_f32(
+    const at::Tensor& conf_probs,
+    const at::Tensor& active,
+    at::Tensor& cum_surv_buf,
+    at::Tensor& alive_flag_out,
+    int64_t step,
+    int64_t min_keep_steps,
+    double min_survival) {
+  const int64_t batch = active.size(0);
+  if (batch <= 0) {
+    return;
+  }
+  TORCH_CHECK(batch <= 64, "dfly_conf_survival_gate_f32 supports decode batch <= 64");
+  TORCH_CHECK(conf_probs.is_cuda() && active.is_cuda() &&
+                  cum_surv_buf.is_cuda() && alive_flag_out.is_cuda(),
+              "dfly_conf_survival_gate_f32 requires CUDA tensors");
+  TORCH_CHECK(conf_probs.dim() == 2 && conf_probs.size(0) >= batch &&
+                  step >= 0 && step < conf_probs.size(1) &&
+                  conf_probs.stride(1) == 1 && conf_probs.scalar_type() == at::kFloat,
+              "dfly_conf_survival_gate_f32 expects FP32 conf_probs [>=B, num_steps]");
+  TORCH_CHECK(active.is_contiguous() && active.element_size() == 1 &&
+                  cum_surv_buf.is_contiguous() && cum_surv_buf.numel() >= batch &&
+                  cum_surv_buf.scalar_type() == at::kFloat &&
+                  alive_flag_out.is_contiguous() && alive_flag_out.numel() >= 1 &&
+                  alive_flag_out.scalar_type() == at::kInt,
+              "dfly_conf_survival_gate_f32 buffer mismatch");
+
+  const c10::cuda::CUDAGuard guard(conf_probs.device());
+  cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
+  dfly_conf_survival_gate_f32_kernel<<<1u, 64, 0, stream>>>(
+      conf_probs.data_ptr<float>(),
+      static_cast<const uint8_t*>(active.data_ptr()),
+      cum_surv_buf.data_ptr<float>(),
+      alive_flag_out.data_ptr<int32_t>(),
+      conf_probs.stride(0),
+      static_cast<int32_t>(batch),
+      static_cast<int32_t>(step),
+      static_cast<int32_t>(min_keep_steps),
+      static_cast<float>(min_survival));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+constexpr int kDflyOutProjGridV = 64;
+
+__global__ void __launch_bounds__(256, 3) dfly_out_proj_add_top2_ptpc_k128_bf16_kernel(
+    const __nv_bfloat16* __restrict__ low_ptr,          // [B, 128] BF16
+    const void* __restrict__ slot_scale_ptr,            // optional [num_slots] BF16 or FP32
+    const uint8_t* __restrict__ w_fp8_ptr,              // [V_local, 128] FP8 E4M3
+    const float* __restrict__ w_scale_ptr,              // [V_local] FP32
+    const __nv_bfloat16* __restrict__ bias_ptr,         // optional [V_local] BF16
+    const __nv_bfloat16* __restrict__ base_ptr,         // [B, V_local] BF16
+    const int32_t* __restrict__ alive_flag_ptr,         // optional [1] int32
+    float4* __restrict__ cta_scratch_ptr,               // [>=B, 64] float4
+    uint32_t* __restrict__ done_cnt_ptr,                // [>=B] uint32 (self-resetting 0..63 -> 0)
+    float* __restrict__ pack_out_ptr,                   // [B, 4] FP32
+    int64_t low_stride0,
+    int64_t base_stride0,
+    int32_t step,
+    int32_t slot_scale_mode,  // 0 = none, 1 = BF16, 2 = FP32
+    int32_t vocab_start,
+    int32_t valid_vocab) {
+  const int bx = static_cast<int>(blockIdx.x);  // 0..63
+  const int b = static_cast<int>(blockIdx.y);   // 0..B-1
+  const int tx = static_cast<int>(threadIdx.x);
+
+  if (alive_flag_ptr != nullptr &&
+      *reinterpret_cast<const volatile int32_t*>(alive_flag_ptr) == 0) {
+    if (bx == 0 && tx == 0) {
+      const float id_f = __int_as_float(vocab_start);
+      *reinterpret_cast<float4*>(pack_out_ptr + static_cast<int64_t>(b) * 4) =
+          make_float4(-1.0e30f, id_f, -1.0e30f, id_f);
+    }
+    return;
+  }
+
+  __shared__ float smLow[128];
+  __shared__ float smVal[8][2];
+  __shared__ int32_t smIdx[8][2];
+  __shared__ int32_t smIsLast;
+
+  if (tx < 128) {
+    float lv = __bfloat162float(low_ptr[static_cast<int64_t>(b) * low_stride0 + tx]);
+    if (slot_scale_mode == 1) {
+      const float sc =
+          __bfloat162float(static_cast<const __nv_bfloat16*>(slot_scale_ptr)[step]);
+      lv = bf16_round_to_f32(lv * sc);
+    } else if (slot_scale_mode == 2) {
+      const float sc = bf16_round_to_f32(static_cast<const float*>(slot_scale_ptr)[step]);
+      lv = bf16_round_to_f32(lv * sc);
+    }
+    smLow[tx] = lv;
+  }
+  __syncthreads();
+
+  const int warp_id = tx >> 5;
+  const int lane = tx & 31;
+  const int sub_id = tx >> 3;     // 0..31 (32 x 8-lane sub-warps per CTA)
+  const int sub_lane = tx & 7;    // 0..7
+  const int k_off = sub_lane * 16;
+
+  // Preload this sub-lane's 16 latent activations into registers once!
+  const float4 l0 = *reinterpret_cast<const float4*>(smLow + k_off + 0);
+  const float4 l1 = *reinterpret_cast<const float4*>(smLow + k_off + 4);
+  const float4 l2 = *reinterpret_cast<const float4*>(smLow + k_off + 8);
+  const float4 l3 = *reinterpret_cast<const float4*>(smLow + k_off + 12);
+
+  const __nv_bfloat16* base_row = base_ptr + static_cast<int64_t>(b) * base_stride0;
+  float v1 = -INFINITY, v2 = -INFINITY;
+  int32_t i1 = 0x7fffffff, i2 = 0x7fffffff;
+
+  for (int32_t v = bx * 32 + sub_id; v < valid_vocab; v += kDflyOutProjGridV * 32) {
+    const uint4 w16 =
+        *reinterpret_cast<const uint4*>(w_fp8_ptr + static_cast<int64_t>(v) * 128 + k_off);
+    const uint16_t* w2p = reinterpret_cast<const uint16_t*>(&w16);
+    float acc = 0.0f;
+#pragma unroll
+    for (int p = 0; p < 8; ++p) {
+      const uint32_t bf2_u = cvt_fp8x2_to_bf16x2_u32(w2p[p]);
+      const float2 wf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&bf2_u));
+      float lx, ly;
+      if (p == 0) { lx = l0.x; ly = l0.y; }
+      else if (p == 1) { lx = l0.z; ly = l0.w; }
+      else if (p == 2) { lx = l1.x; ly = l1.y; }
+      else if (p == 3) { lx = l1.z; ly = l1.w; }
+      else if (p == 4) { lx = l2.x; ly = l2.y; }
+      else if (p == 5) { lx = l2.z; ly = l2.w; }
+      else if (p == 6) { lx = l3.x; ly = l3.y; }
+      else { lx = l3.z; ly = l3.w; }
+      acc = fmaf(lx, wf.x, acc);
+      acc = fmaf(ly, wf.y, acc);
+    }
+    acc += __shfl_xor_sync(0xffffffffu, acc, 4);
+    acc += __shfl_xor_sync(0xffffffffu, acc, 2);
+    acc += __shfl_xor_sync(0xffffffffu, acc, 1);
+
+    if (sub_lane == 0) {
+      float delta = acc * w_scale_ptr[v];
+      if (bias_ptr != nullptr) {
+        delta += __bfloat162float(bias_ptr[v]);
+      }
+      const float delta_bf16 = bf16_round_to_f32(delta);
+      const float score = bf16_round_to_f32(__bfloat162float(base_row[v]) + delta_bf16);
+      top2_insert(v1, i1, v2, i2, score, vocab_start + v);
+    }
+  }
+
+  // Reduce 4 sub-warps per 32-lane warp (active values live on sub_lane == 0 -> lanes 0, 8, 16, 24)
+#pragma unroll
+  for (int mask = 16; mask >= 8; mask >>= 1) {
+    const float ov1 = __shfl_xor_sync(0xffffffffu, v1, mask);
+    const int32_t oi1 = __shfl_xor_sync(0xffffffffu, i1, mask);
+    const float ov2 = __shfl_xor_sync(0xffffffffu, v2, mask);
+    const int32_t oi2 = __shfl_xor_sync(0xffffffffu, i2, mask);
+    if (oi1 < 0x7fffffff) {
+      top2_insert(v1, i1, v2, i2, ov1, oi1);
+    }
+    if (oi2 < 0x7fffffff) {
+      top2_insert(v1, i1, v2, i2, ov2, oi2);
+    }
+  }
+
+  if (lane == 0) {
+    smVal[warp_id][0] = v1;
+    smVal[warp_id][1] = v2;
+    smIdx[warp_id][0] = i1;
+    smIdx[warp_id][1] = i2;
+  }
+  __syncthreads();
+
+  if (tx == 0) {
+    float cv1 = -INFINITY, cv2 = -INFINITY;
+    int32_t ci1 = 0x7fffffff, ci2 = 0x7fffffff;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) {
+      if (smIdx[w][0] < 0x7fffffff) {
+        top2_insert(cv1, ci1, cv2, ci2, smVal[w][0], smIdx[w][0]);
+      }
+      if (smIdx[w][1] < 0x7fffffff) {
+        top2_insert(cv1, ci1, cv2, ci2, smVal[w][1], smIdx[w][1]);
+      }
+    }
+    cta_scratch_ptr[b * kDflyOutProjGridV + bx] =
+        make_float4(cv1, __int_as_float(ci1), cv2, __int_as_float(ci2));
+    __threadfence();
+    const uint32_t prev = atomicAdd(&done_cnt_ptr[b], 1u);
+    if (prev == static_cast<uint32_t>(kDflyOutProjGridV - 1)) {
+      *reinterpret_cast<volatile uint32_t*>(&done_cnt_ptr[b]) = 0u;
+      __threadfence();
+      smIsLast = 1;
+    } else {
+      smIsLast = 0;
+    }
+  }
+  __syncthreads();
+
+  if (smIsLast == 0 || warp_id != 0) {
+    return;
+  }
+
+  float gv1 = -INFINITY, gv2 = -INFINITY;
+  int32_t gi1 = 0x7fffffff, gi2 = 0x7fffffff;
+#pragma unroll
+  for (int it = 0; it < 2; ++it) {
+    const int c_idx = it * 32 + lane;
+    const float4 p4 = __ldcg(&cta_scratch_ptr[b * kDflyOutProjGridV + c_idx]);
+    const int32_t pi1 = __float_as_int(p4.y);
+    const int32_t pi2 = __float_as_int(p4.w);
+    if (pi1 < 0x7fffffff) {
+      top2_insert(gv1, gi1, gv2, gi2, p4.x, pi1);
+    }
+    if (pi2 < 0x7fffffff) {
+      top2_insert(gv1, gi1, gv2, gi2, p4.z, pi2);
+    }
+  }
+#pragma unroll
+  for (int mask = 16; mask >= 1; mask >>= 1) {
+    const float ov1 = __shfl_xor_sync(0xffffffffu, gv1, mask);
+    const int32_t oi1 = __shfl_xor_sync(0xffffffffu, gi1, mask);
+    const float ov2 = __shfl_xor_sync(0xffffffffu, gv2, mask);
+    const int32_t oi2 = __shfl_xor_sync(0xffffffffu, gi2, mask);
+    if (oi1 < 0x7fffffff) {
+      top2_insert(gv1, gi1, gv2, gi2, ov1, oi1);
+    }
+    if (oi2 < 0x7fffffff) {
+      top2_insert(gv1, gi1, gv2, gi2, ov2, oi2);
+    }
+  }
+  if (lane == 0) {
+    *reinterpret_cast<float4*>(pack_out_ptr + static_cast<int64_t>(b) * 4) =
+        make_float4(gv1, __int_as_float(gi1), gv2, __int_as_float(gi2));
+  }
+}
+
+void dfly_out_proj_add_top2_ptpc_bf16(
+    const at::Tensor& low,
+    const c10::optional<at::Tensor>& slot_scale,
+    int64_t step,
+    const at::Tensor& w_fp8,
+    const at::Tensor& w_scale,
+    const c10::optional<at::Tensor>& bias,
+    const at::Tensor& local_base,
+    const c10::optional<at::Tensor>& alive_flag,
+    at::Tensor& cta_scratch,
+    at::Tensor& done_cnt,
+    int64_t vocab_start,
+    int64_t valid_vocab,
+    at::Tensor& pack_out) {
+  const int64_t batch = low.size(0);
+  if (batch <= 0) {
+    return;
+  }
+  TORCH_CHECK(batch <= 64, "dfly_out_proj_add_top2_ptpc_bf16 supports decode batch <= 64");
+  TORCH_CHECK(low.is_cuda() && w_fp8.is_cuda() && w_scale.is_cuda() &&
+                  local_base.is_cuda() && cta_scratch.is_cuda() &&
+                  done_cnt.is_cuda() && pack_out.is_cuda(),
+              "dfly_out_proj_add_top2_ptpc_bf16 requires CUDA tensors");
+  TORCH_CHECK(low.dim() == 2 && low.size(1) == 128 && low.stride(1) == 1 &&
+                  low.scalar_type() == at::kBFloat16,
+              "dfly_out_proj_add_top2_ptpc_bf16 expects BF16 low [B, 128]");
+  const int64_t local_vocab = w_fp8.size(0);
+  TORCH_CHECK(w_fp8.is_contiguous() && w_fp8.dim() == 2 && w_fp8.size(1) == 128 &&
+                  w_fp8.scalar_type() == at::kFloat8_e4m3fn &&
+                  (reinterpret_cast<uintptr_t>(w_fp8.data_ptr()) & 15u) == 0u,
+              "dfly_out_proj_add_top2_ptpc_bf16 expects 16B-aligned FP8 w_fp8 [V_local, 128]");
+  TORCH_CHECK(w_scale.is_contiguous() && w_scale.numel() == local_vocab &&
+                  w_scale.scalar_type() == at::kFloat,
+              "dfly_out_proj_add_top2_ptpc_bf16 expects contiguous FP32 w_scale [V_local]");
+  TORCH_CHECK(local_base.dim() == 2 && local_base.size(0) == batch &&
+                  local_base.size(1) >= valid_vocab && local_base.stride(1) == 1 &&
+                  local_base.scalar_type() == at::kBFloat16,
+              "dfly_out_proj_add_top2_ptpc_bf16 expects BF16 local_base [B, V_local]");
+  TORCH_CHECK(cta_scratch.is_contiguous() && cta_scratch.scalar_type() == at::kFloat &&
+                  cta_scratch.numel() >= batch * kDflyOutProjGridV * 4 &&
+                  (reinterpret_cast<uintptr_t>(cta_scratch.data_ptr()) & 15u) == 0u &&
+                  done_cnt.is_contiguous() && done_cnt.scalar_type() == at::kInt &&
+                  done_cnt.numel() >= batch,
+              "dfly_out_proj_add_top2_ptpc_bf16 invalid cta_scratch/done_cnt");
+  TORCH_CHECK(pack_out.is_contiguous() && pack_out.dim() == 2 &&
+                  pack_out.size(0) == batch && pack_out.size(1) == 4 &&
+                  pack_out.scalar_type() == at::kFloat &&
+                  (reinterpret_cast<uintptr_t>(pack_out.data_ptr()) & 15u) == 0u,
+              "dfly_out_proj_add_top2_ptpc_bf16 expects 16B-aligned FP32 pack_out [B, 4]");
+
+  const void* slot_sc_ptr = nullptr;
+  int32_t slot_sc_mode = 0;
+  if (slot_scale.has_value() && slot_scale->defined()) {
+    TORCH_CHECK(slot_scale->is_cuda() && slot_scale->is_contiguous() &&
+                    step >= 0 && step < slot_scale->numel(),
+                "dfly_out_proj_add_top2_ptpc_bf16 invalid slot_scale/step");
+    if (slot_scale->scalar_type() == at::kBFloat16) {
+      slot_sc_mode = 1;
+    } else if (slot_scale->scalar_type() == at::kFloat) {
+      slot_sc_mode = 2;
+    } else {
+      TORCH_CHECK(false, "dfly_out_proj_add_top2_ptpc_bf16 expects BF16 or FP32 slot_scale");
+    }
+    slot_sc_ptr = slot_scale->data_ptr();
+  }
+
+  const __nv_bfloat16* bias_ptr = nullptr;
+  if (bias.has_value() && bias->defined()) {
+    TORCH_CHECK(bias->is_cuda() && bias->is_contiguous() &&
+                    bias->numel() == local_vocab && bias->scalar_type() == at::kBFloat16,
+                "dfly_out_proj_add_top2_ptpc_bf16 expects contiguous BF16 bias [V_local]");
+    bias_ptr = reinterpret_cast<const __nv_bfloat16*>(bias->data_ptr());
+  }
+
+  const int32_t* alive_ptr = nullptr;
+  if (alive_flag.has_value() && alive_flag->defined()) {
+    TORCH_CHECK(alive_flag->is_cuda() && alive_flag->is_contiguous() &&
+                    alive_flag->numel() >= 1 && alive_flag->scalar_type() == at::kInt,
+                "dfly_out_proj_add_top2_ptpc_bf16 expects int32 alive_flag [>=1]");
+    alive_ptr = alive_flag->data_ptr<int32_t>();
+  }
+
+  const int32_t eff_valid =
+      static_cast<int32_t>(std::max<int64_t>(0, std::min<int64_t>(local_vocab, valid_vocab)));
+  const c10::cuda::CUDAGuard guard(low.device());
+  cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
+  const dim3 grid(static_cast<unsigned int>(kDflyOutProjGridV), static_cast<unsigned int>(batch));
+  dfly_out_proj_add_top2_ptpc_k128_bf16_kernel<<<grid, 256, 0, stream>>>(
+      reinterpret_cast<const __nv_bfloat16*>(low.data_ptr()),
+      slot_sc_ptr,
+      static_cast<const uint8_t*>(w_fp8.data_ptr()),
+      w_scale.data_ptr<float>(),
+      bias_ptr,
+      reinterpret_cast<const __nv_bfloat16*>(local_base.data_ptr()),
+      alive_ptr,
+      reinterpret_cast<float4*>(cta_scratch.data_ptr<float>()),
+      reinterpret_cast<uint32_t*>(done_cnt.data_ptr<int32_t>()),
+      pack_out.data_ptr<float>(),
+      low.stride(0),
+      local_base.stride(0),
+      static_cast<int32_t>(step),
+      slot_sc_mode,
+      static_cast<int32_t>(vocab_start),
+      eff_valid);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void set_stream_l2_persisting_hy41(int64_t base_ptr, int64_t num_bytes) {
+  cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
+  cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+  if (cudaStreamIsCapturing(stream, &cap_status) != cudaSuccess ||
+      cap_status != cudaStreamCaptureStatusNone) {
+    return;
+  }
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess) {
+    return;
+  }
+  int max_persist = 0;
+  if (cudaDeviceGetAttribute(&max_persist, cudaDevAttrMaxPersistingL2CacheSize, dev) != cudaSuccess ||
+      max_persist <= 0) {
+    return;
+  }
+  constexpr size_t kCapBytes = 8ULL * 1024ULL * 1024ULL;  // 8 MiB <= 12 MiB GB10 safe slice
+  const size_t reserve_bytes =
+      std::min<size_t>(kCapBytes, static_cast<size_t>(max_persist));
+  if (num_bytes <= 0 || base_ptr == 0) {
+    cudaStreamAttrValue attr = {};
+    attr.accessPolicyWindow.num_bytes = 0;
+    (void)cudaStreamSetAttribute(stream, cudaStreamAttributeAccessPolicyWindow, &attr);
+    (void)cudaGetLastError();
+    return;
+  }
+  size_t cur_limit = 0;
+  if (cudaDeviceGetLimit(&cur_limit, cudaLimitPersistingL2CacheSize) == cudaSuccess &&
+      cur_limit < reserve_bytes) {
+    (void)cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, reserve_bytes);
+  }
+  const size_t win_bytes =
+      std::min<size_t>(reserve_bytes, static_cast<size_t>(num_bytes));
+  cudaStreamAttrValue attr = {};
+  attr.accessPolicyWindow.base_ptr = reinterpret_cast<void*>(static_cast<uintptr_t>(base_ptr));
+  attr.accessPolicyWindow.num_bytes = win_bytes;
+  attr.accessPolicyWindow.hitRatio = 1.0f;
+  attr.accessPolicyWindow.hitProp = cudaAccessPolicyPersisting;
+  attr.accessPolicyWindow.missProp = cudaAccessPolicyStreaming;
+  (void)cudaStreamSetAttribute(stream, cudaStreamAttributeAccessPolicyWindow, &attr);
+  (void)cudaGetLastError();
+}
+
 }  // namespace
 
 TORCH_LIBRARY(hy41_sm121, m) {
@@ -11679,6 +12238,10 @@ TORCH_LIBRARY(hy41_sm121, m) {
   m.def("moe_l2_combine_cast_zero_f32_bf16_hy41(Tensor(a!) acc_f32, Tensor(b!) out_bf16) -> ()");
   m.def("roce_oneshot_allreduce_rmsnorm_ihc_boundary_h3072_hc4_bf16(Tensor inp, Tensor ar_norm_weight, Tensor residual, Tensor post, Tensor ihc_weight, Tensor hc_scale, Tensor hc_base, Tensor ihc_norm_weight, Tensor(a!)? residual_out, Tensor(b!) hidden_out, Tensor(c!) post_out, Tensor(d!) counters, int region_base, int recv_off, int flag_off, int send_off, int ctrl_off, int slot_bytes, int stage_index, int tail_index, int rung_index, int arrival_index, int grid_x, int world_size, int rank, int slots, int flag_stride, int hca_count, int neighbor_lanes, bool ring4, int single_lane_max_bytes, float ar_eps, float magnitude, float hc_eps, float post_eps, float rms_eps, float variance_eps, bool round_before_norm) -> ()");
   m.def("router_gemm_topk16_512_bf16(Tensor x, Tensor weight, Tensor bias, Tensor? is_padding, bool renormalize, float routed_scaling_factor, Tensor(a!) logits_scratch, Tensor(b!) done_cnt, Tensor(c!) weights_out, Tensor(d!) ids_out) -> ()");
+  m.def("dfly_lc_dual_rmsnorm_cat_bf16(Tensor hidden, Tensor prev_embed, Tensor h_weight, Tensor e_weight, float h_eps, float e_eps, Tensor(a!) out_cat) -> ()");
+  m.def("dfly_conf_survival_gate_f32(Tensor conf_probs, Tensor active, Tensor(a!) cum_surv_buf, Tensor(b!) alive_flag_out, int step, int min_keep_steps, float min_survival) -> ()");
+  m.def("dfly_out_proj_add_top2_ptpc_bf16(Tensor low, Tensor? slot_scale, int step, Tensor w_fp8, Tensor w_scale, Tensor? bias, Tensor local_base, Tensor? alive_flag, Tensor(a!) cta_scratch, Tensor(b!) done_cnt, int vocab_start, int valid_vocab, Tensor(c!) pack_out) -> ()");
+  m.def("set_stream_l2_persisting_hy41(int base_ptr, int num_bytes) -> ()");
 }
 
 TORCH_LIBRARY_IMPL(hy41_sm121, CUDA, m) {
@@ -11730,4 +12293,8 @@ TORCH_LIBRARY_IMPL(hy41_sm121, CUDA, m) {
   m.impl("moe_l2_combine_cast_zero_f32_bf16_hy41", &moe_l2_combine_cast_zero_f32_bf16_hy41);
   m.impl("roce_oneshot_allreduce_rmsnorm_ihc_boundary_h3072_hc4_bf16", &roce_oneshot_allreduce_rmsnorm_ihc_boundary_h3072_hc4_bf16);
   m.impl("router_gemm_topk16_512_bf16", &router_gemm_topk16_512_bf16);
+  m.impl("dfly_lc_dual_rmsnorm_cat_bf16", &dfly_lc_dual_rmsnorm_cat_bf16);
+  m.impl("dfly_conf_survival_gate_f32", &dfly_conf_survival_gate_f32);
+  m.impl("dfly_out_proj_add_top2_ptpc_bf16", &dfly_out_proj_add_top2_ptpc_bf16);
+  m.impl("set_stream_l2_persisting_hy41", &set_stream_l2_persisting_hy41);
 }

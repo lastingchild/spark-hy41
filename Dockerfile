@@ -344,6 +344,8 @@ for op_name in (
     "mla_uv_w8a16_bf16",
     "linear_w8a16_ue8m0_bf16",
     "linear_w8a16_ptpc_bf16",
+    "linear_w8a16_ptpc_gated_bf16",
+    "linear_w8a16_ptpc_pair_bf16",
     "dequant_fp8_rowscale_bf16",
     "local_argmax_bf16",
     "copy_match_hy41",
@@ -368,6 +370,12 @@ for op_name in (
     "clamped_swiglu_nvfp4_quant_bf16_hy41",
     "unswizzle_humming_active_experts_fp4_hy41",
     "moe_l2_combine_cast_zero_f32_bf16_hy41",
+    "roce_oneshot_allreduce_rmsnorm_ihc_boundary_h3072_hc4_bf16",
+    "router_gemm_topk16_512_bf16",
+    "dfly_lc_dual_rmsnorm_cat_bf16",
+    "dfly_conf_survival_gate_f32",
+    "dfly_out_proj_add_top2_ptpc_bf16",
+    "set_stream_l2_persisting_hy41",
 ):
     assert hasattr(torch.ops.hy41_sm121, op_name), f"missing op {op_name}"
 

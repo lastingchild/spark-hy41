@@ -91,6 +91,16 @@ _W8A16_BLOCK_MAX_M: int = max(0, _parse_int("SPARK_HY41_SM121_W8A16_MAX_M", 64))
 _ENABLE_UNIFIED_PTPC_FP8: bool = _parse_flag("SPARK_HY41_UNIFIED_PTPC_FP8", "1")
 _ENABLE_PTPC_DECODE_PAIR: bool = _parse_flag("SPARK_HY41_PTPC_DECODE_PAIR", "1")
 _ENABLE_PTPC_GATED_O_PROJ: bool = _parse_flag("SPARK_HY41_PTPC_GATED_O_PROJ", "1")
+_ENABLE_DFLY_FUSED_LC: bool = _parse_flag("SPARK_HY41_DFLY_FUSED_LC", "1")
+_ENABLE_DFLY_SURVIVAL_GATE: bool = _parse_flag("SPARK_HY41_DFLY_SURVIVAL_GATE", "1")
+_ENABLE_DFLY_L2_PERSIST: bool = _parse_flag("SPARK_HY41_DFLY_L2_PERSIST", "1")
+_DFLY_SURVIVAL_MIN_KEEP: int = max(
+    2, _parse_int("SPARK_HY41_AV_MIN_DRAFTS", 0)
+)
+_DFLY_AV_MIN_SURVIVAL: float = float(
+    os.environ.get("SPARK_HY41_AV_MIN_SURVIVAL", "0.0") or "0.0"
+)
+_L2_PINNED_PTRS: set[tuple[int, int]] = set()
 _W8A16_PTPC_DEQUANT_MIN_M: int = max(
     0, _parse_int("SPARK_HY41_W8A16_PTPC_DEQUANT_MIN_M", 128)
 )
@@ -4304,3 +4314,218 @@ def compact_hy41_prefill_weights(model: torch.nn.Module) -> None:
         res_after_gib,
     )
 
+
+
+def maybe_pin_dfly_out_proj_l2(out_proj: Any) -> None:
+    """Pin DFly2.1 `out_proj` FP8 weights (`7.38 MiB <= 8.0 MiB`) in GB10's 24 MiB L2 prior to capture."""
+    if (
+        not _ENABLE_DFLY_L2_PERSIST
+        or out_proj is None
+        or torch.cuda.is_current_stream_capturing()
+        or not has_sm121_op("set_stream_l2_persisting_hy41")
+    ):
+        return
+    w_row = getattr(out_proj, "_hy41_w_row", None)
+    if (
+        not isinstance(w_row, torch.Tensor)
+        or not w_row.is_cuda
+        or not w_row.is_contiguous()
+        or w_row.element_size() != 1
+    ):
+        return
+    stream_id = int(torch.cuda.current_stream(w_row.device).cuda_stream)
+    key = (stream_id, int(w_row.data_ptr()))
+    if key in _L2_PINNED_PTRS:
+        return
+    torch.ops.hy41_sm121.set_stream_l2_persisting_hy41(
+        int(w_row.data_ptr()), int(w_row.numel())
+    )
+    _L2_PINNED_PTRS.add(key)
+
+
+def try_dfly_lc_dual_rmsnorm_cat_bf16(
+    hidden: torch.Tensor,
+    prev_embed: torch.Tensor,
+    hidden_norm: Any,
+    embed_norm: Any,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor | None:
+    """Single-launch `[hidden_norm(hidden) ; embed_norm(prev_embed)]` -> `[B, 6144]` BF16."""
+    if not _ENABLE_DFLY_FUSED_LC or not has_sm121_op(
+        "dfly_lc_dual_rmsnorm_cat_bf16"
+    ):
+        return None
+    hw = getattr(hidden_norm, "weight", None)
+    ew = getattr(embed_norm, "weight", None)
+    if (
+        not isinstance(hw, torch.Tensor)
+        or not isinstance(ew, torch.Tensor)
+        or not hidden.is_cuda
+        or not prev_embed.is_cuda
+        or hidden.dtype != torch.bfloat16
+        or hidden.ndim != 2
+        or prev_embed.ndim != 2
+        or hidden.shape[1] != 3072
+        or prev_embed.shape != hidden.shape
+        or hidden.stride(1) != 1
+        or prev_embed.stride(1) != 1
+        or hw.dtype != torch.bfloat16
+        or ew.dtype != torch.bfloat16
+        or not hw.is_contiguous()
+        or not ew.is_contiguous()
+        or hw.numel() != 3072
+        or ew.numel() != 3072
+        or ((hw.data_ptr() | ew.data_ptr()) & 15) != 0
+    ):
+        return None
+    if prev_embed.dtype != torch.bfloat16:
+        prev_embed = prev_embed.to(torch.bfloat16)
+    batch = int(hidden.shape[0])
+    if out is None or out.shape != (batch, 6144) or not out.is_contiguous():
+        out = hidden.new_empty((batch, 6144))
+    if (out.data_ptr() & 15) != 0:
+        return None
+    if batch > 0:
+        torch.ops.hy41_sm121.dfly_lc_dual_rmsnorm_cat_bf16(
+            hidden,
+            prev_embed,
+            hw,
+            ew,
+            float(getattr(hidden_norm, "variance_epsilon", 1e-6)),
+            float(getattr(embed_norm, "variance_epsilon", 1e-6)),
+            out,
+        )
+    return out
+
+
+def try_dfly_conf_survival_gate_f32(
+    conf_probs: torch.Tensor | None,
+    active: torch.Tensor,
+    cum_surv_buf: torch.Tensor,
+    alive_flag: torch.Tensor,
+    step: int,
+) -> torch.Tensor | None:
+    """Update cumulative draft survival in-graph and return `alive_flag` (`[1]` int32) if gating is active."""
+    if (
+        not _ENABLE_DFLY_FUSED_LC
+        or not _ENABLE_DFLY_SURVIVAL_GATE
+        or conf_probs is None
+        or _DFLY_AV_MIN_SURVIVAL <= 0.0
+        or not has_sm121_op("dfly_conf_survival_gate_f32")
+    ):
+        return None
+    batch = int(active.shape[0])
+    if (
+        batch <= 0
+        or batch > 64
+        or not conf_probs.is_cuda
+        or conf_probs.dtype != torch.float32
+        or conf_probs.ndim != 2
+        or conf_probs.stride(1) != 1
+        or conf_probs.shape[0] < batch
+        or not active.is_cuda
+        or not active.is_contiguous()
+        or active.element_size() != 1
+    ):
+        return None
+    torch.ops.hy41_sm121.dfly_conf_survival_gate_f32(
+        conf_probs,
+        active,
+        cum_surv_buf[:batch],
+        alive_flag,
+        int(step),
+        int(_DFLY_SURVIVAL_MIN_KEEP),
+        float(_DFLY_AV_MIN_SURVIVAL),
+    )
+    return alive_flag
+
+
+def try_dfly_out_proj_add_top2_ptpc_bf16(
+    low: torch.Tensor,
+    slot_scale: torch.Tensor | None,
+    step: int,
+    out_proj: Any,
+    local_base_step: torch.Tensor,
+    alive_flag: torch.Tensor | None,
+    cta_scratch: torch.Tensor,
+    done_cnt: torch.Tensor,
+    vocab_start: int,
+    valid_vocab: int,
+    pack_out: torch.Tensor,
+) -> bool:
+    """Single-launch survival-gated DFly `out_proj` (`[B, 128] -> [B, 60416]`) + `local_base` add + Top-2."""
+    if (
+        not _ENABLE_DFLY_FUSED_LC
+        or out_proj is None
+        or not getattr(out_proj, "_hy41_unified_ptpc", False)
+        or not has_sm121_op("dfly_out_proj_add_top2_ptpc_bf16")
+    ):
+        return False
+    w_row = getattr(out_proj, "_hy41_w_row", None)
+    ws_row = getattr(out_proj, "_hy41_ws_row", None)
+    if (
+        not isinstance(w_row, torch.Tensor)
+        or not isinstance(ws_row, torch.Tensor)
+        or not low.is_cuda
+        or low.dtype != torch.bfloat16
+        or low.ndim != 2
+        or low.shape[1] != 128
+        or low.stride(1) != 1
+        or int(low.shape[0]) <= 0
+        or int(low.shape[0]) > 64
+        or w_row.dtype != torch.float8_e4m3fn
+        or not w_row.is_contiguous()
+        or w_row.ndim != 2
+        or w_row.shape[1] != 128
+        or (w_row.data_ptr() & 15) != 0
+        or ws_row.dtype != torch.float32
+        or not ws_row.is_contiguous()
+        or ws_row.numel() != w_row.shape[0]
+        or not local_base_step.is_cuda
+        or local_base_step.dtype != torch.bfloat16
+        or local_base_step.ndim != 2
+        or local_base_step.shape[0] != low.shape[0]
+        or local_base_step.shape[1] < valid_vocab
+        or local_base_step.stride(1) != 1
+        or not pack_out.is_cuda
+        or not pack_out.is_contiguous()
+        or pack_out.shape != (low.shape[0], 4)
+        or (pack_out.data_ptr() & 15) != 0
+    ):
+        return False
+    bias = (
+        getattr(out_proj, "bias", None)
+        if not getattr(out_proj, "skip_bias_add", False)
+        else None
+    )
+    if bias is not None and (
+        not bias.is_cuda
+        or bias.dtype != torch.bfloat16
+        or not bias.is_contiguous()
+        or bias.numel() != w_row.shape[0]
+    ):
+        return False
+    if slot_scale is not None and (
+        not slot_scale.is_cuda
+        or not slot_scale.is_contiguous()
+        or slot_scale.dtype not in (torch.bfloat16, torch.float32)
+        or step < 0
+        or step >= int(slot_scale.numel())
+    ):
+        return False
+    torch.ops.hy41_sm121.dfly_out_proj_add_top2_ptpc_bf16(
+        low,
+        slot_scale,
+        int(step),
+        w_row,
+        ws_row.view(-1),
+        bias,
+        local_base_step,
+        alive_flag,
+        cta_scratch,
+        done_cnt,
+        int(vocab_start),
+        int(valid_vocab),
+        pack_out,
+    )
+    return True
