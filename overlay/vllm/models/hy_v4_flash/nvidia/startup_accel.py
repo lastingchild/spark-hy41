@@ -321,10 +321,21 @@ _AV_KEY_ENV_VARS: tuple[str, ...] = (
     "SPARK_HY41_DFLY_ONLOAD_FP8",
     "SPARK_HY41_DFLY_LM_HEAD_FP8",
     "SPARK_HY41_DFLY_LOCAL_ARGMAX",
+    "SPARK_HY41_DFLY_FUSED_LC",
+    "SPARK_HY41_DFLY_SURVIVAL_GATE",
+    "SPARK_HY41_DFLY_L2_PERSIST",
+    "SPARK_HY41_ENGRAM_ONLOAD_FP8",
     "SPARK_HY41_UNIFIED_PTPC_FP8",
+    "SPARK_HY41_PTPC_DECODE_PAIR",
+    "SPARK_HY41_PTPC_GATED_O_PROJ",
     "SPARK_HY41_MLA_BMM_FP8",
     "SPARK_HY41_SM121_MLA_EXTEND",
     "SPARK_HY41_SM121_ONESHOT_NORM",
+    "SPARK_HY41_SM121_ONESHOT_IHC_FUSED",
+    "SPARK_HY41_SM121_FUSED_ROUTER",
+    "SPARK_HY41_SM121_ENGRAM_PREFETCH",
+    "SPARK_HY41_SM121_ENGRAM_CARRY",
+    "SPARK_HY41_SM121_MROPE_NORM",
     "SPARK_HY41_SM121_ROCE_SPLIT_PREFILL",
     "SPARK_HY41_SM121_SWA_MHA_PREFILL",
     "SPARK_HY41_SM121_SPARSE_MHA_PREFILL",
@@ -335,8 +346,22 @@ _AV_KEY_ENV_VARS: tuple[str, ...] = (
     "SPARK_HY41_PREFILL_PACKED_FP4_MOE",
     "SPARK_HY41_MOE_L2_WIN_M",
     "SPARK_HY41_YTREE",
+    "WEIGHTLESS_STEER_PATH",
     "SPARK_HY41_AV_CACHE_TAG",
 )
+
+
+def _native_ops_digest() -> str:
+    so_path = (
+        Path(os.environ.get("VLLM_NATIVE_CACHE_DIR", "/opt/spark-hy41/native"))
+        / "hy41_sm121_ops.so"
+    )
+    try:
+        if so_path.is_file():
+            return hashlib.sha256(so_path.read_bytes()).hexdigest()[:16]
+    except OSError:
+        pass
+    return "none"
 
 
 def _compute_av_cache_file(
@@ -373,6 +398,7 @@ def _compute_av_cache_file(
         "capture_sizes": [int(x) for x in capture_sizes],
         "device": dev_name,
         "sm_count": sm_count,
+        "native_ops_sha256": _native_ops_digest(),
         "env": {k: os.environ.get(k, "") for k in _AV_KEY_ENV_VARS},
     }
     digest = hashlib.sha256(
@@ -460,6 +486,7 @@ def run_profile_adaptive_verification_hy41(model_runner: Any) -> bool:
         draft_curve, verify_curve = cached_pair
         probe_n = int(capture_sizes[-1])
         vc_map = dict(verify_curve)
+        dc_map = dict(draft_curve)
         cached_probe_ms = vc_map.get(probe_n)
         tol = max(0.0, _env_float("SPARK_HY41_AV_CACHE_VALIDATE_TOL", 0.20))
 
@@ -490,6 +517,23 @@ def run_profile_adaptive_verification_hy41(model_runner: Any) -> bool:
                     cache_ok = rel_err <= tol
                 else:
                     cache_ok = False
+                d_samples = [
+                    (int(s.num_reqs), float(s.drafter_ms))
+                    for s in probe_samples
+                    if getattr(s, "full_cudagraph", False)
+                    and getattr(s, "drafter_ms", None) is not None
+                    and float(s.drafter_ms) > 0.0
+                    and int(s.num_reqs) in dc_map
+                ]
+                if cache_ok and d_samples:
+                    d_reqs, live_draft_ms = d_samples[-1]
+                    cached_draft_ms = float(dc_map[d_reqs])
+                    if cached_draft_ms > 0.0:
+                        d_rel_err = abs(live_draft_ms - cached_draft_ms) / max(
+                            cached_draft_ms, 1e-3
+                        )
+                        if d_rel_err > tol:
+                            cache_ok = False
             cache_ok = bool(tp_group.broadcast_object(cache_ok, src=0))
 
         if cache_ok:

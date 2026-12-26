@@ -6765,6 +6765,9 @@ void launch_per_token_fp8_quant_impl(
   if (K == 512) {
     per_token_fp8_quant_reg_bf16_kernel<64, false, kFusedGate><<<grid_m, 64, 0, stream>>>(
         x_ptr, g_ptr, out_u2, sc_ptr, x_stride0, g_stride0);
+  } else if (K == 768) {
+    per_token_fp8_quant_reg_bf16_kernel<96, false, kFusedGate><<<grid_m, 96, 0, stream>>>(
+        x_ptr, g_ptr, out_u2, sc_ptr, x_stride0, g_stride0);
   } else if (K == 1024) {
     per_token_fp8_quant_reg_bf16_kernel<128, false, kFusedGate><<<grid_m, 128, 0, stream>>>(
         x_ptr, g_ptr, out_u2, sc_ptr, x_stride0, g_stride0);
@@ -6777,11 +6780,26 @@ void launch_per_token_fp8_quant_impl(
   } else if (K == 3072) {
     per_token_fp8_quant_reg_bf16_kernel<384, false, kFusedGate><<<grid_m, 384, 0, stream>>>(
         x_ptr, g_ptr, out_u2, sc_ptr, x_stride0, g_stride0);
+  } else if (K == 4096) {
+    per_token_fp8_quant_reg_bf16_kernel<128, true, kFusedGate><<<grid_m, 128, 0, stream>>>(
+        x_ptr, g_ptr, out_u2, sc_ptr, x_stride0, g_stride0);
+  } else if (K == 4608) {
+    per_token_fp8_quant_reg_bf16_kernel<576, false, kFusedGate><<<grid_m, 576, 0, stream>>>(
+        x_ptr, g_ptr, out_u2, sc_ptr, x_stride0, g_stride0);
+  } else if (K == 6144) {
+    per_token_fp8_quant_reg_bf16_kernel<192, true, kFusedGate><<<grid_m, 192, 0, stream>>>(
+        x_ptr, g_ptr, out_u2, sc_ptr, x_stride0, g_stride0);
+  } else if (K == 6912) {
+    per_token_fp8_quant_reg_bf16_kernel<864, false, kFusedGate><<<grid_m, 864, 0, stream>>>(
+        x_ptr, g_ptr, out_u2, sc_ptr, x_stride0, g_stride0);
   } else if (K == 8192) {
     per_token_fp8_quant_reg_bf16_kernel<256, true, kFusedGate><<<grid_m, 256, 0, stream>>>(
         x_ptr, g_ptr, out_u2, sc_ptr, x_stride0, g_stride0);
   } else if (K == 9216) {
     per_token_fp8_quant_reg_bf16_kernel<288, true, kFusedGate><<<grid_m, 288, 0, stream>>>(
+        x_ptr, g_ptr, out_u2, sc_ptr, x_stride0, g_stride0);
+  } else if (K == 16384) {
+    per_token_fp8_quant_reg_bf16_kernel<512, true, kFusedGate><<<grid_m, 512, 0, stream>>>(
         x_ptr, g_ptr, out_u2, sc_ptr, x_stride0, g_stride0);
   } else {
     per_token_fp8_quant_generic_bf16_kernel<kFusedGate><<<grid_m, 256, 0, stream>>>(
@@ -11902,7 +11920,7 @@ __global__ void __launch_bounds__(256, 3) dfly_out_proj_add_top2_ptpc_k128_bf16_
     if (bx == 0 && tx == 0) {
       const float id_f = __int_as_float(vocab_start);
       *reinterpret_cast<float4*>(pack_out_ptr + static_cast<int64_t>(b) * 4) =
-          make_float4(-1.0e30f, id_f, -1.0e30f, id_f);
+          make_float4(-INFINITY, id_f, -INFINITY, id_f);
     }
     return;
   }

@@ -773,7 +773,22 @@ def test_mrope_norm_and_moe_mul_sum(device: torch.device) -> None:
 
 def test_wave7_fp8_quant(device: torch.device) -> None:
     torch.manual_seed(7071)
-    for k_dim in (512, 1024, 1280, 1536, 3072, 8192, 9216, 2048):
+    for k_dim in (
+        512,
+        768,
+        1024,
+        1280,
+        1536,
+        3072,
+        4096,
+        4608,
+        6144,
+        6912,
+        8192,
+        9216,
+        16384,
+        2048,
+    ):
         m = 33
         x_full = (torch.randn((m, k_dim + 64), dtype=torch.float32, device=device) * 3.5).to(
             torch.bfloat16
@@ -793,7 +808,7 @@ def test_wave7_fp8_quant(device: torch.device) -> None:
             f"per_token_fp8_quant_bf16 K={k_dim} cos={cos}"
         )
 
-    for k_dim in (1024, 8192, 2048):
+    for k_dim in (1024, 4096, 8192, 16384, 2048):
         m = 29
         x = (torch.randn((m, k_dim), dtype=torch.float32, device=device) * 2.5).to(torch.bfloat16)
         g = (torch.randn((m, k_dim), dtype=torch.float32, device=device) * 2.0).to(torch.bfloat16)
@@ -1637,7 +1652,7 @@ def test_wave10_track_a_decode_ops(device: torch.device) -> None:
         low_df, slot_sc, 2, ow_f8, ows, None, base_df, alive_f, cta_sc, dcnt_df, 60416, v_loc, pack_dead
     )
     assert int(dcnt_df.abs().max().item()) == 0
-    assert (pack_dead[:, 0] < -1e29).all().item()
+    assert torch.isneginf(pack_dead[:, 0]).all().item() and torch.isneginf(pack_dead[:, 2]).all().item()
     torch.ops.hy41_sm121.set_stream_l2_persisting_hy41(0, 0)
     print("[PASS] Wave 10 Track A decode ops (4-stage pair/gated PTPC, fused RoCE+iHC, 1-launch router, DFly survival-gated out_proj)")
 
