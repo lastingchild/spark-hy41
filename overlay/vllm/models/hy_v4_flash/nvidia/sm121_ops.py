@@ -49,7 +49,7 @@ _ROCE_SPLIT_MIN_ROWS: int = max(
     16, _parse_int("SPARK_HY41_SM121_ROCE_SPLIT_MIN_ROWS", 89)
 )
 _ENABLE_ROUTER_TOPK: bool = _parse_flag("SPARK_HY41_SM121_ROUTER_TOPK")
-_ENABLE_FUSED_ROUTER: bool = _parse_flag("SPARK_HY41_SM121_FUSED_ROUTER", "0")
+_ENABLE_FUSED_ROUTER: bool = _parse_flag("SPARK_HY41_SM121_FUSED_ROUTER", "1")
 _FUSED_ROUTER_MAX_M: int = max(
     1, min(64, _parse_int("SPARK_HY41_SM121_FUSED_ROUTER_MAX_M", 64))
 )
@@ -93,16 +93,26 @@ _ENABLE_UNIFIED_PTPC_FP8: bool = _parse_flag("SPARK_HY41_UNIFIED_PTPC_FP8", "1")
 _ENABLE_PTPC_DECODE_PAIR: bool = _parse_flag("SPARK_HY41_PTPC_DECODE_PAIR", "1")
 _ENABLE_PTPC_GATED_O_PROJ: bool = _parse_flag("SPARK_HY41_PTPC_GATED_O_PROJ", "0")
 _ENABLE_DFLY_FUSED_LC: bool = _parse_flag("SPARK_HY41_DFLY_FUSED_LC", "1")
-_ENABLE_DFLY_SURVIVAL_GATE: bool = _parse_flag("SPARK_HY41_DFLY_SURVIVAL_GATE", "0")
+_ENABLE_DFLY_SURVIVAL_GATE: bool = _parse_flag("SPARK_HY41_DFLY_SURVIVAL_GATE", "1")
 _ENABLE_DFLY_L2_PERSIST: bool = _parse_flag("SPARK_HY41_DFLY_L2_PERSIST", "0")
 _DFLY_FUSED_OUT_PROJ_MAX_B: int = max(
-    0, _parse_int("SPARK_HY41_DFLY_FUSED_OUT_PROJ_MAX_B", 1)
+    0, _parse_int("SPARK_HY41_DFLY_FUSED_OUT_PROJ_MAX_B", 64)
 )
 _DFLY_SURVIVAL_MIN_KEEP: int = max(
-    2, _parse_int("SPARK_HY41_AV_MIN_DRAFTS", 0)
+    3,
+    _parse_int("SPARK_HY41_DFLY_SURVIVAL_MIN_KEEP", 3),
+    _parse_int("SPARK_HY41_AV_MIN_DRAFTS", 0),
 )
 _DFLY_AV_MIN_SURVIVAL: float = float(
     os.environ.get("SPARK_HY41_AV_MIN_SURVIVAL", "0.0") or "0.0"
+)
+_DFLY_SURVIVAL_GATE_PROB: float = (
+    min(
+        _DFLY_AV_MIN_SURVIVAL * 0.75,
+        float(os.environ.get("SPARK_HY41_DFLY_SURVIVAL_MIN_PROB", "0.06") or "0.06"),
+    )
+    if _DFLY_AV_MIN_SURVIVAL > 0.0
+    else 0.0
 )
 _L2_PINNED_PTRS: set[tuple[int, int]] = set()
 _W8A16_PTPC_DEQUANT_MIN_M: int = max(
@@ -310,7 +320,7 @@ def warmup_wave10_decode_caches(device: torch.device) -> None:
     if dev_idx not in _ROUTER_SCRATCH_CACHE:
         _ROUTER_SCRATCH_CACHE[dev_idx] = (
             torch.empty((64, 512), dtype=torch.float32, device=device),
-            torch.zeros((1,), dtype=torch.int32, device=device),
+            torch.zeros((4,), dtype=torch.int32, device=device),
         )
     if _ENABLE_ENGRAM and _ENABLE_ENGRAM_PREFETCH and dev_idx not in _ENGRAM_PREFETCH_STREAM_CACHE:
         _ENGRAM_PREFETCH_STREAM_CACHE[dev_idx] = (
@@ -4955,7 +4965,7 @@ def try_dfly_conf_survival_gate_f32(
         not _ENABLE_DFLY_FUSED_LC
         or not _ENABLE_DFLY_SURVIVAL_GATE
         or conf_probs is None
-        or _DFLY_AV_MIN_SURVIVAL <= 0.0
+        or _DFLY_SURVIVAL_GATE_PROB <= 0.0
         or not has_sm121_op("dfly_conf_survival_gate_f32")
     ):
         return None
@@ -4980,7 +4990,7 @@ def try_dfly_conf_survival_gate_f32(
         alive_flag,
         int(step),
         int(_DFLY_SURVIVAL_MIN_KEEP),
-        float(_DFLY_AV_MIN_SURVIVAL),
+        float(_DFLY_SURVIVAL_GATE_PROB),
     )
     return alive_flag
 
