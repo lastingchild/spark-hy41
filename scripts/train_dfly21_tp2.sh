@@ -223,6 +223,7 @@ case "$cmd" in
     wait "$worker_pid"
 
     echo "[4/4] Syncing consolidated sidecar (${SIDECAR_OUT}) from $HEAD to local & $WORKER..."
+    ssh "$HEAD" "sudo -n chown \$(id -u):\$(id -g) $(printf '%q' "$SIDECAR_OUT") && chmod 644 $(printf '%q' "$SIDECAR_OUT")" || true
     mkdir -p "$(dirname "$SIDECAR_OUT")"
     rsync -az --checksum "${HEAD}:${SIDECAR_OUT}" "$SIDECAR_OUT"
     rsync -az --checksum "$SIDECAR_OUT" "${WORKER}:${SIDECAR_OUT}"
