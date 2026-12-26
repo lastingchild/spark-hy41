@@ -50,7 +50,7 @@ _ENABLE_IHC_BOUNDARY: bool = _parse_flag("SPARK_HY41_SM121_IHC_BOUNDARY", "1")
 _ENABLE_IHC_INPLACE: bool = _parse_flag("SPARK_HY41_SM121_IHC_INPLACE", "1")
 _IHC_MIN_ROWS: int = max(1, _parse_int("SPARK_HY41_SM121_IHC_MIN_ROWS", 1))
 _ENABLE_MLA_BMM_FP8: bool = _parse_flag("SPARK_HY41_MLA_BMM_FP8", "1")
-_MLA_BMM_W8A16_MAX_M: int = max(0, _parse_int("SPARK_HY41_MLA_BMM_W8A16_MAX_M", 128))
+_MLA_BMM_W8A16_MAX_M: int = max(0, _parse_int("SPARK_HY41_MLA_BMM_W8A16_MAX_M", 0))
 _MLA_DEQUANT_BUF_CACHE: dict[int, torch.Tensor] = {}
 _PTPC_DEQUANT_BUF_CACHE: dict[int, torch.Tensor] = {}
 _W8A8_RES_BUF_CACHE: dict[int, torch.Tensor] = {}
@@ -72,7 +72,7 @@ _SPARSE_MHA_MAX_SEQ_LEN: int = max(
 )
 _SWA_MHA_MIN_M: int = max(16, _parse_int("SPARK_HY41_SM121_SWA_MHA_MIN_M", 65))
 _ENABLE_ENGRAM_CARRY: bool = _parse_flag("SPARK_HY41_SM121_ENGRAM_CARRY", "1")
-_ENABLE_PREFILL_DENSE_W8A8: bool = _parse_flag("SPARK_HY41_PREFILL_DENSE_W8A8", "0")
+_ENABLE_PREFILL_DENSE_W8A8: bool = _parse_flag("SPARK_HY41_PREFILL_DENSE_W8A8", "1")
 _PREFILL_W8A8_MIN_M: int = max(32, _parse_int("SPARK_HY41_PREFILL_W8A8_MIN_M", 129))
 _PREFILL_W8A8_SUBCHUNK_M: int = max(
     256, _parse_int("SPARK_HY41_PREFILL_W8A8_SUBCHUNK_M", 4096)
@@ -1610,6 +1610,27 @@ def try_linear_prefill_w8a8_bf16(
         or not residual.is_contiguous()
     ):
         return None
+    # For LatentUpProjection ([1536 -> 3072] + in-place residual, 9.0 MiB BF16 L2-resident),
+    # 1x L2 dequant + cuBLAS addmm_ beats W8A8 + separate residual.add_ by -26.4 ms/16K and is 0-ULP W8A16 exact.
+    if (
+        residual is not None
+        and n_dim * k_dim <= 3072 * 1536
+        and w_col.stride() == (1, k_dim)
+        and has_sm121_op("dequant_fp8_rowscale_bf16")
+    ):
+        w_row_c = w_col.t()
+        if w_row_c.is_contiguous():
+            w_bf16 = _get_ptpc_dequant_scratch(w_col.device, n_dim * k_dim).view(
+                n_dim, k_dim
+            )
+            torch.ops.hy41_sm121.dequant_fp8_rowscale_bf16(
+                w_row_c, ws_row.view(-1), w_bf16
+            )
+            res_2d = residual.view(rows, n_dim)
+            res_2d.addmm_(x_2d, w_bf16.t())
+            if bias is not None:
+                res_2d.add_(bias)
+            return residual
     if prequant is not None:
         xq, xs = prequant
         if (
@@ -2849,11 +2870,38 @@ def prepare_hy41_sp_prefill_replicas(model: torch.nn.Module) -> None:
         return
     rank = int(tp_grp.rank_in_group)
 
+    def _tp2_allgather_dim0(t: torch.Tensor) -> torch.Tensor:
+        # Chunked <=4 MiB/rank (<=8 MiB gathered <= 16 MiB SPARKNET_ROCE_ALLGATHER_MAX_BYTES)
+        # BF16-viewed AllGather so Float8_e4m3fn & 24-MiB tensors never fail under VLLM_DISABLE_PYNCCL=1.
+        src = t.contiguous()
+        rows = int(src.shape[0])
+        u8 = src.view(torch.uint8).reshape(rows, -1)
+        row_bytes = int(u8.shape[1])
+        assert (row_bytes & 1) == 0, f"expected even row_bytes, got {row_bytes}"
+        bf = u8.view(torch.bfloat16)
+        max_rows = max(1, (4 * 1024 * 1024) // max(row_bytes, 2))
+        if rows <= max_rows:
+            g_bf = tp_grp.all_gather(bf, dim=0).contiguous()
+        else:
+            r0_parts: list[torch.Tensor] = []
+            r1_parts: list[torch.Tensor] = []
+            for s in range(0, rows, max_rows):
+                e = min(s + max_rows, rows)
+                n_c = e - s
+                g_c = tp_grp.all_gather(bf[s:e].contiguous(), dim=0)
+                r0_parts.append(g_c[:n_c])
+                r1_parts.append(g_c[n_c:])
+            g_bf = torch.cat(r0_parts + r1_parts, dim=0).contiguous()
+        return g_bf.view(torch.uint8).view(src.dtype).reshape(2 * rows, *src.shape[1:])
+
     def _rebind_own_half(m_obj: torch.nn.Module, full_nk: torch.Tensor, n_tp: int) -> None:
         own_nk = full_nk[rank * n_tp : (rank + 1) * n_tp, :]
         own_kn = own_nk.t()
         m_obj._hy41_w_row = own_nk
-        if getattr(m_obj, "_hy41_w_col", None) is not None:
+        w_col_cur = getattr(m_obj, "_hy41_w_col", None)
+        if isinstance(w_col_cur, torch.nn.Parameter):
+            w_col_cur.data = own_kn
+        elif w_col_cur is not None:
             m_obj._hy41_w_col = own_kn
         w_param = getattr(m_obj, "weight", None)
         if isinstance(w_param, torch.nn.Parameter):
@@ -2900,9 +2948,9 @@ def prepare_hy41_sp_prefill_replicas(model: torch.nn.Module) -> None:
             ):
                 continue
 
-            qb_full = tp_grp.all_gather(qb._hy41_w_row.contiguous(), dim=0)
+            qb_full = _tp2_allgather_dim0(qb._hy41_w_row)
             qb_ws_full = (
-                tp_grp.all_gather(qb._hy41_ws_row.reshape(8192, 1).contiguous(), dim=0)
+                _tp2_allgather_dim0(qb._hy41_ws_row.reshape(8192, 1))
                 .view(1, 16384)
                 .contiguous()
             )
@@ -2911,9 +2959,9 @@ def prepare_hy41_sp_prefill_replicas(model: torch.nn.Module) -> None:
             mod._hy41_sp_qb_ws_row = qb_ws_full
             _rebind_own_half(qb, qb_full, 8192)
 
-            gate_full = tp_grp.all_gather(gate._hy41_w_row.contiguous(), dim=0)
+            gate_full = _tp2_allgather_dim0(gate._hy41_w_row)
             gate_ws_full = (
-                tp_grp.all_gather(gate._hy41_ws_row.reshape(8192, 1).contiguous(), dim=0)
+                _tp2_allgather_dim0(gate._hy41_ws_row.reshape(8192, 1))
                 .view(1, 16384)
                 .contiguous()
             )
@@ -2921,11 +2969,9 @@ def prepare_hy41_sp_prefill_replicas(model: torch.nn.Module) -> None:
             mod._hy41_sp_gate_ws_row = gate_ws_full
             _rebind_own_half(gate, gate_full, 8192)
 
-            mha_full = tp_grp.all_gather(mla._hy41_w_kv_mha_col.t().contiguous(), dim=0)
+            mha_full = _tp2_allgather_dim0(mla._hy41_w_kv_mha_col.t())
             mha_ws_full = (
-                tp_grp.all_gather(
-                    mla._hy41_w_kv_mha_scale.reshape(14336, 1).contiguous(), dim=0
-                )
+                _tp2_allgather_dim0(mla._hy41_w_kv_mha_scale.reshape(14336, 1))
                 .view(1, 28672)
                 .contiguous()
             )
@@ -2937,19 +2983,15 @@ def prepare_hy41_sp_prefill_replicas(model: torch.nn.Module) -> None:
             sinks = getattr(getattr(mla, "impl", None), "sinks", None)
             if isinstance(sinks, torch.Tensor) and sinks.is_cuda and sinks.numel() == 32:
                 mla._hy41_sp_sinks = (
-                    tp_grp.all_gather(
-                        sinks.to(torch.float32).reshape(32, 1).contiguous(), dim=0
-                    )
+                    _tp2_allgather_dim0(sinks.to(torch.float32).reshape(32, 1))
                     .view(64)
                     .contiguous()
                 )
 
-            o_both = tp_grp.all_gather(o_proj._hy41_w_row.contiguous(), dim=0)
+            o_both = _tp2_allgather_dim0(o_proj._hy41_w_row)
             peer_o_nk = o_both[(1 - rank) * 3072 : (2 - rank) * 3072, :].contiguous()
             del o_both
-            o_ws_both = tp_grp.all_gather(
-                o_proj._hy41_ws_row.reshape(1, 3072).contiguous(), dim=0
-            )
+            o_ws_both = _tp2_allgather_dim0(o_proj._hy41_ws_row.reshape(1, 3072))
             o_proj._hy41_sp_o_peer_w_col = peer_o_nk.t()
             o_proj._hy41_sp_peer_ws_row = o_ws_both[1 - rank : 2 - rank, :].contiguous()
             del o_ws_both
@@ -2972,22 +3014,18 @@ def prepare_hy41_sp_prefill_replicas(model: torch.nn.Module) -> None:
             n_gup, k_gup = int(gup._hy41_w_row.shape[0]), int(gup._hy41_w_row.shape[1])
             n_sd, k_sd = int(sh_down._hy41_w_row.shape[0]), int(sh_down._hy41_w_row.shape[1])
 
-            gup_both = tp_grp.all_gather(gup._hy41_w_row.contiguous(), dim=0)
+            gup_both = _tp2_allgather_dim0(gup._hy41_w_row)
             peer_gup_nk = gup_both[(1 - rank) * n_gup : (2 - rank) * n_gup, :].contiguous()
             del gup_both
-            gup_ws_both = tp_grp.all_gather(
-                gup._hy41_ws_row.reshape(1, n_gup).contiguous(), dim=0
-            )
+            gup_ws_both = _tp2_allgather_dim0(gup._hy41_ws_row.reshape(1, n_gup))
             sh._hy41_sp_peer_gup_w_col = peer_gup_nk.t()
             sh._hy41_sp_peer_gup_ws_row = gup_ws_both[1 - rank : 2 - rank, :].contiguous()
             del gup_ws_both
 
-            sd_both = tp_grp.all_gather(sh_down._hy41_w_row.contiguous(), dim=0)
+            sd_both = _tp2_allgather_dim0(sh_down._hy41_w_row)
             peer_sd_nk = sd_both[(1 - rank) * n_sd : (2 - rank) * n_sd, :].contiguous()
             del sd_both
-            sd_ws_both = tp_grp.all_gather(
-                sh_down._hy41_ws_row.reshape(1, n_sd).contiguous(), dim=0
-            )
+            sd_ws_both = _tp2_allgather_dim0(sh_down._hy41_ws_row.reshape(1, n_sd))
             sh._hy41_sp_peer_down_w_col = peer_sd_nk.t()
             sh._hy41_sp_peer_down_ws_row = sd_ws_both[1 - rank : 2 - rank, :].contiguous()
             del sd_ws_both
@@ -3247,7 +3285,10 @@ def compact_hy41_prefill_weights(model: torch.nn.Module) -> None:
     def _bind_unified(m_obj: torch.nn.Module, dst_nk: torch.Tensor) -> None:
         dst_kn = dst_nk.t()
         m_obj._hy41_w_row = dst_nk
-        if getattr(m_obj, "_hy41_w_col", None) is not None:
+        w_col_cur = getattr(m_obj, "_hy41_w_col", None)
+        if isinstance(w_col_cur, torch.nn.Parameter):
+            w_col_cur.data = dst_kn
+        elif w_col_cur is not None:
             m_obj._hy41_w_col = dst_kn
         w_param = getattr(m_obj, "weight", None)
         if isinstance(w_param, torch.nn.Parameter):
@@ -3297,16 +3338,6 @@ def compact_hy41_prefill_weights(model: torch.nn.Module) -> None:
                     ],
                     dim=1,
                 ).contiguous()
-                if tp_rank == 0:
-                    owner._hy41_qkv_gate_w_col = dst_tot[: n1 + n2_tp, :].t()
-                    owner._hy41_qkv_gate_ws_row = torch.cat(
-                        [
-                            qkv_m._hy41_ws_row.reshape(1, n1),
-                            gate_m._hy41_ws_row.reshape(1, n2_tp),
-                        ],
-                        dim=1,
-                    ).contiguous()
-                    owner._hy41_qkv_gate_split = (n1, n2_tp)
                 off += aligned_sz
                 relocated += 2
                 continue
