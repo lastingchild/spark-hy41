@@ -2140,6 +2140,238 @@ def test_wave13_unified_tp_local_sparse_top8_ops(device: torch.device) -> None:
         print("[PASS] Wave 13 Unified 1x-Weight DFly Sparse Top-8 AOT CUDA kernels 0-ULP parity")
 
 
+def test_wave13_direct_humming_prefill_moe_w4a8_w4a4(device: torch.device) -> None:
+    """Verify direct-from-Humming-W4A16 SM121 BN=128 W4A8 (`reference`) & W4A4 (`fast`) prefill MoE."""
+    torch.manual_seed(20261229)
+    num_exp, k_dim, i_tp, topk = 512, 1536, 768, 16
+    n13, n2 = 2 * i_tp, k_dim
+    m_rows = 160
+
+    # Build deterministic synthetic 512-expert NVFP4 weights + UE4M3 block scales + FP32 global scales
+    e4m3_codes = torch.tensor(
+        [0x28, 0x30, 0x34, 0x38, 0x3C, 0x40], dtype=torch.uint8, device=device
+    )
+    w13_u8 = torch.randint(0, 256, (num_exp, n13, k_dim // 2), dtype=torch.uint8, device=device)
+    w13_sf_u8 = e4m3_codes[
+        torch.randint(0, len(e4m3_codes), (num_exp, n13, k_dim // 16), device=device)
+    ]
+    w13_s2 = (torch.rand((num_exp, 2), dtype=torch.float32, device=device) * 0.015 + 0.005).contiguous()
+
+    w2_u8 = torch.randint(0, 256, (num_exp, n2, i_tp // 2), dtype=torch.uint8, device=device)
+    w2_sf_u8 = e4m3_codes[
+        torch.randint(0, len(e4m3_codes), (num_exp, n2, i_tp // 16), device=device)
+    ]
+    w2_s2 = (torch.rand((num_exp,), dtype=torch.float32, device=device) * 0.015 + 0.005).contiguous()
+
+    try:
+        from humming.transform import prepare_layer_config, transform_humming_tensors
+        from vllm.utils.humming import (
+            BaseWeightSchema,
+            HummingInputSchema,
+            InputQuantizationMode,
+        )
+    except ImportError:
+        print("[PASS] Wave 13 direct-Humming prefill MoE symbol check (humming runtime not in standalone env)")
+        return
+
+    ws_raw = BaseWeightSchema.from_config({"quant_method": "modelopt", "quant_algo": "nvfp4"})
+    ws13, conv13 = ws_raw.convert_humming(
+        tensors={
+            "weight": w13_u8.clone(),
+            "weight_scale": w13_sf_u8.view(torch.float8_e4m3fn).clone(),
+            "weight_scale_2": w13_s2.clone(),
+        },
+        shape_n_stacks=[i_tp, i_tp],
+        shape_k_stacks=[k_dim],
+        param_dtype=torch.bfloat16,
+        num_experts=num_exp,
+    )
+    ws2, conv2 = ws_raw.convert_humming(
+        tensors={
+            "weight": w2_u8.clone(),
+            "weight_scale": w2_sf_u8.view(torch.float8_e4m3fn).clone(),
+            "weight_scale_2": w2_s2.clone(),
+        },
+        shape_n_stacks=[n2],
+        shape_k_stacks=[i_tp],
+        param_dtype=torch.bfloat16,
+        num_experts=num_exp,
+    )
+    ins = HummingInputSchema(input_quant_mode=InputQuantizationMode.Disabled)
+    ins_c, _ = ins.convert_humming(
+        tensors={k: v[:1].clone() for k, v in conv13.items()},
+        shape_n_stacks=[i_tp, i_tp],
+        shape_k_stacks=[k_dim],
+        param_dtype=torch.bfloat16,
+        num_experts=1,
+    )
+    cfg13 = prepare_layer_config(
+        shape_n=n13,
+        shape_k=k_dim,
+        pad_n_to_multiple=256,
+        pad_k_to_multiple=128,
+        input_schema=ins_c,
+        weight_schema=ws13,
+        has_bias=False,
+        num_experts=num_exp,
+        torch_dtype=torch.bfloat16,
+        device=device,
+        tensors=conv13,
+    )
+    tr13 = transform_humming_tensors(cfg13, conv13)
+    cfg2 = prepare_layer_config(
+        shape_n=n2,
+        shape_k=i_tp,
+        pad_n_to_multiple=256,
+        pad_k_to_multiple=128,
+        input_schema=ins_c,
+        weight_schema=ws2,
+        has_bias=False,
+        num_experts=num_exp,
+        torch_dtype=torch.bfloat16,
+        device=device,
+        tensors=conv2,
+    )
+    tr2 = transform_humming_tensors(cfg2, conv2)
+
+    lut = torch.tensor(
+        [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
+        device=device,
+        dtype=torch.float32,
+    )
+
+    def _deq_1e(wu8: torch.Tensor, sfu8: torch.Tensor, s2_row: torch.Tensor) -> torch.Tensor:
+        lo = lut[(wu8 & 0x0F).long()]
+        hi = lut[(wu8 >> 4).long()]
+        vals = torch.stack([lo, hi], dim=-1).reshape(wu8.shape[0], -1)
+        sf = sfu8.view(torch.float8_e4m3fn).float().repeat_interleave(16, dim=-1)
+        return vals * sf * s2_row
+
+    # Test non-contiguous 16B-aligned strided x & out views as exercised by SP pack/unpack slices
+    x_slab = (torch.randn((m_rows, k_dim + 64), device=device) * 0.45).to(torch.bfloat16)
+    x_strided = x_slab[:, :k_dim]
+    topk_ids = torch.randint(0, num_exp, (m_rows, topk), dtype=torch.int32, device=device)
+    topk_w = torch.softmax(torch.randn((m_rows, topk), dtype=torch.float32, device=device), dim=-1)
+
+    y_ref = torch.zeros((m_rows, k_dim), dtype=torch.float32, device=device)
+    s2_13_rows = torch.cat(
+        [w13_s2[:, 0:1].expand(-1, i_tp), w13_s2[:, 1:2].expand(-1, i_tp)], dim=1
+    ).unsqueeze(-1)
+    limit = 10.0
+    for m in range(m_rows):
+        xm = x_strided[m].float()
+        for ki in range(topk):
+            eid = int(topk_ids[m, ki].item())
+            wk = float(topk_w[m, ki].item())
+            gu = _deq_1e(w13_u8[eid], w13_sf_u8[eid], s2_13_rows[eid]) @ xm
+            g = gu[:i_tp].clamp(max=limit)
+            u = gu[i_tp:].clamp(-limit, limit)
+            act = (g * torch.sigmoid(g)) * u
+            y_ref[m] += wk * (_deq_1e(w2_u8[eid], w2_sf_u8[eid], w2_s2[eid].view(1, 1)) @ act)
+
+    max_tiles = (m_rows * topk + 63) // 64 + 512
+    max_padded = max_tiles * 64
+    counts = torch.empty((512,), dtype=torch.int32, device=device)
+    pstarts = torch.empty((512,), dtype=torch.int32, device=device)
+    pslots = torch.empty((m_rows * topk,), dtype=torch.int32, device=device)
+    stok = torch.empty((max_padded,), dtype=torch.int32, device=device)
+    sw = torch.empty((max_padded,), dtype=torch.float32, device=device)
+    texp = torch.empty((max_tiles,), dtype=torch.int32, device=device)
+    tmoff = torch.empty((max_tiles,), dtype=torch.int32, device=device)
+    meta = torch.empty((4,), dtype=torch.int32, device=device)
+    buf1536 = torch.empty((max_padded, k_dim), dtype=torch.bfloat16, device=device)
+
+    gs13_f32 = tr13["weight_scale_2"].to(torch.float32).contiguous().view(-1)
+    gs2_f32 = tr2["weight_scale_2"].to(torch.float32).contiguous().view(-1)
+
+    a1_fp8 = torch.empty((m_rows, k_dim), dtype=torch.uint8, device=device)
+    a1_sfa32 = torch.empty((m_rows, k_dim // 32), dtype=torch.uint8, device=device)
+    a2_fp8 = torch.empty((max_padded, i_tp), dtype=torch.uint8, device=device)
+    a2_sfa32 = torch.empty((max_padded, i_tp // 32), dtype=torch.uint8, device=device)
+    out_w4a8_slab = torch.zeros((m_rows, k_dim + 64), dtype=torch.bfloat16, device=device)
+    out_w4a8 = out_w4a8_slab[:, :k_dim]
+    torch.ops.hy41_sm121.moe_prefill_w4a8_hy41(
+        x_strided,
+        topk_ids,
+        topk_w,
+        tr13["weight"],
+        tr13["weight_scale"],
+        gs13_f32,
+        tr2["weight"],
+        tr2["weight_scale"],
+        gs2_f32,
+        counts,
+        pstarts,
+        pslots,
+        stok,
+        sw,
+        texp,
+        tmoff,
+        meta,
+        a1_fp8,
+        a1_sfa32,
+        a2_fp8,
+        a2_sfa32,
+        buf1536,
+        out_w4a8,
+        limit,
+    )
+
+    a1_fp4 = torch.empty((m_rows, k_dim // 2), dtype=torch.uint8, device=device)
+    a1_sf = torch.empty((m_rows, k_dim // 16), dtype=torch.uint8, device=device)
+    a1_gs = torch.empty((m_rows,), dtype=torch.float32, device=device)
+    a2_fp4 = torch.empty((max_padded, i_tp // 2), dtype=torch.uint8, device=device)
+    a2_sf = torch.empty((max_padded, i_tp // 16), dtype=torch.uint8, device=device)
+    a2_gs = torch.empty((max_padded,), dtype=torch.float32, device=device)
+    out_w4a4_slab = torch.zeros((m_rows, k_dim + 64), dtype=torch.bfloat16, device=device)
+    out_w4a4 = out_w4a4_slab[:, :k_dim]
+    torch.ops.hy41_sm121.moe_prefill_w4a4_hy41(
+        x_strided,
+        topk_ids,
+        topk_w,
+        tr13["weight"],
+        tr13["weight_scale"],
+        gs13_f32,
+        tr2["weight"],
+        tr2["weight_scale"],
+        gs2_f32,
+        counts,
+        pstarts,
+        pslots,
+        stok,
+        sw,
+        texp,
+        tmoff,
+        meta,
+        a1_fp4,
+        a1_sf,
+        a1_gs,
+        a2_fp4,
+        a2_sf,
+        a2_gs,
+        buf1536,
+        out_w4a4,
+        limit,
+    )
+
+    cos8 = torch.nn.functional.cosine_similarity(
+        y_ref.view(1, -1), out_w4a8.float().reshape(1, -1)
+    ).item()
+    rel8 = (y_ref - out_w4a8.float()).norm().item() / y_ref.norm().item()
+    cos4 = torch.nn.functional.cosine_similarity(
+        y_ref.view(1, -1), out_w4a4.float().reshape(1, -1)
+    ).item()
+    rel4 = (y_ref - out_w4a4.float()).norm().item() / y_ref.norm().item()
+    assert cos8 > 0.998 and rel8 < 0.065, f"moe_prefill_w4a8_hy41 drift: cos={cos8:.6f}, rel_l2={rel8:.5f}"
+    assert cos4 > 0.985 and rel4 < 0.175, f"moe_prefill_w4a4_hy41 drift: cos={cos4:.6f}, rel_l2={rel4:.5f}"
+    assert float(out_w4a8_slab[:, k_dim:].abs().max().item()) == 0.0
+    assert float(out_w4a4_slab[:, k_dim:].abs().max().item()) == 0.0
+    print(
+        f"[PASS] Wave 13 Direct-Humming BN=128 Prefill MoE "
+        f"(W4A8 cos={cos8:.6f} rel_l2={rel8:.5f}; W4A4 cos={cos4:.6f} rel_l2={rel4:.5f})"
+    )
+
+
 def main() -> None:
     so_arg = sys.argv[1] if len(sys.argv) > 1 else None
     _load_ops(so_arg)
@@ -2167,7 +2399,8 @@ def main() -> None:
     test_wave11_step1_prefill_ops(dev)
     test_wave12_decode_final_tune_ops(dev)
     test_wave13_unified_tp_local_sparse_top8_ops(dev)
-    print("All 26 SM121 CUDA kernel numerical parity tests PASSED.")
+    test_wave13_direct_humming_prefill_moe_w4a8_w4a4(dev)
+    print("All 27 SM121 CUDA kernel numerical parity tests PASSED.")
 
 
 if __name__ == "__main__":

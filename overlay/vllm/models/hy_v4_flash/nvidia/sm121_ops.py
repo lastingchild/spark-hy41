@@ -102,7 +102,7 @@ _ENABLE_DFLY_FUSED_LC: bool = _parse_flag("SPARK_HY41_DFLY_FUSED_LC", "1")
 _ENABLE_DFLY_SURVIVAL_GATE: bool = _parse_flag("SPARK_HY41_DFLY_SURVIVAL_GATE", "0")
 _ENABLE_DFLY_L2_PERSIST: bool = _parse_flag("SPARK_HY41_DFLY_L2_PERSIST", "0")
 _DFLY_FUSED_OUT_PROJ_MAX_B: int = max(
-    0, _parse_int("SPARK_HY41_DFLY_FUSED_OUT_PROJ_MAX_B", 64)
+    0, _parse_int("SPARK_HY41_DFLY_FUSED_OUT_PROJ_MAX_B", 1)
 )
 _DFLY_SURVIVAL_MIN_KEEP: int = max(
     3,
@@ -4022,7 +4022,6 @@ def run_moe_sp_local_latent_bf16(
     #    overlapped behind local M/2 shared_experts (or Peer-First windowed split if > moe_l2_window_m)
     from vllm.models.hy_v4_flash.nvidia.prefill_moe_fp4 import (
         moe_l2_window_m,
-        prefill_packed_fp4_moe_enabled,
         run_routed_experts_window_hy41,
         run_routed_experts_windowed_range_hy41,
     )
@@ -4037,8 +4036,8 @@ def run_moe_sp_local_latent_bf16(
     routed_exp._hy41_in_window_dispatch = True
     rs_state = None
     try:
-        if not prefill_packed_fp4_moe_enabled() and full_num_tokens <= moe_l2_window_m():
-            # Single 1x weight-read pass across all full_num_tokens (36.95 ms vs 40.52 ms 2-half / 57.36 ms 2K-win),
+        if full_num_tokens <= moe_l2_window_m():
+            # Single 1x weight-read pass across all full_num_tokens (W4A4 / W4A8 / W4A16),
             # then ring 0-SM DirectMesh RS immediately so wire (~0.70 ms) hides behind shared_experts!
             run_routed_experts_window_hy41(
                 routed_exp,

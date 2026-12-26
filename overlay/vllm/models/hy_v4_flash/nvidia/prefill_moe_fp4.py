@@ -37,6 +37,15 @@ def _parse_int(name: str, default: int) -> int:
 _ENABLE_PREFILL_PACKED_FP4_MOE: bool = _parse_flag(
     "SPARK_HY41_PREFILL_PACKED_FP4_MOE", "0"
 )
+_RAW_PREFILL_MOE_MODE: str = (
+    os.environ.get("SPARK_HY41_PREFILL_MOE_MODE", "").strip().lower()
+)
+if _RAW_PREFILL_MOE_MODE in ("w4a4", "w4a8", "w4a16"):
+    _PREFILL_MOE_MODE: str = _RAW_PREFILL_MOE_MODE
+elif _ENABLE_PREFILL_PACKED_FP4_MOE:
+    _PREFILL_MOE_MODE = "w4a4"
+else:
+    _PREFILL_MOE_MODE = "w4a16"
 _ENABLE_PREFILL_TILELANG_FP4_MOE: bool = _parse_flag(
     "SPARK_HY41_PREFILL_TILELANG_FP4_MOE", "1"
 )
@@ -62,11 +71,20 @@ _BIJECTIVE_MAP_CACHE: dict[
     Tuple[int, int, int], Optional[BijectiveHummingFp4Map]
 ] = {}
 _WIN_SCRATCH_CACHE: dict[int, dict[str, Any]] = {}
+_DIRECT_MOE_SCRATCH_CACHE: dict[Tuple[int, str], list[torch.Tensor]] = {}
 _TL_KERNEL_CACHE: dict[Tuple[int, int, int, int], Any] = {}
 
 
+def prefill_moe_mode() -> str:
+    return _PREFILL_MOE_MODE
+
+
+def prefill_direct_moe_enabled() -> bool:
+    return _PREFILL_MOE_MODE in ("w4a4", "w4a8")
+
+
 def prefill_packed_fp4_moe_enabled() -> bool:
-    return _ENABLE_PREFILL_PACKED_FP4_MOE
+    return _PREFILL_MOE_MODE == "w4a4" or _ENABLE_PREFILL_PACKED_FP4_MOE
 
 
 def moe_l2_window_m() -> int:
@@ -340,6 +358,10 @@ def inspect_humming_sublayer_pre_transform(
     sublayer_tensors: dict[str, torch.Tensor],
 ) -> None:
     """Called once per MoE sublayer right before `_prepare_and_transform_sublayer` (`0 B` weight dup)."""
+    from vllm.models.hy_v4_flash.nvidia.sm121_ops import has_sm121_op
+
+    if has_sm121_op("moe_prefill_w4a4_hy41") and has_sm121_op("moe_prefill_w4a8_hy41"):
+        return
     if not _ENABLE_PREFILL_PACKED_FP4_MOE or has_bias:
         return
     if "float4" not in str(getattr(weight_schema, "b_dtype", "")):
@@ -392,6 +414,10 @@ def inspect_humming_sublayer_pre_transform(
 
 def finalize_humming_prefill_moe_setup(layer: Any) -> None:
     """Attach zero-duplication prefill `HummingGroupedExperts` if both `w13` & `w2` share layout."""
+    from vllm.models.hy_v4_flash.nvidia.sm121_ops import has_sm121_op
+
+    if has_sm121_op("moe_prefill_w4a4_hy41") and has_sm121_op("moe_prefill_w4a8_hy41"):
+        return
     if not _ENABLE_PREFILL_PACKED_FP4_MOE:
         return
     zc_map = getattr(layer, "_hy41_zc_prefill_schemas", None)
@@ -841,6 +867,228 @@ def _try_run_tilelang_packed_fp4_window(
     return True
 
 
+def _get_direct_sm121_moe_scratch(
+    device: torch.device, win_cap: int, mode: str
+) -> list[torch.Tensor]:
+    """Slice zero-net-UMA prefill MoE buffers from vLLM WorkspaceManager (with fallback cache)."""
+    max_tiles = (win_cap * 16 + 63) // 64 + 512
+    max_padded = max_tiles * 64
+    if mode == "w4a4":
+        specs: tuple[tuple[tuple[int, ...], torch.dtype], ...] = (
+            ((512,), torch.int32),             # 0: counts
+            ((512,), torch.int32),             # 1: pad_starts
+            ((win_cap * 16,), torch.int32),    # 2: pair_slots
+            ((max_padded,), torch.int32),      # 3: sorted_tok
+            ((max_padded,), torch.float32),    # 4: sorted_w
+            ((max_tiles,), torch.int32),       # 5: tile_exp
+            ((max_tiles,), torch.int32),       # 6: tile_moff
+            ((4,), torch.int32),               # 7: meta
+            ((win_cap, 768), torch.uint8),     # 8: a1_fp4
+            ((win_cap, 96), torch.uint8),      # 9: a1_sf
+            ((win_cap,), torch.float32),       # 10: a1_gs
+            ((max_padded, 384), torch.uint8),  # 11: a2_fp4
+            ((max_padded, 48), torch.uint8),   # 12: a2_sf
+            ((max_padded,), torch.float32),    # 13: a2_gs
+            ((max_padded, 1536), torch.bfloat16),  # 14: buf1536
+        )
+    else:
+        specs = (
+            ((512,), torch.int32),             # 0: counts
+            ((512,), torch.int32),             # 1: pad_starts
+            ((win_cap * 16,), torch.int32),    # 2: pair_slots
+            ((max_padded,), torch.int32),      # 3: sorted_tok
+            ((max_padded,), torch.float32),    # 4: sorted_w
+            ((max_tiles,), torch.int32),       # 5: tile_exp
+            ((max_tiles,), torch.int32),       # 6: tile_moff
+            ((4,), torch.int32),               # 7: meta
+            ((win_cap, 1536), torch.uint8),    # 8: a1_fp8
+            ((win_cap, 48), torch.uint8),      # 9: a1_sfa32
+            ((max_padded, 768), torch.uint8),  # 10: a2_fp8
+            ((max_padded, 24), torch.uint8),   # 11: a2_sfa32
+            ((max_padded, 1536), torch.bfloat16),  # 12: buf1536
+        )
+
+    try:
+        from vllm.v1.worker.workspace import (
+            current_workspace_manager,
+            is_workspace_manager_initialized,
+        )
+
+        if is_workspace_manager_initialized():
+            return current_workspace_manager().get_simultaneous(*specs)
+    except Exception:
+        pass
+
+    dev_idx = -1 if device.index is None else int(device.index)
+    key = (dev_idx, mode)
+    cached = _DIRECT_MOE_SCRATCH_CACHE.get(key)
+    if cached is not None and cached[2].numel() >= win_cap * 16:
+        return cached
+    bufs = [torch.empty(shape, dtype=dtype, device=device) for shape, dtype in specs]
+    _DIRECT_MOE_SCRATCH_CACHE[key] = bufs
+    return bufs
+
+
+def _try_run_direct_sm121_prefill_moe_window(
+    routed_exp: Any,
+    x_win: torch.Tensor,
+    topk_w_win: torch.Tensor,
+    topk_id_win: torch.Tensor,
+    out_win: torch.Tensor,
+) -> bool:
+    """Zero-duplication direct-from-Humming-W4A16 SM121 BN=128 W4A4 (`fast`) / W4A8 (`reference`)."""
+    from vllm.models.hy_v4_flash.nvidia.sm121_ops import has_sm121_op
+
+    mode = _PREFILL_MOE_MODE
+    op_name = (
+        "moe_prefill_w4a4_hy41"
+        if mode == "w4a4"
+        else ("moe_prefill_w4a8_hy41" if mode == "w4a8" else "")
+    )
+    if not op_name or not has_sm121_op(op_name):
+        return False
+    if (
+        x_win.ndim != 2
+        or int(x_win.shape[1]) != 1536
+        or x_win.dtype != torch.bfloat16
+        or x_win.stride(1) != 1
+        or (x_win.stride(0) & 7) != 0
+        or topk_id_win.ndim != 2
+        or int(topk_id_win.shape[1]) != 16
+    ):
+        return False
+
+    w13_w = getattr(routed_exp, "w13_weight", None)
+    w13_s = getattr(routed_exp, "w13_weight_scale", None)
+    w13_gs = getattr(routed_exp, "w13_weight_scale_2", None)
+    w2_w = getattr(routed_exp, "w2_weight", None)
+    w2_s = getattr(routed_exp, "w2_weight_scale", None)
+    w2_gs = getattr(routed_exp, "w2_weight_scale_2", None)
+    if (
+        w13_w is None
+        or w13_s is None
+        or w13_gs is None
+        or w2_w is None
+        or w2_s is None
+        or w2_gs is None
+        or w13_w.nbytes != 512 * 1536 * 768
+        or w13_s.nbytes != 512 * 1536 * 96
+        or w2_w.nbytes != 512 * 1536 * 384
+        or w2_s.nbytes != 512 * 1536 * 48
+    ):
+        return False
+
+    gs13_f32 = getattr(routed_exp, "_hy41_w13_gs_f32", None)
+    if gs13_f32 is None:
+        n13_gs = int(w13_gs.numel())
+        if n13_gs == 1:
+            g13 = w13_gs.to(torch.float32).reshape(1).expand(512).contiguous()
+        elif n13_gs in (512, 1024):
+            g13 = w13_gs.to(torch.float32).contiguous().view(-1)
+        elif n13_gs == 512 * 1536:
+            g13_2d = w13_gs.contiguous().view(512, 1536)
+            g13 = (
+                torch.stack([g13_2d[:, 0], g13_2d[:, 768]], dim=1)
+                .to(torch.float32)
+                .contiguous()
+                .view(-1)
+            )
+        else:
+            return False
+        routed_exp._hy41_w13_gs_f32 = g13
+        gs13_f32 = g13
+
+    gs2_f32 = getattr(routed_exp, "_hy41_w2_gs_f32", None)
+    if gs2_f32 is None:
+        n2_gs = int(w2_gs.numel())
+        if n2_gs == 1:
+            g2 = w2_gs.to(torch.float32).reshape(1).expand(512).contiguous()
+        elif n2_gs == 512:
+            g2 = w2_gs.to(torch.float32).contiguous().view(-1)
+        elif n2_gs == 512 * 1536:
+            g2 = w2_gs.contiguous().view(512, 1536)[:, 0].to(torch.float32).contiguous()
+        else:
+            return False
+        routed_exp._hy41_w2_gs_f32 = g2
+        gs2_f32 = g2
+
+    rows = int(x_win.shape[0])
+    win_cap = max(rows, _MOE_L2_WIN_M)
+    bufs = _get_direct_sm121_moe_scratch(x_win.device, win_cap, mode)
+
+    ids_i32 = (
+        topk_id_win
+        if topk_id_win.dtype == torch.int32 and topk_id_win.is_contiguous()
+        else topk_id_win.to(torch.int32).contiguous()
+    )
+    w_f32 = (
+        topk_w_win
+        if topk_w_win.dtype == torch.float32 and topk_w_win.is_contiguous()
+        else topk_w_win.to(torch.float32).contiguous()
+    )
+    row_tiles = (rows * 16 + 63) // 64 + 512
+    row_padded = row_tiles * 64
+    limit = float(getattr(routed_exp, "swiglu_limit", None) or 10.0)
+
+    if mode == "w4a4":
+        torch.ops.hy41_sm121.moe_prefill_w4a4_hy41(
+            x_win,
+            ids_i32,
+            w_f32,
+            w13_w,
+            w13_s,
+            gs13_f32,
+            w2_w,
+            w2_s,
+            gs2_f32,
+            bufs[0],
+            bufs[1],
+            bufs[2][: rows * 16],
+            bufs[3][:row_padded],
+            bufs[4][:row_padded],
+            bufs[5][:row_tiles],
+            bufs[6][:row_tiles],
+            bufs[7],
+            bufs[8][:rows],
+            bufs[9][:rows],
+            bufs[10][:rows],
+            bufs[11][:row_padded],
+            bufs[12][:row_padded],
+            bufs[13][:row_padded],
+            bufs[14][:row_padded],
+            out_win,
+            limit,
+        )
+    else:
+        torch.ops.hy41_sm121.moe_prefill_w4a8_hy41(
+            x_win,
+            ids_i32,
+            w_f32,
+            w13_w,
+            w13_s,
+            gs13_f32,
+            w2_w,
+            w2_s,
+            gs2_f32,
+            bufs[0],
+            bufs[1],
+            bufs[2][: rows * 16],
+            bufs[3][:row_padded],
+            bufs[4][:row_padded],
+            bufs[5][:row_tiles],
+            bufs[6][:row_tiles],
+            bufs[7],
+            bufs[8][:rows],
+            bufs[9][:rows],
+            bufs[10][:row_padded],
+            bufs[11][:row_padded],
+            bufs[12][:row_padded],
+            out_win,
+            limit,
+        )
+    return True
+
+
 def run_routed_experts_window_hy41(
     routed_exp: Any,
     x_win: torch.Tensor,
@@ -848,12 +1096,36 @@ def run_routed_experts_window_hy41(
     topk_id_win: torch.Tensor,
     out_win: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Execute one `<= 2,048`-row L2 window of `RoutedExperts` (`0 B` weight duplication)."""
+    """Execute one `<= 16,896`-row prefill pass of `RoutedExperts` (`0 B` weight duplication)."""
     rows = int(x_win.shape[0])
     if rows <= 0:
         if out_win is not None:
             return out_win
         return x_win.new_empty((0, int(x_win.shape[-1])))
+
+    # Tier 0: Direct-from-Humming-W4A16 SM121 BN=128 W4A4 (`PROFILE=fast`) / W4A8 (`PROFILE=reference`)
+    if (
+        _PREFILL_MOE_MODE in ("w4a4", "w4a8")
+        and rows >= _PREFILL_FP4_MOE_MIN_M
+        and not torch.cuda.is_current_stream_capturing()
+    ):
+        can_inplace_out = (
+            out_win is not None
+            and out_win.ndim == 2
+            and out_win.shape == (rows, int(x_win.shape[-1]))
+            and out_win.dtype == torch.bfloat16
+            and out_win.stride(1) == 1
+            and (out_win.stride(0) & 7) == 0
+        )
+        target_out = out_win if can_inplace_out else torch.empty_like(x_win)
+        assert target_out is not None
+        if _try_run_direct_sm121_prefill_moe_window(
+            routed_exp, x_win, topk_w_win, topk_id_win, target_out
+        ):
+            if out_win is not None and target_out.data_ptr() != out_win.data_ptr():
+                out_win.copy_(target_out)
+                return out_win
+            return target_out
 
     # Tier 1: Zero-copy Dual-LayerConfig Humming (W4A4 / W4A8 sharing W4A16 weight tensors)
     pf_hum_mk = getattr(routed_exp, "_hy41_prefill_humming_kernel", None)

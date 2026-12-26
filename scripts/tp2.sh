@@ -3,12 +3,15 @@
 #   scripts/tp2.sh up [image] [extra serve args...]
 #   scripts/tp2.sh down | logs [head|worker] | status | guard [steady|stop]
 #
-# Profiles (2 serving profiles; fp8_per_channel is always ON by default):
-#   PROFILE=fast (default) : fp8_per_channel (334x Target + 35x DFly PTPC FP8) + W4A16 Humming MoE +
-#                            KL=0 speculative decoding (allows validated FP8->FP32 target lm_head epilogue)
-#   PROFILE=reference      : Official-spec lossless serving: fp8_per_channel (334x Target + 35x DFly PTPC FP8) +
-#                            W4A16 Humming MoE + BF16->FP32 target lm_head pinned (SPARK_HY41_TARGET_LM_HEAD_FP8=0) +
+# Profiles (2 serving profiles; fp8_per_channel + full DFly2.1 FP8 are always ON by default):
+#   PROFILE=fast (default) : fp8_per_channel (334x Target + 4x Engram + full DFly2.1 FP8, W8A16 decode / W8A8 prefill) +
+#                            W4A16 decode / W4A4 prefill MoE (SPARK_HY41_PREFILL_MOE_MODE=w4a4) +
+#                            validated shared FP8->FP32 target lm_head (SPARK_HY41_TARGET_LM_HEAD_FP8=1) +
 #                            KL=0 speculative decoding
+#   PROFILE=reference      : Official Hy4.1-flash-INT4 spec lossless serving: fp8_per_channel (334x Target + 4x Engram +
+#                            full DFly2.1 FP8, W8A16 decode / W8A8 prefill) + W4A16 decode / W4A8 prefill MoE
+#                            (SPARK_HY41_PREFILL_MOE_MODE=w4a8) + BF16->FP32 target lm_head pinned
+#                            (SPARK_HY41_TARGET_LM_HEAD_FP8=0) + KL=0 speculative decoding
 #
 # Configure cluster nodes via environment variables or a gitignored .env.local file
 # (see .env.local.example).
@@ -46,7 +49,7 @@ case "$PROFILE" in
     _DEF_MOE_BACKEND="humming"
     _DEF_BF16_ROUTER="1"
     _DEF_DFLY_FP8="1"
-    _DEF_DFLY_TOPK_PROB="8"
+    _DEF_DFLY_TOPK_PROB="0"
     _DEF_DFLY_TEMP_SCALE="0.75"
     _DEF_DFLY_FUSED_LC="1"
     _DEF_DFLY_SURVIVAL_GATE="0"
@@ -65,9 +68,11 @@ case "$PROFILE" in
     _DEF_TARGET_LOCAL_GREEDY="1"
     _DEF_TARGET_LOCAL_STOCHASTIC="1"
     if [ "$PROFILE" = "reference" ]; then
+      _DEF_PREFILL_MOE_MODE="w4a8"
       _DEF_TARGET_LM_HEAD_FP8="0"
     else
-      _DEF_TARGET_LM_HEAD_FP8="0"
+      _DEF_PREFILL_MOE_MODE="w4a4"
+      _DEF_TARGET_LM_HEAD_FP8="1"
     fi
     _DEF_COPY_DRAFTER="1"
     _DEF_MROPE_NORM="1"
@@ -119,7 +124,7 @@ SPARK_HY41_DFLY_TEMP_SCALE="${SPARK_HY41_DFLY_TEMP_SCALE:-$_DEF_DFLY_TEMP_SCALE}
 SPARK_HY41_DFLY_FUSED_LC="${SPARK_HY41_DFLY_FUSED_LC:-$_DEF_DFLY_FUSED_LC}"
 SPARK_HY41_DFLY_SURVIVAL_GATE="${SPARK_HY41_DFLY_SURVIVAL_GATE:-$_DEF_DFLY_SURVIVAL_GATE}"
 SPARK_HY41_DFLY_SURVIVAL_MIN_KEEP="${SPARK_HY41_DFLY_SURVIVAL_MIN_KEEP:-3}"
-SPARK_HY41_DFLY_FUSED_OUT_PROJ_MAX_B="${SPARK_HY41_DFLY_FUSED_OUT_PROJ_MAX_B:-64}"
+SPARK_HY41_DFLY_FUSED_OUT_PROJ_MAX_B="${SPARK_HY41_DFLY_FUSED_OUT_PROJ_MAX_B:-1}"
 SPARK_HY41_DFLY_L2_PERSIST="${SPARK_HY41_DFLY_L2_PERSIST:-$_DEF_DFLY_L2_PERSIST}"
 SPARK_HY41_LATENT_UP_COMMUTATIVE="${SPARK_HY41_LATENT_UP_COMMUTATIVE:-1}"
 SPARK_HY41_MLA_BMM_FP8="${SPARK_HY41_MLA_BMM_FP8:-$_DEF_MLA_BMM_FP8}"
@@ -169,6 +174,7 @@ SPARK_HY41_MOE_SP_FULL_SHARED="${SPARK_HY41_MOE_SP_FULL_SHARED:-1}"
 SPARK_HY41_ASYNC_DIRECT_MESH_RS="${SPARK_HY41_ASYNC_DIRECT_MESH_RS:-$_DEF_ASYNC_DIRECT_MESH_RS}"
 SPARK_HY41_ENGRAM_SP_ALL2ALL="${SPARK_HY41_ENGRAM_SP_ALL2ALL:-$_DEF_ENGRAM_SP_ALL2ALL}"
 SPARK_HY41_SP_FINAL_TAIL_GATHER="${SPARK_HY41_SP_FINAL_TAIL_GATHER:-$_DEF_SP_FINAL_TAIL_GATHER}"
+SPARK_HY41_PREFILL_MOE_MODE="${SPARK_HY41_PREFILL_MOE_MODE:-$_DEF_PREFILL_MOE_MODE}"
 SPARK_HY41_PREFILL_PACKED_FP4_MOE="${SPARK_HY41_PREFILL_PACKED_FP4_MOE:-$_DEF_PREFILL_PACKED_FP4_MOE}"
 SPARK_HY41_PREFILL_TILELANG_FP4_MOE="${SPARK_HY41_PREFILL_TILELANG_FP4_MOE:-1}"
 SPARK_HY41_PREFILL_FP4_MOE_MIN_M="${SPARK_HY41_PREFILL_FP4_MOE_MIN_M:-129}"
@@ -253,9 +259,10 @@ SPARKNET_ROCE_TIMEOUT_MS="${SPARKNET_ROCE_TIMEOUT_MS:-60000}"
 SPARKNET_MULTI_CTA="${SPARKNET_MULTI_CTA:-0}"
 VLLM_FLASHINFER_AUTOTUNE_SKIP_OPS="${VLLM_FLASHINFER_AUTOTUNE_SKIP_OPS:-trtllm_fp8_per_tensor_scale_moe,trtllm_fp8_block_scale_moe}"
 
-# GB10 UMA KV pool cap (Wave 9 + 9b: Unified PTPC FP8 + Compact DFly topk/snapshots + 4 MiB OneShot + Per-Shard FADV_DONTNEED + 2.08 GiB SWA-64h/shared peer shards + 0 B MoE scratch = ~89.2 GiB/rank non-KV delta; SWA state-bucket packing cuts 1M context to 8.49 GiB/rank)
-PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-garbage_collection_threshold:0.72,max_split_size_mb:256}"
-KV_CACHE_MAX_BYTES="${KV_CACHE_MAX_BYTES:-18253611008}"   # 17.00 GiB (~2.00M tokens = 1.91x 1M context, 0-swap post-128K MemFree >=7.5 GiB)
+# GB10 UMA KV pool cap (Wave 9..13: Unified PTPC FP8 + Compact DFly topk/snapshots + 4 MiB OneShot + Per-Shard FADV_DONTNEED + 2.08 GiB SWA-64h/shared peer shards + 8448-row MoE window = ~89.2 GiB/rank non-KV delta; SWA state-bucket packing cuts 1M context to 8.49 GiB/rank)
+# Note: Do NOT set max_split_size_mb in PYTORCH_CUDA_ALLOC_CONF on GB10 UMA; forbidding >=256 MiB block splits balloons CUDACachingAllocator across size regimes.
+PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-garbage_collection_threshold:0.80}"
+KV_CACHE_MAX_BYTES="${KV_CACHE_MAX_BYTES:-16642998272}"   # 15.50 GiB (~1.91M tokens = 1.82x 1M context, 0-swap post-128K MemAvailable >=9.5 GiB)
 HY41_NON_KV_RSS_GIB="${HY41_NON_KV_RSS_GIB:-89.2}"
 MIN_STEADY_HEADROOM_GIB="${MIN_STEADY_HEADROOM_GIB:-7.2}"
 COLD_JIT_KV_RESERVE_BYTES="${COLD_JIT_KV_RESERVE_BYTES:-536870912}" # 0.50 GiB cold TileLang JIT margin
@@ -346,6 +353,7 @@ env_args=(
   -e "SPARK_HY41_ASYNC_DIRECT_MESH_RS=${SPARK_HY41_ASYNC_DIRECT_MESH_RS}"
   -e "SPARK_HY41_ENGRAM_SP_ALL2ALL=${SPARK_HY41_ENGRAM_SP_ALL2ALL}"
   -e "SPARK_HY41_SP_FINAL_TAIL_GATHER=${SPARK_HY41_SP_FINAL_TAIL_GATHER}"
+  -e "SPARK_HY41_PREFILL_MOE_MODE=${SPARK_HY41_PREFILL_MOE_MODE}"
   -e "SPARK_HY41_PREFILL_PACKED_FP4_MOE=${SPARK_HY41_PREFILL_PACKED_FP4_MOE}"
   -e "SPARK_HY41_PREFILL_TILELANG_FP4_MOE=${SPARK_HY41_PREFILL_TILELANG_FP4_MOE}"
   -e "SPARK_HY41_PREFILL_FP4_MOE_MIN_M=${SPARK_HY41_PREFILL_FP4_MOE_MIN_M}"
@@ -536,7 +544,7 @@ wait_for_health() {
   local tick=0
   while ((SECONDS < deadline)); do
     if probe_health_code >/dev/null; then
-      echo "API healthy at http://${API_HOST}:${API_PORT}/health (profile=${PROFILE}, moe=${SPARK_HY41_NVFP4_MOE_MODE}${SPARK_HY41_MOE_BACKEND:+/${SPARK_HY41_MOE_BACKEND}}, swa_mha=${SPARK_HY41_SM121_SWA_MHA_PREFILL}, w8a8=${SPARK_HY41_PREFILL_DENSE_W8A8}, mla_ext=${SPARK_HY41_SM121_MLA_EXTEND}, sp=${SPARK_HY41_PREFILL_SP}, ytree=${SPARK_HY41_YTREE}, topk_prob=${SPARK_HY41_DFLY_TOPK_PROB}, local_stoch=${SPARK_HY41_TARGET_LOCAL_STOCHASTIC}, copy=${SPARK_HY41_COPY_DRAFTER}, oneshot_norm=${SPARK_HY41_SM121_ONESHOT_NORM}, rtopk=${SPARK_HY41_SM121_ROUTER_TOPK}, dfly_fp8=${SPARK_HY41_DFLY_ONLOAD_FP8})"
+      echo "API healthy at http://${API_HOST}:${API_PORT}/health (profile=${PROFILE}, moe=${SPARK_HY41_NVFP4_MOE_MODE}${SPARK_HY41_MOE_BACKEND:+/${SPARK_HY41_MOE_BACKEND}}, pf_moe=${SPARK_HY41_PREFILL_MOE_MODE}, swa_mha=${SPARK_HY41_SM121_SWA_MHA_PREFILL}, w8a8=${SPARK_HY41_PREFILL_DENSE_W8A8}, mla_ext=${SPARK_HY41_SM121_MLA_EXTEND}, sp=${SPARK_HY41_PREFILL_SP}, ytree=${SPARK_HY41_YTREE}, topk_prob=${SPARK_HY41_DFLY_TOPK_PROB}, local_stoch=${SPARK_HY41_TARGET_LOCAL_STOCHASTIC}, lm_fp8=${SPARK_HY41_TARGET_LM_HEAD_FP8}, copy=${SPARK_HY41_COPY_DRAFTER}, oneshot_norm=${SPARK_HY41_SM121_ONESHOT_NORM}, rtopk=${SPARK_HY41_SM121_ROUTER_TOPK}, dfly_fp8=${SPARK_HY41_DFLY_ONLOAD_FP8})"
       return 0
     fi
     if ((tick % 5 == 0)); then
