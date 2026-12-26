@@ -2181,6 +2181,103 @@ def sp_reducescatter_rmsnorm_bf16(
     return norm(rs_out) if norm is not None else rs_out
 
 
+def sp_reducescatter_plain_begin_bf16(
+    x_even: torch.Tensor,
+) -> tuple[Any, ...] | None:
+    """Begin 0-SM DirectMesh ReduceScatter on completed peer half of `[2*M_half, D]` BF16."""
+    if (
+        torch.cuda.is_current_stream_capturing()
+        or x_even.ndim != 2
+        or x_even.dtype != torch.bfloat16
+        or not x_even.is_contiguous()
+        or (x_even.shape[0] & 1) != 0
+        or (x_even.shape[1] & 7) != 0
+        or (x_even.data_ptr() & 15) != 0
+        or not has_sm121_op("roce_split_rs_begin_bf16")
+        or not has_sm121_op("roce_split_rs_finish_plain_bf16")
+    ):
+        return None
+    half_rows = int(x_even.shape[0]) // 2
+    cols = int(x_even.shape[1])
+    if half_rows <= 0:
+        return None
+    ctx = _get_roce_sp_runtime()
+    if ctx is None:
+        return None
+    _, rt, lanes, neighbor_lanes, single_lane_max, ring4 = ctx
+    half_bytes = half_rows * cols * 2
+    slot_bytes = int(rt._slot_bytes)
+    if (half_bytes & 15) != 0 or half_bytes > slot_bytes:
+        return None
+    out = x_even.new_empty((half_rows, cols))
+    if (out.data_ptr() & 15) != 0:
+        return None
+    grid_x = _select_oneshot_norm_grid(half_rows, int(rt._blocks))
+    rt._lock.acquire()
+    try:
+        rt.check_health()
+        if not rt._accepts_allreduce(out, slot_bytes):
+            rt._lock.release()
+            return None
+        rt._order_stream(False)
+        launch = rt._launch(
+            x_even,
+            out,
+            half_bytes,
+            raw_words=True,
+            explicit_grid_blocks=grid_x,
+        )
+        torch.ops.hy41_sm121.roce_split_rs_begin_bf16(
+            x_even,
+            launch.counters,
+            int(launch.region.data_ptr()),
+            int(launch.send_off),
+            int(launch.ctrl_off),
+            int(launch.slot_bytes),
+            int(launch.stage_index),
+            int(launch.rung_index),
+            int(launch.grid_x),
+            int(rt.rank),
+            single_lane_max,
+        )
+        return (rt, launch, x_even, out, lanes, neighbor_lanes, single_lane_max, ring4)
+    except Exception:
+        rt._lock.release()
+        raise
+
+
+def sp_reducescatter_plain_finish_bf16(rs_state: tuple[Any, ...]) -> torch.Tensor:
+    """Finish overlapped 0-SM DirectMesh ReduceScatter after Own-Half compute completes."""
+    rt, launch, x_even, out, lanes, neighbor_lanes, single_lane_max, ring4 = rs_state
+    try:
+        torch.ops.hy41_sm121.roce_split_rs_finish_plain_bf16(
+            x_even,
+            out,
+            launch.counters,
+            int(launch.region.data_ptr()),
+            int(launch.recv_off),
+            int(launch.flag_off),
+            int(launch.ctrl_off),
+            int(launch.slot_bytes),
+            int(launch.tail_index),
+            int(launch.rung_index),
+            int(launch.arrival_index),
+            int(launch.grid_x),
+            int(rt.world_size),
+            int(rt.rank),
+            int(rt._layout.slots),
+            int(rt._layout.flag_stride),
+            lanes,
+            neighbor_lanes,
+            ring4,
+            single_lane_max,
+        )
+        rt._mark_stream(False)
+        return out
+    finally:
+        rt._lock.release()
+
+
 def _lookup_attn_metadata_for_mla(mla_layer: Any) -> Any | None:
     from vllm.forward_context import get_forward_context
 
@@ -2622,53 +2719,95 @@ def run_moe_sp_local_latent_bf16(
     )
     del pack_full
 
-    # 3. Local M/2 full shared_experts (reusing xq_half/xs_half; deterministic r0 + r1 sum)
-    peer_gup_out = _run_rowwise_w8a8_gemm_bf16(
-        xq_half, xs_half, sh._hy41_sp_peer_gup_w_col, sh._hy41_sp_peer_gup_ws_row
+    # 3. Peer-First 2,048-row (12 MiB L2) windowed Routed Experts + Mid-W2 0-SM DirectMesh RS
+    from vllm.models.hy_v4_flash.nvidia.prefill_moe_fp4 import (
+        run_routed_experts_windowed_range_hy41,
     )
-    del xq_half, xs_half
-    own_act = sh.act_fn(own_gup_out)
-    del own_gup_out
-    peer_act = sh.act_fn(peer_gup_out)
-    del peer_gup_out
 
-    if rank == 0:
-        act0, w0_col, ws0_row = own_act, sh_down._hy41_w_col, sh_down._hy41_ws_row
-        act1, w1_col, ws1_row = (
-            peer_act,
-            sh._hy41_sp_peer_down_w_col,
-            sh._hy41_sp_peer_down_ws_row,
-        )
-    else:
-        act0, w0_col, ws0_row = (
-            peer_act,
-            sh._hy41_sp_peer_down_w_col,
-            sh._hy41_sp_peer_down_ws_row,
-        )
-        act1, w1_col, ws1_row = own_act, sh_down._hy41_w_col, sh_down._hy41_ws_row
-
-    shared_half = try_linear_prefill_w8a8_bf16(act0, w0_col, ws0_row)
-    assert shared_half is not None
-    del act0, own_act
-    sh_res = try_linear_prefill_w8a8_bf16(act1, w1_col, ws1_row, residual=shared_half)
-    assert sh_res is not None
-    del act1, peer_act
-
-    # 4. Routed experts on [M, 1536] -> half-width 1536d ReduceScatter -> local M/2 latent up_proj
-    if routed_exp.quant_method.topk_indices_dtype != torch.int32:
-        topk_id_in = topk_id_full.to(routed_exp.quant_method.topk_indices_dtype)
-    else:
-        topk_id_in = topk_id_full
-    routed_lat_full = routed_exp.forward_modular(
-        x=latent_full,
-        topk_weights=topk_w_full,
-        topk_ids=topk_id_in,
+    full_even = 2 * m_half
+    routed_lat_even = torch.empty(
+        (full_even, 1536), dtype=torch.bfloat16, device=x_half.device
     )
-    del latent_full, topk_w_full, topk_id_full, topk_id_in
-    if routed_lat_full.dtype != torch.bfloat16:
-        routed_lat_full = routed_lat_full.to(torch.bfloat16)
-    routed_lat_half = sp_reducescatter_rmsnorm_bf16(routed_lat_full, None)
-    del routed_lat_full
+    if full_num_tokens < full_even:
+        routed_lat_even[full_num_tokens:].zero_()
+
+    peer_rank = 1 - rank
+    peer_start = peer_rank * m_half
+    peer_end = min(peer_start + m_half, full_num_tokens)
+    own_start = rank * m_half
+    own_end = min(own_start + m_half, full_num_tokens)
+
+    routed_exp._hy41_in_window_dispatch = True
+    rs_state = None
+    try:
+        # 3a. Execute Peer-Half windows FIRST so peer's [M/2, 1536] is ready at the 50% mark!
+        run_routed_experts_windowed_range_hy41(
+            routed_exp,
+            latent_full,
+            topk_w_full,
+            topk_id_full,
+            routed_lat_even,
+            peer_start,
+            peer_end,
+        )
+        # 3b. Ring 0-SM SparkNet DirectMesh ReduceScatter doorbell on completed Peer-Half!
+        rs_state = sp_reducescatter_plain_begin_bf16(routed_lat_even)
+
+        # 3c. Overlap BOTH Own-Half Routed MoE windows AND local M/2 shared_experts behind wire!
+        run_routed_experts_windowed_range_hy41(
+            routed_exp,
+            latent_full,
+            topk_w_full,
+            topk_id_full,
+            routed_lat_even,
+            own_start,
+            own_end,
+        )
+        del latent_full, topk_w_full, topk_id_full
+
+        peer_gup_out = _run_rowwise_w8a8_gemm_bf16(
+            xq_half, xs_half, sh._hy41_sp_peer_gup_w_col, sh._hy41_sp_peer_gup_ws_row
+        )
+        del xq_half, xs_half
+        own_act = sh.act_fn(own_gup_out)
+        del own_gup_out
+        peer_act = sh.act_fn(peer_gup_out)
+        del peer_gup_out
+
+        if rank == 0:
+            act0, w0_col, ws0_row = own_act, sh_down._hy41_w_col, sh_down._hy41_ws_row
+            act1, w1_col, ws1_row = (
+                peer_act,
+                sh._hy41_sp_peer_down_w_col,
+                sh._hy41_sp_peer_down_ws_row,
+            )
+        else:
+            act0, w0_col, ws0_row = (
+                peer_act,
+                sh._hy41_sp_peer_down_w_col,
+                sh._hy41_sp_peer_down_ws_row,
+            )
+            act1, w1_col, ws1_row = own_act, sh_down._hy41_w_col, sh_down._hy41_ws_row
+
+        shared_half = try_linear_prefill_w8a8_bf16(act0, w0_col, ws0_row)
+        assert shared_half is not None
+        del act0, own_act
+        sh_res = try_linear_prefill_w8a8_bf16(
+            act1, w1_col, ws1_row, residual=shared_half
+        )
+        assert sh_res is not None
+        del act1, peer_act
+
+        if rs_state is not None:
+            routed_lat_half = sp_reducescatter_plain_finish_bf16(rs_state)
+            rs_state = None
+        else:
+            routed_lat_half = sp_reducescatter_rmsnorm_bf16(routed_lat_even, None)
+    finally:
+        routed_exp._hy41_in_window_dispatch = False
+        if rs_state is not None:
+            sp_reducescatter_plain_finish_bf16(rs_state)
+    del routed_lat_even
 
     routed_scale = float(getattr(experts, "routed_scaling_factor", 1.0))
     if getattr(experts, "_apply_routed_scaling_to_output", False) and routed_scale != 1.0:

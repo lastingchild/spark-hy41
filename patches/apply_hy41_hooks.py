@@ -2361,6 +2361,97 @@ def patch_sm121_layer_kernels(vllm_root: Path) -> None:
         "        buffers = self.prepare_buffers(",
     )
 
+    # 6b. Zero-duplication Phase-Split Prefill (M >= 129) Packed-FP4 MoE & 2,048-row L2 windows
+    p_hutils = (
+        vllm_root
+        / "model_executor"
+        / "layers"
+        / "quantization"
+        / "utils"
+        / "humming_utils.py"
+    )
+    _patch_once(
+        p_hutils,
+        "inspect_humming_sublayer_pre_transform",
+        "    # Step 3: Prepare layer metadata and transform weights\n"
+        "    config = _prepare_and_transform_sublayer(",
+        "    from vllm.models.hy_v4_flash.nvidia.prefill_moe_fp4 import (\n"
+        "        inspect_humming_sublayer_pre_transform,\n"
+        "    )\n"
+        "    inspect_humming_sublayer_pre_transform(\n"
+        "        layer=layer,\n"
+        "        sublayer_name=sublayer_name,\n"
+        "        shape_n=shape_n,\n"
+        "        shape_k=shape_k,\n"
+        "        weight_schema=current_weight_schema,\n"
+        "        input_schema=current_input_schema,\n"
+        "        has_bias=has_bias,\n"
+        "        param_dtype=param_dtype,\n"
+        "        sublayer_tensors=_extract_sublayer_tensors(layer, sublayer_name),\n"
+        "    )\n"
+        "    # Step 3: Prepare layer metadata and transform weights\n"
+        "    config = _prepare_and_transform_sublayer(",
+    )
+    _patch_once(
+        p_hutils,
+        "finalize_humming_prefill_moe_setup",
+        "    layer.humming_configs = humming_configs\n"
+        "    return humming_configs",
+        "    layer.humming_configs = humming_configs\n"
+        "    from vllm.models.hy_v4_flash.nvidia.prefill_moe_fp4 import (\n"
+        "        finalize_humming_prefill_moe_setup,\n"
+        "    )\n"
+        "    finalize_humming_prefill_moe_setup(layer)\n"
+        "    return humming_configs",
+    )
+
+    p_rexp = (
+        vllm_root
+        / "model_executor"
+        / "layers"
+        / "fused_moe"
+        / "routed_experts.py"
+    )
+    _patch_once(
+        p_rexp,
+        "run_routed_experts_windowed_range_hy41",
+        "        # Modular kernels use pre-computed routing\n"
+        "        return self.quant_method.apply(",
+        "        if (\n"
+        "            shared_experts is None\n"
+        "            and not getattr(self, '_hy41_in_window_dispatch', False)\n"
+        "            and x.is_cuda\n"
+        "            and x.dtype == torch.bfloat16\n"
+        "            and x.ndim == 2\n"
+        "            and x.shape[1] == 1536\n"
+        "            and topk_ids.ndim == 2\n"
+        "            and topk_ids.shape[1] == 16\n"
+        "            and not torch.cuda.is_current_stream_capturing()\n"
+        "        ):\n"
+        "            from vllm.models.hy_v4_flash.nvidia.prefill_moe_fp4 import (\n"
+        "                moe_l2_window_m,\n"
+        "                prefill_fp4_moe_min_m,\n"
+        "                prefill_packed_fp4_moe_enabled,\n"
+        "                run_routed_experts_windowed_range_hy41,\n"
+        "            )\n"
+        "            _rows_re = int(x.shape[0])\n"
+        "            if (\n"
+        "                (prefill_packed_fp4_moe_enabled() and _rows_re >= prefill_fp4_moe_min_m())\n"
+        "                or _rows_re > moe_l2_window_m()\n"
+        "            ):\n"
+        "                _out_re = torch.empty_like(x)\n"
+        "                self._hy41_in_window_dispatch = True\n"
+        "                try:\n"
+        "                    run_routed_experts_windowed_range_hy41(\n"
+        "                        self, x, topk_weights, topk_ids, _out_re, 0, _rows_re\n"
+        "                    )\n"
+        "                finally:\n"
+        "                    self._hy41_in_window_dispatch = False\n"
+        "                return _out_re\n"
+        "        # Modular kernels use pre-computed routing\n"
+        "        return self.quant_method.apply(",
+    )
+
     p_onfp8 = (
         vllm_root
         / "model_executor"

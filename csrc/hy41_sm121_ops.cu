@@ -8159,6 +8159,729 @@ void roce_split_reducescatter_rmsnorm_bf16(
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+void roce_split_rs_begin_bf16(
+    const at::Tensor& inp,
+    at::Tensor& counters,
+    int64_t region_base,
+    int64_t send_off,
+    int64_t ctrl_off,
+    int64_t slot_bytes,
+    int64_t stage_index,
+    int64_t rung_index,
+    int64_t grid_x,
+    int64_t rank,
+    int64_t single_lane_max_bytes) {
+  const int64_t full_rows = inp.size(0);
+  if (full_rows <= 0) {
+    return;
+  }
+  TORCH_CHECK(inp.is_cuda() && counters.is_cuda(),
+              "roce_split_rs_begin_bf16 requires CUDA tensors");
+  TORCH_CHECK(inp.is_contiguous() && inp.dim() == 2 && (full_rows & 1) == 0 &&
+                  inp.scalar_type() == at::kBFloat16 && (inp.size(1) & 7) == 0 &&
+                  counters.is_contiguous() && counters.scalar_type() == at::kInt,
+              "roce_split_rs_begin_bf16 expects contiguous BF16 [2*M_half, D]");
+  TORCH_CHECK((rank == 0 || rank == 1) && grid_x >= 1 && (grid_x & (grid_x - 1)) == 0,
+              "roce_split_rs_begin_bf16 invalid rank or grid_x");
+  const int64_t half_rows = full_rows >> 1;
+  const int64_t half_bytes = half_rows * inp.size(1) * 2;
+  TORCH_CHECK((half_bytes & 15) == 0 && half_bytes <= slot_bytes &&
+                  (reinterpret_cast<uintptr_t>(inp.data_ptr()) & 15u) == 0u,
+              "roce_split_rs_begin_bf16 alignment/slot_bytes mismatch");
+  const int32_t half_packs = static_cast<int32_t>(half_bytes >> 4);
+  const int32_t peer_rank = 1 - static_cast<int32_t>(rank);
+  const uint8_t* peer_slice = static_cast<const uint8_t*>(inp.data_ptr()) + peer_rank * half_bytes;
+
+  const c10::cuda::CUDAGuard guard(inp.device());
+  cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
+  roce_split_rs_stage_kernel<<<static_cast<unsigned int>(grid_x), 256, 0, stream>>>(
+      peer_slice,
+      counters.data_ptr<int32_t>(),
+      region_base,
+      half_packs,
+      static_cast<int32_t>(send_off),
+      static_cast<int32_t>(ctrl_off),
+      static_cast<int32_t>(slot_bytes),
+      static_cast<int32_t>(stage_index),
+      static_cast<int32_t>(rung_index),
+      static_cast<int32_t>(grid_x),
+      static_cast<int32_t>(single_lane_max_bytes));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void roce_split_rs_finish_plain_bf16(
+    const at::Tensor& inp,
+    at::Tensor& out,
+    at::Tensor& counters,
+    int64_t region_base,
+    int64_t recv_off,
+    int64_t flag_off,
+    int64_t ctrl_off,
+    int64_t slot_bytes,
+    int64_t tail_index,
+    int64_t rung_index,
+    int64_t arrival_index,
+    int64_t grid_x,
+    int64_t world_size,
+    int64_t rank,
+    int64_t slots,
+    int64_t flag_stride,
+    int64_t hca_count,
+    int64_t neighbor_lanes,
+    bool ring4,
+    int64_t single_lane_max_bytes) {
+  const int64_t full_rows = inp.size(0);
+  if (full_rows <= 0) {
+    return;
+  }
+  TORCH_CHECK(inp.is_cuda() && out.is_cuda() && counters.is_cuda(),
+              "roce_split_rs_finish_plain_bf16 requires CUDA tensors");
+  TORCH_CHECK(inp.is_contiguous() && out.is_contiguous() &&
+                  inp.scalar_type() == at::kBFloat16 && out.scalar_type() == at::kBFloat16 &&
+                  counters.is_contiguous() && counters.scalar_type() == at::kInt,
+              "roce_split_rs_finish_plain_bf16 expects contiguous BF16 tensors");
+  TORCH_CHECK(world_size == 2 && (rank == 0 || rank == 1) && world_size * hca_count <= 32,
+              "roce_split_rs_finish_plain_bf16 expects TP=2 DirectMesh runtime");
+  TORCH_CHECK(inp.dim() == 2 && out.dim() == 2 &&
+                  (full_rows & 1) == 0 && out.size(0) * 2 == full_rows &&
+                  inp.size(1) == out.size(1) && (inp.size(1) & 7) == 0,
+              "roce_split_rs_finish_plain_bf16 shape mismatch");
+  const int64_t half_rows = out.size(0);
+  const int64_t half_bytes = half_rows * inp.size(1) * 2;
+  TORCH_CHECK((half_bytes & 15) == 0 && half_bytes <= slot_bytes &&
+                  ((reinterpret_cast<uintptr_t>(inp.data_ptr()) |
+                    reinterpret_cast<uintptr_t>(out.data_ptr())) & 15u) == 0u,
+              "roce_split_rs_finish_plain_bf16 alignment/slot_bytes mismatch");
+
+  const int32_t half_packs = static_cast<int32_t>(half_bytes >> 4);
+  const uint32_t nbytes_u32 = static_cast<uint32_t>(half_bytes);
+  const uint8_t* local_slice = static_cast<const uint8_t*>(inp.data_ptr()) + rank * half_bytes;
+
+  const c10::cuda::CUDAGuard guard(inp.device());
+  cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
+  const unsigned int gx = static_cast<unsigned int>(grid_x);
+
+  roce_split_wait_bytes_kernel<<<1u, 32, 0, stream>>>(
+      counters.data_ptr<int32_t>(),
+      region_base,
+      nbytes_u32,
+      static_cast<int32_t>(flag_off),
+      static_cast<int32_t>(ctrl_off),
+      static_cast<int32_t>(rung_index),
+      static_cast<int32_t>(arrival_index),
+      static_cast<int32_t>(world_size),
+      static_cast<int32_t>(rank),
+      static_cast<int32_t>(slots),
+      static_cast<int32_t>(flag_stride),
+      static_cast<int32_t>(hca_count),
+      static_cast<int32_t>(neighbor_lanes),
+      ring4 ? 1 : 0,
+      static_cast<int32_t>(single_lane_max_bytes));
+
+  roce_split_rs_reduce_plain_bf16_kernel<<<gx, 256, 0, stream>>>(
+      local_slice,
+      static_cast<uint8_t*>(out.data_ptr()),
+      counters.data_ptr<int32_t>(),
+      region_base,
+      half_packs,
+      static_cast<int32_t>(recv_off),
+      static_cast<int32_t>(slot_bytes),
+      static_cast<int32_t>(tail_index),
+      static_cast<int32_t>(grid_x),
+      static_cast<int32_t>(rank),
+      static_cast<int32_t>(slots));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+// --- Wave 9b: Zero-Spill L2-Windowed Packed-FP4 MoE Scheduling, Quant & Combine ---
+
+__global__ void __launch_bounds__(256, 4) moe_win_hist_hy41_kernel(
+    const int32_t* __restrict__ topk_ids_ptr,
+    int32_t* __restrict__ counts_ptr,
+    int32_t* __restrict__ pair_slots_ptr,
+    int32_t total_pairs,
+    int32_t num_experts) {
+  const int32_t idx = static_cast<int32_t>(blockIdx.x) * 256 + static_cast<int32_t>(threadIdx.x);
+  if (idx >= total_pairs) {
+    return;
+  }
+  const int32_t eid = topk_ids_ptr[idx];
+  if (eid >= 0 && eid < num_experts) {
+    pair_slots_ptr[idx] = atomicAdd(&counts_ptr[eid], 1);
+  } else {
+    pair_slots_ptr[idx] = -1;
+  }
+}
+
+__global__ void __launch_bounds__(512, 1) moe_win_scan_tiles_hy41_kernel(
+    const int32_t* __restrict__ counts_ptr,
+    int32_t* __restrict__ pad_starts_ptr,
+    int32_t* __restrict__ tile_expert_ptr,
+    int32_t* __restrict__ tile_moff_ptr,
+    int32_t* __restrict__ meta_out_ptr,
+    int32_t bm_shift) {
+  __shared__ int32_t smWarpTiles[16];
+
+  const int tx = static_cast<int>(threadIdx.x);  // 0..511 (1 thread/expert)
+  const int warp_id = tx >> 5;
+  const int lane = tx & 31;
+  const int32_t bm = 1 << bm_shift;
+  const int32_t cnt = counts_ptr[tx];
+  const int32_t tiles_e = (cnt > 0) ? ((cnt + bm - 1) >> bm_shift) : 0;
+
+  int32_t scan_t = tiles_e;
+#pragma unroll
+  for (int off = 1; off < 32; off <<= 1) {
+    const int32_t n = __shfl_up_sync(0xffffffffu, scan_t, off);
+    if (lane >= off) {
+      scan_t += n;
+    }
+  }
+  if (lane == 31) {
+    smWarpTiles[warp_id] = scan_t;
+  }
+  __syncthreads();
+
+  if (warp_id == 0) {
+    int32_t wt = (lane < 16) ? smWarpTiles[lane] : 0;
+#pragma unroll
+    for (int off = 1; off < 16; off <<= 1) {
+      const int32_t n = __shfl_up_sync(0xffffffffu, wt, off);
+      if (lane >= off) {
+        wt += n;
+      }
+    }
+    if (lane < 16) {
+      smWarpTiles[lane] = wt - smWarpTiles[lane];
+    }
+  }
+  __syncthreads();
+
+  const int32_t tile_start_e = smWarpTiles[warp_id] + (scan_t - tiles_e);
+  const int32_t pad_start_e = tile_start_e << bm_shift;
+  pad_starts_ptr[tx] = pad_start_e;
+
+  for (int32_t t = 0; t < tiles_e; ++t) {
+    tile_expert_ptr[tile_start_e + t] = tx;
+    tile_moff_ptr[tile_start_e + t] = pad_start_e + (t << bm_shift);
+  }
+  if (tx == 511) {
+    const int32_t total_tiles = tile_start_e + tiles_e;
+    meta_out_ptr[0] = total_tiles << bm_shift;
+    meta_out_ptr[1] = total_tiles;
+  }
+}
+
+__global__ void __launch_bounds__(256, 4) moe_win_clear_pad_hy41_kernel(
+    int32_t* __restrict__ sorted_tok_ptr,
+    float* __restrict__ sorted_w_ptr,
+    const int32_t* __restrict__ meta_ptr) {
+  const int32_t idx = static_cast<int32_t>(blockIdx.x) * 256 + static_cast<int32_t>(threadIdx.x);
+  const int32_t total_padded = meta_ptr[0];
+  if (idx < total_padded) {
+    sorted_tok_ptr[idx] = -1;
+    sorted_w_ptr[idx] = 0.0f;
+  }
+}
+
+__global__ void __launch_bounds__(256, 4) moe_win_scatter_hy41_kernel(
+    const int32_t* __restrict__ topk_ids_ptr,
+    const float* __restrict__ topk_w_ptr,
+    const int32_t* __restrict__ pad_starts_ptr,
+    const int32_t* __restrict__ pair_slots_ptr,
+    int32_t* __restrict__ sorted_tok_ptr,
+    float* __restrict__ sorted_w_ptr,
+    int32_t total_pairs,
+    int32_t num_experts) {
+  const int32_t idx = static_cast<int32_t>(blockIdx.x) * 256 + static_cast<int32_t>(threadIdx.x);
+  if (idx >= total_pairs) {
+    return;
+  }
+  const int32_t eid = topk_ids_ptr[idx];
+  const int32_t slot = pair_slots_ptr[idx];
+  if (eid >= 0 && eid < num_experts && slot >= 0) {
+    const int32_t dst = pad_starts_ptr[eid] + slot;
+    sorted_tok_ptr[dst] = idx >> 4;
+    sorted_w_ptr[dst] = topk_w_ptr[idx];
+  }
+}
+
+void build_moe_window_tiles_hy41(
+    const at::Tensor& topk_ids,
+    const at::Tensor& topk_weights,
+    at::Tensor& counts,
+    at::Tensor& pad_starts,
+    at::Tensor& pair_slots,
+    at::Tensor& sorted_token_ids,
+    at::Tensor& sorted_weights,
+    at::Tensor& tile_expert,
+    at::Tensor& tile_m_offset,
+    at::Tensor& meta_out,
+    int64_t block_m) {
+  const int64_t rows = topk_ids.size(0);
+  if (rows <= 0) {
+    meta_out.zero_();
+    return;
+  }
+  TORCH_CHECK(topk_ids.is_cuda() && topk_weights.is_cuda() && counts.is_cuda() &&
+                  pad_starts.is_cuda() && pair_slots.is_cuda() &&
+                  sorted_token_ids.is_cuda() && sorted_weights.is_cuda() &&
+                  tile_expert.is_cuda() && tile_m_offset.is_cuda() && meta_out.is_cuda(),
+              "build_moe_window_tiles_hy41 requires CUDA tensors");
+  TORCH_CHECK(topk_ids.is_contiguous() && topk_ids.dim() == 2 && topk_ids.size(1) == 16 &&
+                  topk_ids.scalar_type() == at::kInt &&
+                  topk_weights.is_contiguous() && topk_weights.sizes() == topk_ids.sizes() &&
+                  topk_weights.scalar_type() == at::kFloat,
+              "build_moe_window_tiles_hy41 expects contiguous topk_ids/topk_weights [W, 16]");
+  TORCH_CHECK(counts.is_contiguous() && counts.numel() == 512 && counts.scalar_type() == at::kInt &&
+                  pad_starts.is_contiguous() && pad_starts.numel() == 512 &&
+                  pad_starts.scalar_type() == at::kInt &&
+                  pair_slots.is_contiguous() && pair_slots.numel() >= rows * 16 &&
+                  pair_slots.scalar_type() == at::kInt &&
+                  meta_out.is_contiguous() && meta_out.numel() >= 2 &&
+                  meta_out.scalar_type() == at::kInt,
+              "build_moe_window_tiles_hy41 scratch tensor mismatch");
+  int32_t bm_shift = 6;
+  if (block_m == 16) bm_shift = 4;
+  else if (block_m == 32) bm_shift = 5;
+  else if (block_m == 64) bm_shift = 6;
+  else if (block_m == 128) bm_shift = 7;
+  else TORCH_CHECK(false, "build_moe_window_tiles_hy41 requires block_m in {16, 32, 64, 128}");
+
+  const int32_t total_pairs = static_cast<int32_t>(rows * 16);
+  const int32_t max_padded = static_cast<int32_t>(sorted_token_ids.numel());
+  const c10::cuda::CUDAGuard guard(topk_ids.device());
+  cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
+
+  TORCH_CHECK(cudaMemsetAsync(counts.data_ptr(), 0, 512 * sizeof(int32_t), stream) == cudaSuccess,
+              "build_moe_window_tiles_hy41 cudaMemsetAsync failed");
+
+  const unsigned int pair_blocks = static_cast<unsigned int>((total_pairs + 255) >> 8);
+  moe_win_hist_hy41_kernel<<<pair_blocks, 256, 0, stream>>>(
+      topk_ids.data_ptr<int32_t>(),
+      counts.data_ptr<int32_t>(),
+      pair_slots.data_ptr<int32_t>(),
+      total_pairs,
+      512);
+
+  moe_win_scan_tiles_hy41_kernel<<<1u, 512, 0, stream>>>(
+      counts.data_ptr<int32_t>(),
+      pad_starts.data_ptr<int32_t>(),
+      tile_expert.data_ptr<int32_t>(),
+      tile_m_offset.data_ptr<int32_t>(),
+      meta_out.data_ptr<int32_t>(),
+      bm_shift);
+
+  const unsigned int pad_blocks = static_cast<unsigned int>((max_padded + 255) >> 8);
+  moe_win_clear_pad_hy41_kernel<<<pad_blocks, 256, 0, stream>>>(
+      sorted_token_ids.data_ptr<int32_t>(),
+      sorted_weights.data_ptr<float>(),
+      meta_out.data_ptr<int32_t>());
+
+  moe_win_scatter_hy41_kernel<<<pair_blocks, 256, 0, stream>>>(
+      topk_ids.data_ptr<int32_t>(),
+      topk_weights.data_ptr<float>(),
+      pad_starts.data_ptr<int32_t>(),
+      pair_slots.data_ptr<int32_t>(),
+      sorted_token_ids.data_ptr<int32_t>(),
+      sorted_weights.data_ptr<float>(),
+      total_pairs,
+      512);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+__device__ __forceinline__ uint8_t cvt_pos_f32_to_ue4m3_rn(float x) {
+  const float clamped = isfinite(x) ? fminf(fmaxf(x, 0.0f), 448.0f) : 0.0f;
+  return static_cast<uint8_t>(__nv_cvt_float_to_fp8(clamped, __NV_SATFINITE, __NV_E4M3)) & 0x7Fu;
+}
+
+__device__ __forceinline__ float decode_ue4m3_f32(uint8_t code) {
+  __nv_fp8_e4m3 v;
+  *reinterpret_cast<uint8_t*>(&v) = code & 0x7Fu;
+  return static_cast<float>(v);
+}
+
+__device__ __forceinline__ uint8_t cvt_f32_to_e2m1_rn(float x) {
+  if (!isfinite(x)) {
+    return 0u;
+  }
+  const uint8_t sign = (__float_as_uint(x) >> 28) & 0x8u;
+  const float ax = fabsf(x);
+  uint8_t mag = 0u;
+  mag += (ax > 0.25f) ? 1u : 0u;
+  mag += (ax >= 0.75f) ? 1u : 0u;
+  mag += (ax > 1.25f) ? 1u : 0u;
+  mag += (ax >= 1.75f) ? 1u : 0u;
+  mag += (ax > 2.50f) ? 1u : 0u;
+  mag += (ax >= 3.50f) ? 1u : 0u;
+  mag += (ax > 5.00f) ? 1u : 0u;
+  return (mag == 0u) ? 0u : (sign | mag);
+}
+
+__device__ __forceinline__ uint2 quant_16f32_to_nvfp4_block(
+    float v0, float v1, float v2, float v3,
+    float v4, float v5, float v6, float v7,
+    float v8, float v9, float v10, float v11,
+    float v12, float v13, float v14, float v15,
+    float inv_gscale,
+    uint8_t& sf_out) {
+  const float bmax = fmaxf(
+      max_abs8_f32(v0, v1, v2, v3, v4, v5, v6, v7),
+      max_abs8_f32(v8, v9, v10, v11, v12, v13, v14, v15));
+  const uint8_t sf_code = cvt_pos_f32_to_ue4m3_rn(bmax * inv_gscale * (1.0f / 6.0f));
+  sf_out = sf_code;
+  const float sf_val = decode_ue4m3_f32(sf_code);
+  const float inv_tot = (sf_val > 0.0f) ? (inv_gscale / sf_val) : 0.0f;
+
+  const uint32_t b0 = static_cast<uint32_t>(cvt_f32_to_e2m1_rn(v0 * inv_tot)) |
+                      (static_cast<uint32_t>(cvt_f32_to_e2m1_rn(v1 * inv_tot)) << 4);
+  const uint32_t b1 = static_cast<uint32_t>(cvt_f32_to_e2m1_rn(v2 * inv_tot)) |
+                      (static_cast<uint32_t>(cvt_f32_to_e2m1_rn(v3 * inv_tot)) << 4);
+  const uint32_t b2 = static_cast<uint32_t>(cvt_f32_to_e2m1_rn(v4 * inv_tot)) |
+                      (static_cast<uint32_t>(cvt_f32_to_e2m1_rn(v5 * inv_tot)) << 4);
+  const uint32_t b3 = static_cast<uint32_t>(cvt_f32_to_e2m1_rn(v6 * inv_tot)) |
+                      (static_cast<uint32_t>(cvt_f32_to_e2m1_rn(v7 * inv_tot)) << 4);
+  const uint32_t b4 = static_cast<uint32_t>(cvt_f32_to_e2m1_rn(v8 * inv_tot)) |
+                      (static_cast<uint32_t>(cvt_f32_to_e2m1_rn(v9 * inv_tot)) << 4);
+  const uint32_t b5 = static_cast<uint32_t>(cvt_f32_to_e2m1_rn(v10 * inv_tot)) |
+                      (static_cast<uint32_t>(cvt_f32_to_e2m1_rn(v11 * inv_tot)) << 4);
+  const uint32_t b6 = static_cast<uint32_t>(cvt_f32_to_e2m1_rn(v12 * inv_tot)) |
+                      (static_cast<uint32_t>(cvt_f32_to_e2m1_rn(v13 * inv_tot)) << 4);
+  const uint32_t b7 = static_cast<uint32_t>(cvt_f32_to_e2m1_rn(v14 * inv_tot)) |
+                      (static_cast<uint32_t>(cvt_f32_to_e2m1_rn(v15 * inv_tot)) << 4);
+
+  const uint32_t w0 = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+  const uint32_t w1 = b4 | (b5 << 8) | (b6 << 16) | (b7 << 24);
+  return make_uint2(w0, w1);
+}
+
+__global__ void __launch_bounds__(256, 4) nvfp4_window_amax_bf16_kernel(
+    const __nv_bfloat16* __restrict__ x_ptr,
+    uint32_t* __restrict__ amax_u32_ptr,
+    int64_t x_stride0,
+    int32_t rows,
+    int32_t vec8_cols) {
+  __shared__ float smWarpMax[8];
+  const int tx = static_cast<int>(threadIdx.x);
+  const int warp_id = tx >> 5;
+  const int lane = tx & 31;
+  const int64_t total_vec = static_cast<int64_t>(rows) * vec8_cols;
+  float lmax = 0.0f;
+  for (int64_t idx = static_cast<int64_t>(blockIdx.x) * 256 + tx;
+       idx < total_vec;
+       idx += static_cast<int64_t>(gridDim.x) * 256) {
+    const int64_t r = idx / vec8_cols;
+    const int64_t vc = idx - r * vec8_cols;
+    float a0, a1, a2, a3, a4, a5, a6, a7;
+    load_bf16x8_f32(x_ptr + r * x_stride0 + vc * 8, a0, a1, a2, a3, a4, a5, a6, a7);
+    lmax = fmaxf(lmax, max_abs8_f32(a0, a1, a2, a3, a4, a5, a6, a7));
+  }
+#pragma unroll
+  for (int m = 16; m >= 1; m >>= 1) {
+    lmax = fmaxf(lmax, __shfl_xor_sync(0xffffffffu, lmax, m));
+  }
+  if (lane == 0) {
+    smWarpMax[warp_id] = lmax;
+  }
+  __syncthreads();
+  if (warp_id == 0) {
+    float bmax = (lane < 8) ? smWarpMax[lane] : 0.0f;
+#pragma unroll
+    for (int m = 16; m >= 1; m >>= 1) {
+      bmax = fmaxf(bmax, __shfl_xor_sync(0xffffffffu, bmax, m));
+    }
+    if (lane == 0 && isfinite(bmax) && bmax > 0.0f) {
+      atomicMax(amax_u32_ptr, __float_as_uint(bmax));
+    }
+  }
+}
+
+__global__ void __launch_bounds__(96, 8) nvfp4_quant_k1536_bf16_hy41_kernel(
+    const __nv_bfloat16* __restrict__ x_ptr,
+    const uint32_t* __restrict__ amax_u32_ptr,
+    uint2* __restrict__ out_fp4_u2,
+    uint8_t* __restrict__ out_sf_u8,
+    float* __restrict__ out_gscale_ptr,
+    int64_t x_stride0) {
+  const int64_t row = static_cast<int64_t>(blockIdx.x);
+  const int tx = static_cast<int>(threadIdx.x);  // 0..95 -> 96 blocks of 16 BF16 = 1536
+  const float amax = __uint_as_float(amax_u32_ptr[0]);
+  const float gscale = (amax > 0.0f) ? fmaxf(amax * (1.0f / (6.0f * 448.0f)), 1e-12f) : (1.0f / 16.0f);
+  if (row == 0 && tx == 0) {
+    out_gscale_ptr[0] = gscale;
+  }
+  const float inv_gs = 1.0f / gscale;
+
+  const __nv_bfloat16* src = x_ptr + row * x_stride0 + tx * 16;
+  float v0, v1, v2, v3, v4, v5, v6, v7;
+  float v8, v9, v10, v11, v12, v13, v14, v15;
+  load_bf16x8_f32(src, v0, v1, v2, v3, v4, v5, v6, v7);
+  load_bf16x8_f32(src + 8, v8, v9, v10, v11, v12, v13, v14, v15);
+  uint8_t sf = 0u;
+  out_fp4_u2[row * 96 + tx] = quant_16f32_to_nvfp4_block(
+      v0, v1, v2, v3, v4, v5, v6, v7,
+      v8, v9, v10, v11, v12, v13, v14, v15,
+      inv_gs,
+      sf);
+  out_sf_u8[row * 96 + tx] = sf;
+}
+
+void nvfp4_quant_bf16_hy41(
+    const at::Tensor& x,
+    at::Tensor& out_fp4_u8,
+    at::Tensor& out_sf_u8,
+    at::Tensor& out_gscale_f32) {
+  const int64_t M = x.size(0);
+  if (M <= 0) {
+    return;
+  }
+  TORCH_CHECK(x.is_cuda() && out_fp4_u8.is_cuda() && out_sf_u8.is_cuda() && out_gscale_f32.is_cuda(),
+              "nvfp4_quant_bf16_hy41 requires CUDA tensors");
+  TORCH_CHECK(x.dim() == 2 && x.size(1) == 1536 && x.stride(1) == 1 &&
+                  x.scalar_type() == at::kBFloat16 &&
+                  out_fp4_u8.is_contiguous() && out_fp4_u8.dim() == 2 &&
+                  out_fp4_u8.size(0) == M && out_fp4_u8.size(1) == 768 &&
+                  out_fp4_u8.scalar_type() == at::kByte &&
+                  out_sf_u8.is_contiguous() && out_sf_u8.dim() == 2 &&
+                  out_sf_u8.size(0) == M && out_sf_u8.size(1) == 96 &&
+                  out_sf_u8.scalar_type() == at::kByte &&
+                  out_gscale_f32.is_contiguous() && out_gscale_f32.numel() >= 1 &&
+                  out_gscale_f32.scalar_type() == at::kFloat &&
+                  (reinterpret_cast<uintptr_t>(out_fp4_u8.data_ptr()) & 7u) == 0u,
+              "nvfp4_quant_bf16_hy41 shape/alignment mismatch");
+  const c10::cuda::CUDAGuard guard(x.device());
+  cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
+
+  uint32_t* amax_u32 = reinterpret_cast<uint32_t*>(out_gscale_f32.data_ptr());
+  TORCH_CHECK(cudaMemsetAsync(amax_u32, 0, sizeof(uint32_t), stream) == cudaSuccess,
+              "nvfp4_quant_bf16_hy41 cudaMemsetAsync failed");
+  const unsigned int amax_blocks = static_cast<unsigned int>(
+      std::min<int64_t>(192, ((M * 192) + 255) >> 8));
+  nvfp4_window_amax_bf16_kernel<<<amax_blocks, 256, 0, stream>>>(
+      reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()),
+      amax_u32,
+      x.stride(0),
+      static_cast<int32_t>(M),
+      192);
+  nvfp4_quant_k1536_bf16_hy41_kernel<<<static_cast<unsigned int>(M), 96, 0, stream>>>(
+      reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()),
+      amax_u32,
+      reinterpret_cast<uint2*>(out_fp4_u8.data_ptr()),
+      out_sf_u8.data_ptr<uint8_t>(),
+      out_gscale_f32.data_ptr<float>(),
+      x.stride(0));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+__device__ __forceinline__ float clamped_swiglu_scalar_f32(float g, float u, float limit) {
+  const float eg = fminf(g, limit);
+  const float eu = fminf(fmaxf(u, -limit), limit);
+  return (eg / (1.0f + expf(-eg))) * eu;
+}
+
+__global__ void __launch_bounds__(96, 8) clamped_swiglu_nvfp4_quant_i768_bf16_hy41_kernel(
+    const __nv_bfloat16* __restrict__ gate_up_ptr,  // [P, 1536] contiguous
+    const int32_t* __restrict__ meta_ptr,           // meta[0] == active padded rows
+    uint2* __restrict__ out_fp4_u2,                 // [P, 48] uint2 (384 B)
+    uint8_t* __restrict__ out_sf_u8,                // [P, 48] uint8
+    int32_t max_rows,
+    float limit) {
+  const int tx = static_cast<int>(threadIdx.x);   // 0..95 -> 2 rows x 48 blocks of 16
+  const int sub_row = tx / 48;                    // 0..1
+  const int blk = tx - sub_row * 48;              // 0..47
+  const int32_t row = static_cast<int32_t>(blockIdx.x) * 2 + sub_row;
+  const int32_t active_rows = meta_ptr[0];
+  if (row >= active_rows || row >= max_rows) {
+    return;
+  }
+
+  const __nv_bfloat16* g_src = gate_up_ptr + static_cast<int64_t>(row) * 1536 + blk * 16;
+  const __nv_bfloat16* u_src = g_src + 768;
+  float g0, g1, g2, g3, g4, g5, g6, g7, g8, g9, g10, g11, g12, g13, g14, g15;
+  float u0, u1, u2, u3, u4, u5, u6, u7, u8, u9, u10, u11, u12, u13, u14, u15;
+  load_bf16x8_f32(g_src, g0, g1, g2, g3, g4, g5, g6, g7);
+  load_bf16x8_f32(g_src + 8, g8, g9, g10, g11, g12, g13, g14, g15);
+  load_bf16x8_f32(u_src, u0, u1, u2, u3, u4, u5, u6, u7);
+  load_bf16x8_f32(u_src + 8, u8, u9, u10, u11, u12, u13, u14, u15);
+
+  // With limit=10.0, |h| < 100.0; fixed gscale = 1/16 (inv_gscale = 16.0f) covers [1.22e-4, 168.0] in 1 pass!
+  uint8_t sf = 0u;
+  out_fp4_u2[static_cast<int64_t>(row) * 48 + blk] = quant_16f32_to_nvfp4_block(
+      clamped_swiglu_scalar_f32(g0, u0, limit),
+      clamped_swiglu_scalar_f32(g1, u1, limit),
+      clamped_swiglu_scalar_f32(g2, u2, limit),
+      clamped_swiglu_scalar_f32(g3, u3, limit),
+      clamped_swiglu_scalar_f32(g4, u4, limit),
+      clamped_swiglu_scalar_f32(g5, u5, limit),
+      clamped_swiglu_scalar_f32(g6, u6, limit),
+      clamped_swiglu_scalar_f32(g7, u7, limit),
+      clamped_swiglu_scalar_f32(g8, u8, limit),
+      clamped_swiglu_scalar_f32(g9, u9, limit),
+      clamped_swiglu_scalar_f32(g10, u10, limit),
+      clamped_swiglu_scalar_f32(g11, u11, limit),
+      clamped_swiglu_scalar_f32(g12, u12, limit),
+      clamped_swiglu_scalar_f32(g13, u13, limit),
+      clamped_swiglu_scalar_f32(g14, u14, limit),
+      clamped_swiglu_scalar_f32(g15, u15, limit),
+      16.0f,
+      sf);
+  out_sf_u8[static_cast<int64_t>(row) * 48 + blk] = sf;
+}
+
+void clamped_swiglu_nvfp4_quant_bf16_hy41(
+    const at::Tensor& gate_up,
+    const at::Tensor& meta,
+    at::Tensor& out_fp4_u8,
+    at::Tensor& out_sf_u8,
+    double limit) {
+  const int64_t P = gate_up.size(0);
+  if (P <= 0) {
+    return;
+  }
+  TORCH_CHECK(gate_up.is_cuda() && meta.is_cuda() && out_fp4_u8.is_cuda() && out_sf_u8.is_cuda(),
+              "clamped_swiglu_nvfp4_quant_bf16_hy41 requires CUDA tensors");
+  TORCH_CHECK(gate_up.is_contiguous() && gate_up.dim() == 2 && gate_up.size(1) == 1536 &&
+                  gate_up.scalar_type() == at::kBFloat16 &&
+                  meta.is_contiguous() && meta.numel() >= 2 && meta.scalar_type() == at::kInt &&
+                  out_fp4_u8.is_contiguous() && out_fp4_u8.dim() == 2 &&
+                  out_fp4_u8.size(0) == P && out_fp4_u8.size(1) == 384 &&
+                  out_fp4_u8.scalar_type() == at::kByte &&
+                  out_sf_u8.is_contiguous() && out_sf_u8.dim() == 2 &&
+                  out_sf_u8.size(0) == P && out_sf_u8.size(1) == 48 &&
+                  out_sf_u8.scalar_type() == at::kByte &&
+                  (reinterpret_cast<uintptr_t>(out_fp4_u8.data_ptr()) & 7u) == 0u,
+              "clamped_swiglu_nvfp4_quant_bf16_hy41 shape/alignment mismatch");
+  const c10::cuda::CUDAGuard guard(gate_up.device());
+  cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
+  const unsigned int grid_x = static_cast<unsigned int>((P + 1) >> 1);
+  clamped_swiglu_nvfp4_quant_i768_bf16_hy41_kernel<<<grid_x, 96, 0, stream>>>(
+      reinterpret_cast<const __nv_bfloat16*>(gate_up.data_ptr()),
+      meta.data_ptr<int32_t>(),
+      reinterpret_cast<uint2*>(out_fp4_u8.data_ptr()),
+      out_sf_u8.data_ptr<uint8_t>(),
+      static_cast<int32_t>(P),
+      static_cast<float>(limit));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+__global__ void __launch_bounds__(256, 4) unswizzle_humming_active_experts_fp4_hy41_kernel(
+    const uint8_t* __restrict__ hum_w_ptr,
+    const uint8_t* __restrict__ hum_sf_ptr,
+    const int32_t* __restrict__ w_idx_ptr,
+    const int32_t* __restrict__ sf_idx_ptr,
+    const int32_t* __restrict__ counts_ptr,
+    uint8_t* __restrict__ out_w_ptr,
+    uint8_t* __restrict__ out_sf_ptr,
+    int32_t w_bytes_per_exp,
+    int32_t sf_bytes_per_exp,
+    bool nib_swap) {
+  const int exp_id = static_cast<int>(blockIdx.y);
+  if (counts_ptr[exp_id] <= 0) {
+    return;
+  }
+  const int32_t tid = static_cast<int32_t>(blockIdx.x) * 256 + static_cast<int32_t>(threadIdx.x);
+  const int32_t stride = static_cast<int32_t>(gridDim.x) * 256;
+  const uint8_t* hw = hum_w_ptr + static_cast<int64_t>(exp_id) * w_bytes_per_exp;
+  uint8_t* ow = out_w_ptr + static_cast<int64_t>(exp_id) * w_bytes_per_exp;
+  for (int32_t i = tid; i < w_bytes_per_exp; i += stride) {
+    uint8_t b = hw[w_idx_ptr[i]];
+    if (nib_swap) {
+      b = static_cast<uint8_t>(((b & 0x0Fu) << 4) | ((b >> 4) & 0x0Fu));
+    }
+    ow[i] = b;
+  }
+  const uint8_t* hs = hum_sf_ptr + static_cast<int64_t>(exp_id) * sf_bytes_per_exp;
+  uint8_t* os = out_sf_ptr + static_cast<int64_t>(exp_id) * sf_bytes_per_exp;
+  for (int32_t i = tid; i < sf_bytes_per_exp; i += stride) {
+    os[i] = hs[sf_idx_ptr[i]];
+  }
+}
+
+void unswizzle_humming_active_experts_fp4_hy41(
+    const at::Tensor& hum_w,
+    const at::Tensor& hum_sf,
+    const at::Tensor& w_byte_idx,
+    const at::Tensor& sf_byte_idx,
+    const at::Tensor& counts,
+    at::Tensor& out_w,
+    at::Tensor& out_sf,
+    bool nib_swap) {
+  const int64_t E = hum_w.size(0);
+  if (E <= 0) {
+    return;
+  }
+  const int64_t wb = hum_w.size(1);
+  const int64_t sb = hum_sf.size(1);
+  TORCH_CHECK(hum_w.is_cuda() && hum_sf.is_cuda() && w_byte_idx.is_cuda() &&
+                  sf_byte_idx.is_cuda() && counts.is_cuda() && out_w.is_cuda() && out_sf.is_cuda(),
+              "unswizzle_humming_active_experts_fp4_hy41 requires CUDA tensors");
+  TORCH_CHECK(hum_w.is_contiguous() && hum_sf.is_contiguous() &&
+                  w_byte_idx.is_contiguous() && sf_byte_idx.is_contiguous() &&
+                  counts.is_contiguous() && out_w.is_contiguous() && out_sf.is_contiguous() &&
+                  w_byte_idx.numel() == wb && sf_byte_idx.numel() == sb &&
+                  counts.numel() >= E && out_w.sizes() == hum_w.sizes() &&
+                  out_sf.sizes() == hum_sf.sizes(),
+              "unswizzle_humming_active_experts_fp4_hy41 tensor shape mismatch");
+  const c10::cuda::CUDAGuard guard(hum_w.device());
+  cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
+  const unsigned int bx = static_cast<unsigned int>(std::min<int64_t>(32, (wb + 255) >> 8));
+  const dim3 grid(bx, static_cast<unsigned int>(E));
+  unswizzle_humming_active_experts_fp4_hy41_kernel<<<grid, 256, 0, stream>>>(
+      hum_w.data_ptr<uint8_t>(),
+      hum_sf.data_ptr<uint8_t>(),
+      w_byte_idx.data_ptr<int32_t>(),
+      sf_byte_idx.data_ptr<int32_t>(),
+      counts.data_ptr<int32_t>(),
+      out_w.data_ptr<uint8_t>(),
+      out_sf.data_ptr<uint8_t>(),
+      static_cast<int32_t>(wb),
+      static_cast<int32_t>(sb),
+      nib_swap);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+__global__ void __launch_bounds__(192, 4) moe_l2_combine_cast_zero_f32_bf16_hy41_kernel(
+    float4* __restrict__ acc_f4_ptr,   // [W, 384] float4 (1536 FP32)
+    __nv_bfloat16* __restrict__ out_ptr,
+    int64_t out_stride0) {
+  const int64_t row = static_cast<int64_t>(blockIdx.x);
+  const int tx = static_cast<int>(threadIdx.x);  // 0..191 -> 8 BF16 each = 1536
+  float4* row_f4 = acc_f4_ptr + row * 384 + tx * 2;
+  const float4 f0 = row_f4[0];
+  const float4 f1 = row_f4[1];
+  const float4 z4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  row_f4[0] = z4;
+  row_f4[1] = z4;
+  store_bf16x8_f32(
+      out_ptr + row * out_stride0 + tx * 8,
+      f0.x, f0.y, f0.z, f0.w, f1.x, f1.y, f1.z, f1.w);
+}
+
+void moe_l2_combine_cast_zero_f32_bf16_hy41(
+    at::Tensor& acc_f32,
+    at::Tensor& out_bf16) {
+  const int64_t W = acc_f32.size(0);
+  if (W <= 0) {
+    return;
+  }
+  TORCH_CHECK(acc_f32.is_cuda() && out_bf16.is_cuda(),
+              "moe_l2_combine_cast_zero_f32_bf16_hy41 requires CUDA tensors");
+  TORCH_CHECK(acc_f32.is_contiguous() && acc_f32.dim() == 2 && acc_f32.size(1) == 1536 &&
+                  acc_f32.scalar_type() == at::kFloat &&
+                  out_bf16.dim() == 2 && out_bf16.size(0) == W && out_bf16.size(1) == 1536 &&
+                  out_bf16.stride(1) == 1 && out_bf16.scalar_type() == at::kBFloat16 &&
+                  (reinterpret_cast<uintptr_t>(acc_f32.data_ptr()) & 15u) == 0u,
+              "moe_l2_combine_cast_zero_f32_bf16_hy41 shape/alignment mismatch");
+  const c10::cuda::CUDAGuard guard(acc_f32.device());
+  cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
+  moe_l2_combine_cast_zero_f32_bf16_hy41_kernel<<<static_cast<unsigned int>(W), 192, 0, stream>>>(
+      reinterpret_cast<float4*>(acc_f32.data_ptr()),
+      reinterpret_cast<__nv_bfloat16*>(out_bf16.data_ptr()),
+      out_bf16.stride(0));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+
 // =============================================================================
 // 18. Wave 8 Zero-Duplication Unified PTPC FP8 W8A16 + Engram iHC Carry Kernels:
 //     - `linear_w8a16_ptpc_bf16`: unswizzled `[N, K]` FP8 + `[N]` FP32 channel
@@ -9156,6 +9879,13 @@ TORCH_LIBRARY(hy41_sm121, m) {
   m.def("unpack_moe_sp_latent_route_hy41(Tensor pack_in_bf16, Tensor(a!) latent_out_bf16, Tensor(b!) topk_weights_out_f32, Tensor(c!) topk_ids_out_i32) -> ()");
   m.def("roce_split_allgather_bf16(Tensor inp, Tensor(a!) out, Tensor(b!) counters, int region_base, int recv_off, int flag_off, int send_off, int ctrl_off, int slot_bytes, int stage_index, int tail_index, int rung_index, int arrival_index, int grid_x, int world_size, int rank, int slots, int flag_stride, int hca_count, int neighbor_lanes, bool ring4, int single_lane_max_bytes) -> ()");
   m.def("roce_split_reducescatter_rmsnorm_bf16(Tensor inp, Tensor? weight, Tensor(a!) out, Tensor(b!) counters, int region_base, int recv_off, int flag_off, int send_off, int ctrl_off, int slot_bytes, int stage_index, int tail_index, int rung_index, int arrival_index, int grid_x, int world_size, int rank, int slots, int flag_stride, int hca_count, int neighbor_lanes, bool ring4, int single_lane_max_bytes, float eps) -> ()");
+  m.def("roce_split_rs_begin_bf16(Tensor inp, Tensor(a!) counters, int region_base, int send_off, int ctrl_off, int slot_bytes, int stage_index, int rung_index, int grid_x, int rank, int single_lane_max_bytes) -> ()");
+  m.def("roce_split_rs_finish_plain_bf16(Tensor inp, Tensor(a!) out, Tensor(b!) counters, int region_base, int recv_off, int flag_off, int ctrl_off, int slot_bytes, int tail_index, int rung_index, int arrival_index, int grid_x, int world_size, int rank, int slots, int flag_stride, int hca_count, int neighbor_lanes, bool ring4, int single_lane_max_bytes) -> ()");
+  m.def("build_moe_window_tiles_hy41(Tensor topk_ids, Tensor topk_weights, Tensor(a!) counts, Tensor(b!) pad_starts, Tensor(c!) pair_slots, Tensor(d!) sorted_token_ids, Tensor(e!) sorted_weights, Tensor(f!) tile_expert, Tensor(g!) tile_m_offset, Tensor(h!) meta_out, int block_m) -> ()");
+  m.def("nvfp4_quant_bf16_hy41(Tensor x, Tensor(a!) out_fp4_u8, Tensor(b!) out_sf_u8, Tensor(c!) out_gscale_f32) -> ()");
+  m.def("clamped_swiglu_nvfp4_quant_bf16_hy41(Tensor gate_up, Tensor meta, Tensor(a!) out_fp4_u8, Tensor(b!) out_sf_u8, float limit) -> ()");
+  m.def("unswizzle_humming_active_experts_fp4_hy41(Tensor hum_w, Tensor hum_sf, Tensor w_byte_idx, Tensor sf_byte_idx, Tensor counts, Tensor(a!) out_w, Tensor(b!) out_sf, bool nib_swap) -> ()");
+  m.def("moe_l2_combine_cast_zero_f32_bf16_hy41(Tensor(a!) acc_f32, Tensor(b!) out_bf16) -> ()");
 }
 
 TORCH_LIBRARY_IMPL(hy41_sm121, CUDA, m) {
@@ -9196,4 +9926,11 @@ TORCH_LIBRARY_IMPL(hy41_sm121, CUDA, m) {
   m.impl("unpack_moe_sp_latent_route_hy41", &unpack_moe_sp_latent_route_hy41);
   m.impl("roce_split_allgather_bf16", &roce_split_allgather_bf16);
   m.impl("roce_split_reducescatter_rmsnorm_bf16", &roce_split_reducescatter_rmsnorm_bf16);
+  m.impl("roce_split_rs_begin_bf16", &roce_split_rs_begin_bf16);
+  m.impl("roce_split_rs_finish_plain_bf16", &roce_split_rs_finish_plain_bf16);
+  m.impl("build_moe_window_tiles_hy41", &build_moe_window_tiles_hy41);
+  m.impl("nvfp4_quant_bf16_hy41", &nvfp4_quant_bf16_hy41);
+  m.impl("clamped_swiglu_nvfp4_quant_bf16_hy41", &clamped_swiglu_nvfp4_quant_bf16_hy41);
+  m.impl("unswizzle_humming_active_experts_fp4_hy41", &unswizzle_humming_active_experts_fp4_hy41);
+  m.impl("moe_l2_combine_cast_zero_f32_bf16_hy41", &moe_l2_combine_cast_zero_f32_bf16_hy41);
 }
