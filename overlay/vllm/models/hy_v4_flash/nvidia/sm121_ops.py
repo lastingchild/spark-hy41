@@ -151,7 +151,7 @@ _ENABLE_ENGRAM_SP_ALL2ALL: bool = _parse_flag("SPARK_HY41_ENGRAM_SP_ALL2ALL", "1
 _ENABLE_SP_FINAL_TAIL_GATHER: bool = _parse_flag(
     "SPARK_HY41_SP_FINAL_TAIL_GATHER", "1"
 )
-_MOE_PREFILL_WIN_M: int = max(0, _parse_int("SPARK_HY41_MOE_PREFILL_WIN_M", 16896))
+_MOE_PREFILL_WIN_M: int = max(0, _parse_int("SPARK_HY41_MOE_PREFILL_WIN_M", 8448))
 _SWA_PREFIX_BUF_CACHE: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
 _SP_FINAL_GATHER_OFFS_CACHE: dict[int, torch.Tensor] = {}
 _SP_FINAL_GATHER_PLAN: (
