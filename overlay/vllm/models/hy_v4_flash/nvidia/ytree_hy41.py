@@ -620,7 +620,7 @@ def _resolve_tp_local_row_meta(
 ):
     lo = tl.zeros((), dtype=tl.int32)
     hi = num_reqs
-    for _ in tl.static_range(0, 8):
+    while lo + 1 < hi:
         mid = (lo + hi) >> 1
         c_mid = tl.load(
             cu_num_logits_ptr + mid, mask=mid <= num_reqs, other=0x7FFFFFFF

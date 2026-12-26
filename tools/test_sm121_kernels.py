@@ -2046,8 +2046,8 @@ def test_wave13_unified_tp_local_sparse_top8_ops(device: torch.device) -> None:
                 spd_eq.sparse_ids, spd_eq.sparse_probs, spd_eq.sparse_chosen_prob, spd_eq.sparse_chosen_id,
             )
         # Simulate CopyDrafter overriding every 4th request -> mask_copy_overrides zeros sparse_chosen_prob
-        copy_flag = torch.zeros((n_eq,), dtype=torch.int32, device=device)
-        copy_flag[0::4] = 1
+        copy_flag = torch.zeros((n_eq, 4), dtype=torch.int32, device=device)
+        copy_flag[0::4, 1] = 16
         spd_eq.mask_copy_overrides(idx_eq, copy_flag)
 
         t_logits_bf16 = (torch.randn((n_eq * nodes_eq, v_eq), device=device) * 1.8).to(torch.bfloat16)
@@ -2074,7 +2074,7 @@ def test_wave13_unified_tp_local_sparse_top8_ops(device: torch.device) -> None:
             k_acc = int(n_ref[r].item())
             assert torch.equal(
                 s_tp2[r, :k_acc], s_ref[r, :k_acc].to(torch.int64)
-            ), f"TP=2 64 B/row verify token mismatch on req {r} (copy={int(copy_flag[r].item())})"
+            ), f"TP=2 64 B/row verify token mismatch on req {r} (copy={int(copy_flag[r, 1].item())})"
 
         # (3b) 24,000-trial Monte-Carlo 0.0000-KLD + rank-flipped prose acceptance boost through TP=2 64 B/row verifier!
         v_mc = 32

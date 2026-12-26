@@ -31,6 +31,7 @@ import torch
 from vllm.triton_utils import tl, tldevice, triton
 from vllm.v1.worker.gpu.sample.gumbel import (
     gumbel_noised_argmax,
+    spec_step_seed,
     tl_rand32,
 )
 
@@ -335,7 +336,7 @@ def _sparse_rejection_kernel(
             target_argmax = tl.full((), 0, tl.int64)
             accepted = False
             pos = tl.load(pos_ptr + logit_idx)
-            u = tl_rand32(seed, pos, includes_zero=False)
+            u = tl_rand32(spec_step_seed(seed, 0), pos, includes_zero=False)
             if is_greedy:
                 target_argmax = _global_argmax_hy41(
                     target_local_max_ptr,
@@ -499,12 +500,13 @@ def _sparse_resample_kernel(
             )
 
     seed = tl.load(seed_ptr + req_state_idx)
+    g_seed = spec_step_seed(seed, 1)
     pos = tl.load(pos_ptr + resample_token_idx)
     val, idx = gumbel_noised_argmax(
         residual_logits,
         block,
         tmask,
-        seed,
+        g_seed,
         pos,
         temp,
         IS_DRAFTING=False,
