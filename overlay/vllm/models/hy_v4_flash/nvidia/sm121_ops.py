@@ -90,6 +90,10 @@ _W8A8_WPACK_BUF_CACHE: dict[int, torch.Tensor] = {}
 _ENABLE_W8A16_BLOCK: bool = _parse_flag("SPARK_HY41_SM121_W8A16_BLOCK", "1")
 _W8A16_BLOCK_MAX_M: int = max(0, _parse_int("SPARK_HY41_SM121_W8A16_MAX_M", 64))
 _ENABLE_UNIFIED_PTPC_FP8: bool = _parse_flag("SPARK_HY41_UNIFIED_PTPC_FP8", "1")
+_ENABLE_TARGET_LM_HEAD_FP8: bool = _parse_flag("SPARK_HY41_TARGET_LM_HEAD_FP8", "0")
+_TARGET_LM_HEAD_W8A16_MAX_M: int = max(
+    0, _parse_int("SPARK_HY41_TARGET_LM_HEAD_W8A16_MAX_M", 128)
+)
 _ENABLE_PTPC_DECODE_PAIR: bool = _parse_flag("SPARK_HY41_PTPC_DECODE_PAIR", "1")
 _ENABLE_PTPC_GATED_O_PROJ: bool = _parse_flag("SPARK_HY41_PTPC_GATED_O_PROJ", "0")
 _ENABLE_DFLY_FUSED_LC: bool = _parse_flag("SPARK_HY41_DFLY_FUSED_LC", "1")
@@ -1713,6 +1717,180 @@ def _valid_ptpc_w_row(w: Any, k_dim: int) -> bool:
         and (int(w.stride(0)) & 15) == 0
         and (int(w.data_ptr()) & 15) == 0
     )
+
+
+def try_linear_w8a16_ptpc_f32(
+    x: torch.Tensor,
+    weight_fp8: torch.Tensor,
+    weight_scale: torch.Tensor,
+    *,
+    bias: torch.Tensor | None = None,
+    max_m: int | None = None,
+) -> torch.Tensor | None:
+    """Direct FP32-epilogue SM121 PTPC W8A16 GEMM (`[M, K] BF16 x [N, K]^T FP8 -> [M, N] FP32`)."""
+    if (
+        not _ENABLE_UNIFIED_PTPC_FP8
+        or not isinstance(x, torch.Tensor)
+        or not x.is_cuda
+        or x.dtype != torch.bfloat16
+        or not has_sm121_op("linear_w8a16_ptpc_f32")
+    ):
+        return None
+    k_dim = int(x.shape[-1])
+    if k_dim < 64 or (k_dim & 63) != 0:
+        return None
+    x_2d = x.reshape(-1, k_dim)
+    rows = int(x_2d.shape[0])
+    eff_max_m = _TARGET_LM_HEAD_W8A16_MAX_M if max_m is None else int(max_m)
+    if eff_max_m > 0 and rows > eff_max_m:
+        return None
+    if not _valid_ptpc_w_row(weight_fp8, k_dim) or not isinstance(
+        weight_scale, torch.Tensor
+    ):
+        return None
+    n_dim = int(weight_fp8.shape[0])
+    if (
+        n_dim < 8
+        or (n_dim & 7) != 0
+        or not weight_scale.is_cuda
+        or weight_scale.dtype != torch.float32
+        or weight_scale.numel() != n_dim
+        or not weight_scale.is_contiguous()
+    ):
+        return None
+    if bias is not None and (
+        not bias.is_cuda
+        or bias.dtype != torch.bfloat16
+        or not bias.is_contiguous()
+        or bias.numel() != n_dim
+    ):
+        return None
+    if rows > 0 and (
+        x_2d.stride(1) != 1
+        or (x_2d.stride(0) & 7) != 0
+        or (x_2d.data_ptr() & 15) != 0
+    ):
+        x_2d = x_2d.contiguous()
+    out = torch.empty((rows, n_dim), dtype=torch.float32, device=x.device)
+    if rows == 0:
+        return out.view(*x.shape[:-1], n_dim)
+    if ((x_2d.data_ptr() | weight_fp8.data_ptr() | out.data_ptr()) & 15) != 0:
+        return None
+    torch.ops.hy41_sm121.linear_w8a16_ptpc_f32(
+        x_2d, weight_fp8, weight_scale.view(-1), bias, out
+    )
+    return out.view(*x.shape[:-1], n_dim)
+
+
+class _Hy41TargetLmHeadPtpcFp8Method:
+    """Opt-in Track B (`SPARK_HY41_TARGET_LM_HEAD_FP8=1`) direct-FP32 PTPC W8A16 `lm_head` method."""
+
+    def __init__(self, orig_method: Any) -> None:
+        self._orig_method = orig_method
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._orig_method, name)
+
+    def apply(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        w_row = getattr(layer, "_hy41_w_row", None)
+        ws_row = getattr(layer, "_hy41_ws_row", None)
+        x_bf16 = x if x.dtype == torch.bfloat16 else x.to(torch.bfloat16)
+        bias_bf16 = (
+            bias.to(torch.bfloat16).contiguous()
+            if (bias is not None and bias.dtype != torch.bfloat16)
+            else bias
+        )
+        out_f32 = try_linear_w8a16_ptpc_f32(
+            x_bf16, w_row, ws_row, bias=bias_bf16
+        )
+        if out_f32 is not None:
+            return out_f32
+        assert isinstance(w_row, torch.Tensor) and isinstance(ws_row, torch.Tensor)
+        n_dim, k_dim = int(w_row.shape[0]), int(w_row.shape[1])
+        if has_sm121_op("dequant_fp8_rowscale_bf16"):
+            w_deq = _get_ptpc_dequant_scratch(x_bf16.device, n_dim * k_dim).view(
+                n_dim, k_dim
+            )
+            torch.ops.hy41_sm121.dequant_fp8_rowscale_bf16(
+                w_row, ws_row.view(-1), w_deq
+            )
+        else:
+            w_deq = (w_row.float() * ws_row.view(-1, 1)).to(torch.bfloat16)
+        return torch.nn.functional.linear(x_bf16, w_deq, bias_bf16).float()
+
+
+def maybe_quantize_target_lm_head_fp8(model: torch.nn.Module) -> bool:
+    """Opt-in Track B (`SPARK_HY41_TARGET_LM_HEAD_FP8=1`): convert target `lm_head` `[60416, 3072]`
+    BF16 -> per-row FP8 + FP32 scale AFTER DFly head sharing and BEFORE 256-MiB slab compaction."""
+    if (
+        not _ENABLE_TARGET_LM_HEAD_FP8
+        or not _ENABLE_UNIFIED_PTPC_FP8
+        or model is None
+        or not has_sm121_op("linear_w8a16_ptpc_f32")
+    ):
+        return False
+    lm = (
+        model.get_language_model()
+        if hasattr(model, "get_language_model")
+        else model
+    )
+    head = getattr(lm, "lm_head", None)
+    w_param = getattr(head, "weight", None)
+    if (
+        head is None
+        or getattr(head, "_hy41_unified_ptpc", False)
+        or not isinstance(w_param, torch.Tensor)
+        or not w_param.is_cuda
+        or w_param.dtype != torch.bfloat16
+        or w_param.ndim != 2
+    ):
+        return False
+    n_dim, k_dim = int(w_param.shape[0]), int(w_param.shape[1])
+    if n_dim < 8 or (n_dim & 7) != 0 or k_dim < 64 or (k_dim & 63) != 0:
+        return False
+    embed = getattr(getattr(lm, "model", None), "embed_tokens", None)
+    embed_w = getattr(embed, "weight", None)
+    if isinstance(embed_w, torch.Tensor) and embed_w.data_ptr() == w_param.data_ptr():
+        return False
+
+    import logging
+
+    dev = w_param.device
+    f8_max = float(torch.finfo(torch.float8_e4m3fn).max)
+    w_fp8 = torch.empty((n_dim, k_dim), dtype=torch.float8_e4m3fn, device=dev)
+    ws_1d = torch.empty((n_dim,), dtype=torch.float32, device=dev)
+    chunk_n = 4096
+    with torch.no_grad():
+        for r0 in range(0, n_dim, chunk_n):
+            r1 = min(r0 + chunk_n, n_dim)
+            wf = w_param[r0:r1].float()
+            sc = (wf.abs().amax(dim=-1) / f8_max).clamp(min=1e-12)
+            ws_1d[r0:r1].copy_(sc)
+            w_fp8[r0:r1].copy_(
+                (wf / sc.unsqueeze(-1)).clamp(-f8_max, f8_max).to(torch.float8_e4m3fn)
+            )
+        ws_row = ws_1d.reshape(1, n_dim).contiguous()
+        head.weight = torch.nn.Parameter(w_fp8.t(), requires_grad=False)
+        head._hy41_unified_ptpc = True
+        head._hy41_skip_prefill_w8a8 = True
+        head._hy41_w_row = w_fp8
+        head._hy41_ws_row = ws_row
+        head.quant_method = _Hy41TargetLmHeadPtpcFp8Method(
+            getattr(head, "quant_method", None)
+        )
+    logging.getLogger(__name__).info(
+        "HY41 Track B target lm_head quantized to per-channel FP8 -> FP32 PTPC "
+        "([%d, %d], -%.1f MiB/rank BF16 weight freed prior to slab compaction).",
+        n_dim,
+        k_dim,
+        (n_dim * k_dim) / 1048576.0,
+    )
+    return True
 
 
 def try_linear_w8a16_ptpc_pair_bf16(

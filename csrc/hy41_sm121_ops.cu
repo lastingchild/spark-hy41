@@ -9039,7 +9039,7 @@ void moe_l2_combine_cast_zero_f32_bf16_hy41(
 //       in-place on `carry.residual` (saves 6x `[T, 4, 3072]` DRAM passes).
 // =============================================================================
 
-template <bool kHasGate, bool kDualOut>
+template <bool kHasGate, bool kDualOut, bool kOutF32 = false>
 __global__ void __launch_bounds__(128, 4) linear_w8a16_ptpc_bm16_bn32_4stage_kernel(
     const __nv_bfloat16* __restrict__ x_ptr,     // [M, K]
     const __nv_bfloat16* __restrict__ gate_ptr,  // optional [M, K] or nullptr
@@ -9047,7 +9047,7 @@ __global__ void __launch_bounds__(128, 4) linear_w8a16_ptpc_bm16_bn32_4stage_ker
     const float* __restrict__ scale1_ptr,        // [N1] FP32 contiguous
     const __nv_bfloat16* __restrict__ bias_ptr,  // optional [N1] BF16 or nullptr (single-out)
     const __nv_bfloat16* __restrict__ res_ptr,   // optional [M, N1] BF16 or nullptr (single-out)
-    __nv_bfloat16* __restrict__ out1_ptr,        // [M, N1] BF16
+    void* __restrict__ out1_raw,                 // [M, N1] BF16 or FP32
     const uint8_t* __restrict__ w2_fp8_ptr,      // optional [N2, K] contiguous
     const float* __restrict__ scale2_ptr,        // optional [N2] FP32
     __nv_bfloat16* __restrict__ out2_ptr,        // optional [M, N2] BF16
@@ -9070,7 +9070,7 @@ __global__ void __launch_bounds__(128, 4) linear_w8a16_ptpc_bm16_bn32_4stage_ker
   const int32_t N = use_second ? N2 : N1;
   const uint8_t* w_fp8_ptr = use_second ? w2_fp8_ptr : w1_fp8_ptr;
   const float* scale_ptr = use_second ? scale2_ptr : scale1_ptr;
-  __nv_bfloat16* out_ptr = use_second ? out2_ptr : out1_ptr;
+  __nv_bfloat16* out_ptr = use_second ? out2_ptr : static_cast<__nv_bfloat16*>(out1_raw);
   const int64_t out_stride_m = use_second ? out2_stride_m : out1_stride_m;
   const int32_t w_stride_n = use_second ? w2_stride_n : w1_stride_n;
 
@@ -9175,29 +9175,45 @@ __global__ void __launch_bounds__(128, 4) linear_w8a16_ptpc_bm16_bn32_4stage_ker
     }
   }
 
-  reinterpret_cast<__nv_bfloat162*>(&smOut[grp][warp_id])[tig] =
-      __floats2bfloat162_rn(fmaf(d0_0, sc0.x, bias0.x), fmaf(d0_1, sc0.y, bias0.y));
-  reinterpret_cast<__nv_bfloat162*>(&smOut[grp + 8][warp_id])[tig] =
-      __floats2bfloat162_rn(fmaf(d0_2, sc0.x, bias0.x), fmaf(d0_3, sc0.y, bias0.y));
-  __syncthreads();
-
-  if (tx < 64) {
-    const int mr = tx >> 2;
-    const int vc = tx & 3;
-    if (m_base + mr < M && n_base + vc * 8 < N) {
-      uint4 out_v = smOut[mr][vc];
-      if (!kDualOut && res_ptr != nullptr) {
-        const uint4 rv = *reinterpret_cast<const uint4*>(
-            res_ptr + static_cast<int64_t>(m_base + mr) * res_stride_m + n_base + vc * 8);
-        out_v = add_bf16x8_u4(out_v, rv);
+  if constexpr (kOutF32) {
+    float* out_f32 = static_cast<float*>(out1_raw);
+    if (c0 + 1 < N) {
+      if (m_base + grp < M) {
+        *reinterpret_cast<float2*>(
+            out_f32 + static_cast<int64_t>(m_base + grp) * out_stride_m + c0) =
+            make_float2(fmaf(d0_0, sc0.x, bias0.x), fmaf(d0_1, sc0.y, bias0.y));
       }
-      *reinterpret_cast<uint4*>(
-          out_ptr + static_cast<int64_t>(m_base + mr) * out_stride_m + n_base + vc * 8) = out_v;
+      if (m_base + grp + 8 < M) {
+        *reinterpret_cast<float2*>(
+            out_f32 + static_cast<int64_t>(m_base + grp + 8) * out_stride_m + c0) =
+            make_float2(fmaf(d0_2, sc0.x, bias0.x), fmaf(d0_3, sc0.y, bias0.y));
+      }
+    }
+  } else {
+    reinterpret_cast<__nv_bfloat162*>(&smOut[grp][warp_id])[tig] =
+        __floats2bfloat162_rn(fmaf(d0_0, sc0.x, bias0.x), fmaf(d0_1, sc0.y, bias0.y));
+    reinterpret_cast<__nv_bfloat162*>(&smOut[grp + 8][warp_id])[tig] =
+        __floats2bfloat162_rn(fmaf(d0_2, sc0.x, bias0.x), fmaf(d0_3, sc0.y, bias0.y));
+    __syncthreads();
+
+    if (tx < 64) {
+      const int mr = tx >> 2;
+      const int vc = tx & 3;
+      if (m_base + mr < M && n_base + vc * 8 < N) {
+        uint4 out_v = smOut[mr][vc];
+        if (!kDualOut && res_ptr != nullptr) {
+          const uint4 rv = *reinterpret_cast<const uint4*>(
+              res_ptr + static_cast<int64_t>(m_base + mr) * res_stride_m + n_base + vc * 8);
+          out_v = add_bf16x8_u4(out_v, rv);
+        }
+        *reinterpret_cast<uint4*>(
+            out_ptr + static_cast<int64_t>(m_base + mr) * out_stride_m + n_base + vc * 8) = out_v;
+      }
     }
   }
 }
 
-template <bool kHasGate, bool kDualOut>
+template <bool kHasGate, bool kDualOut, bool kOutF32 = false>
 __global__ void __launch_bounds__(128, 4) linear_w8a16_ptpc_bm16_bn64_4stage_kernel(
     const __nv_bfloat16* __restrict__ x_ptr,     // [M, K]
     const __nv_bfloat16* __restrict__ gate_ptr,  // optional [M, K] or nullptr
@@ -9205,7 +9221,7 @@ __global__ void __launch_bounds__(128, 4) linear_w8a16_ptpc_bm16_bn64_4stage_ker
     const float* __restrict__ scale1_ptr,        // [N1] FP32 contiguous
     const __nv_bfloat16* __restrict__ bias_ptr,  // optional [N1] BF16 or nullptr
     const __nv_bfloat16* __restrict__ res_ptr,   // optional [M, N1] BF16 or nullptr
-    __nv_bfloat16* __restrict__ out1_ptr,        // [M, N1] BF16
+    void* __restrict__ out1_raw,                 // [M, N1] BF16 or FP32
     const uint8_t* __restrict__ w2_fp8_ptr,      // optional [N2, K] contiguous
     const float* __restrict__ scale2_ptr,        // optional [N2] FP32
     __nv_bfloat16* __restrict__ out2_ptr,        // optional [M, N2] BF16
@@ -9228,7 +9244,7 @@ __global__ void __launch_bounds__(128, 4) linear_w8a16_ptpc_bm16_bn64_4stage_ker
   const int32_t N = use_second ? N2 : N1;
   const uint8_t* w_fp8_ptr = use_second ? w2_fp8_ptr : w1_fp8_ptr;
   const float* scale_ptr = use_second ? scale2_ptr : scale1_ptr;
-  __nv_bfloat16* out_ptr = use_second ? out2_ptr : out1_ptr;
+  __nv_bfloat16* out_ptr = use_second ? out2_ptr : static_cast<__nv_bfloat16*>(out1_raw);
   const int64_t out_stride_m = use_second ? out2_stride_m : out1_stride_m;
   const int32_t w_stride_n = use_second ? w2_stride_n : w1_stride_n;
 
@@ -9353,31 +9369,59 @@ __global__ void __launch_bounds__(128, 4) linear_w8a16_ptpc_bm16_bn64_4stage_ker
     }
   }
 
-  reinterpret_cast<__nv_bfloat162*>(&smOut[grp][warp_id * 2 + 0])[tig] =
-      __floats2bfloat162_rn(fmaf(d0_0, sc0.x, bias0.x), fmaf(d0_1, sc0.y, bias0.y));
-  reinterpret_cast<__nv_bfloat162*>(&smOut[grp + 8][warp_id * 2 + 0])[tig] =
-      __floats2bfloat162_rn(fmaf(d0_2, sc0.x, bias0.x), fmaf(d0_3, sc0.y, bias0.y));
-  reinterpret_cast<__nv_bfloat162*>(&smOut[grp][warp_id * 2 + 1])[tig] =
-      __floats2bfloat162_rn(fmaf(d1_0, sc1.x, bias1.x), fmaf(d1_1, sc1.y, bias1.y));
-  reinterpret_cast<__nv_bfloat162*>(&smOut[grp + 8][warp_id * 2 + 1])[tig] =
-      __floats2bfloat162_rn(fmaf(d1_2, sc1.x, bias1.x), fmaf(d1_3, sc1.y, bias1.y));
-  __syncthreads();
-
-  const int mr = tx >> 3;
-  const int vc = tx & 7;
-  if (m_base + mr < M && n_base + vc * 8 < N) {
-    uint4 out_v = smOut[mr][vc];
-    if (!kDualOut && res_ptr != nullptr) {
-      const uint4 rv = *reinterpret_cast<const uint4*>(
-          res_ptr + static_cast<int64_t>(m_base + mr) * res_stride_m + n_base + vc * 8);
-      out_v = add_bf16x8_u4(out_v, rv);
+  if constexpr (kOutF32) {
+    float* out_f32 = static_cast<float*>(out1_raw);
+    if (c0 + 1 < N) {
+      if (m_base + grp < M) {
+        *reinterpret_cast<float2*>(
+            out_f32 + static_cast<int64_t>(m_base + grp) * out_stride_m + c0) =
+            make_float2(fmaf(d0_0, sc0.x, bias0.x), fmaf(d0_1, sc0.y, bias0.y));
+      }
+      if (m_base + grp + 8 < M) {
+        *reinterpret_cast<float2*>(
+            out_f32 + static_cast<int64_t>(m_base + grp + 8) * out_stride_m + c0) =
+            make_float2(fmaf(d0_2, sc0.x, bias0.x), fmaf(d0_3, sc0.y, bias0.y));
+      }
     }
-    *reinterpret_cast<uint4*>(
-        out_ptr + static_cast<int64_t>(m_base + mr) * out_stride_m + n_base + vc * 8) = out_v;
+    if (c1 + 1 < N) {
+      if (m_base + grp < M) {
+        *reinterpret_cast<float2*>(
+            out_f32 + static_cast<int64_t>(m_base + grp) * out_stride_m + c1) =
+            make_float2(fmaf(d1_0, sc1.x, bias1.x), fmaf(d1_1, sc1.y, bias1.y));
+      }
+      if (m_base + grp + 8 < M) {
+        *reinterpret_cast<float2*>(
+            out_f32 + static_cast<int64_t>(m_base + grp + 8) * out_stride_m + c1) =
+            make_float2(fmaf(d1_2, sc1.x, bias1.x), fmaf(d1_3, sc1.y, bias1.y));
+      }
+    }
+  } else {
+    reinterpret_cast<__nv_bfloat162*>(&smOut[grp][warp_id * 2 + 0])[tig] =
+        __floats2bfloat162_rn(fmaf(d0_0, sc0.x, bias0.x), fmaf(d0_1, sc0.y, bias0.y));
+    reinterpret_cast<__nv_bfloat162*>(&smOut[grp + 8][warp_id * 2 + 0])[tig] =
+        __floats2bfloat162_rn(fmaf(d0_2, sc0.x, bias0.x), fmaf(d0_3, sc0.y, bias0.y));
+    reinterpret_cast<__nv_bfloat162*>(&smOut[grp][warp_id * 2 + 1])[tig] =
+        __floats2bfloat162_rn(fmaf(d1_0, sc1.x, bias1.x), fmaf(d1_1, sc1.y, bias1.y));
+    reinterpret_cast<__nv_bfloat162*>(&smOut[grp + 8][warp_id * 2 + 1])[tig] =
+        __floats2bfloat162_rn(fmaf(d1_2, sc1.x, bias1.x), fmaf(d1_3, sc1.y, bias1.y));
+    __syncthreads();
+
+    const int mr = tx >> 3;
+    const int vc = tx & 7;
+    if (m_base + mr < M && n_base + vc * 8 < N) {
+      uint4 out_v = smOut[mr][vc];
+      if (!kDualOut && res_ptr != nullptr) {
+        const uint4 rv = *reinterpret_cast<const uint4*>(
+            res_ptr + static_cast<int64_t>(m_base + mr) * res_stride_m + n_base + vc * 8);
+        out_v = add_bf16x8_u4(out_v, rv);
+      }
+      *reinterpret_cast<uint4*>(
+          out_ptr + static_cast<int64_t>(m_base + mr) * out_stride_m + n_base + vc * 8) = out_v;
+    }
   }
 }
 
-template <bool kHasGate, bool kDualOut>
+template <bool kHasGate, bool kDualOut, bool kOutF32 = false>
 __global__ void __launch_bounds__(128, 4) linear_w8a16_ptpc_bm32_bn32_4stage_kernel(
     const __nv_bfloat16* __restrict__ x_ptr,     // [M, K]
     const __nv_bfloat16* __restrict__ gate_ptr,  // optional [M, K] or nullptr
@@ -9385,7 +9429,7 @@ __global__ void __launch_bounds__(128, 4) linear_w8a16_ptpc_bm32_bn32_4stage_ker
     const float* __restrict__ scale1_ptr,        // [N1] FP32 contiguous
     const __nv_bfloat16* __restrict__ bias_ptr,  // optional [N1] BF16 or nullptr
     const __nv_bfloat16* __restrict__ res_ptr,   // optional [M, N1] BF16 or nullptr
-    __nv_bfloat16* __restrict__ out1_ptr,        // [M, N1] BF16
+    void* __restrict__ out1_raw,                 // [M, N1] BF16 or FP32
     const uint8_t* __restrict__ w2_fp8_ptr,      // optional [N2, K] contiguous
     const float* __restrict__ scale2_ptr,        // optional [N2] FP32
     __nv_bfloat16* __restrict__ out2_ptr,        // optional [M, N2] BF16
@@ -9408,7 +9452,7 @@ __global__ void __launch_bounds__(128, 4) linear_w8a16_ptpc_bm32_bn32_4stage_ker
   const int32_t N = use_second ? N2 : N1;
   const uint8_t* w_fp8_ptr = use_second ? w2_fp8_ptr : w1_fp8_ptr;
   const float* scale_ptr = use_second ? scale2_ptr : scale1_ptr;
-  __nv_bfloat16* out_ptr = use_second ? out2_ptr : out1_ptr;
+  __nv_bfloat16* out_ptr = use_second ? out2_ptr : static_cast<__nv_bfloat16*>(out1_raw);
   const int64_t out_stride_m = use_second ? out2_stride_m : out1_stride_m;
   const int32_t w_stride_n = use_second ? w2_stride_n : w1_stride_n;
 
@@ -9536,31 +9580,59 @@ __global__ void __launch_bounds__(128, 4) linear_w8a16_ptpc_bm32_bn32_4stage_ker
     }
   }
 
-  reinterpret_cast<__nv_bfloat162*>(&smOut[r0][n_warp * 2 + 0])[tig] =
-      __floats2bfloat162_rn(fmaf(d0_0, sc0.x, bias0.x), fmaf(d0_1, sc0.y, bias0.y));
-  reinterpret_cast<__nv_bfloat162*>(&smOut[r0 + 8][n_warp * 2 + 0])[tig] =
-      __floats2bfloat162_rn(fmaf(d0_2, sc0.x, bias0.x), fmaf(d0_3, sc0.y, bias0.y));
-  reinterpret_cast<__nv_bfloat162*>(&smOut[r0][n_warp * 2 + 1])[tig] =
-      __floats2bfloat162_rn(fmaf(d1_0, sc1.x, bias1.x), fmaf(d1_1, sc1.y, bias1.y));
-  reinterpret_cast<__nv_bfloat162*>(&smOut[r0 + 8][n_warp * 2 + 1])[tig] =
-      __floats2bfloat162_rn(fmaf(d1_2, sc1.x, bias1.x), fmaf(d1_3, sc1.y, bias1.y));
-  __syncthreads();
-
-  const int mr = tx >> 2;
-  const int vc = tx & 3;
-  if (m_base + mr < M && n_base + vc * 8 < N) {
-    uint4 out_v = smOut[mr][vc];
-    if (!kDualOut && res_ptr != nullptr) {
-      const uint4 rv = *reinterpret_cast<const uint4*>(
-          res_ptr + static_cast<int64_t>(m_base + mr) * res_stride_m + n_base + vc * 8);
-      out_v = add_bf16x8_u4(out_v, rv);
+  if constexpr (kOutF32) {
+    float* out_f32 = static_cast<float*>(out1_raw);
+    if (c0 + 1 < N) {
+      if (m_base + r0 < M) {
+        *reinterpret_cast<float2*>(
+            out_f32 + static_cast<int64_t>(m_base + r0) * out_stride_m + c0) =
+            make_float2(fmaf(d0_0, sc0.x, bias0.x), fmaf(d0_1, sc0.y, bias0.y));
+      }
+      if (m_base + r0 + 8 < M) {
+        *reinterpret_cast<float2*>(
+            out_f32 + static_cast<int64_t>(m_base + r0 + 8) * out_stride_m + c0) =
+            make_float2(fmaf(d0_2, sc0.x, bias0.x), fmaf(d0_3, sc0.y, bias0.y));
+      }
     }
-    *reinterpret_cast<uint4*>(
-        out_ptr + static_cast<int64_t>(m_base + mr) * out_stride_m + n_base + vc * 8) = out_v;
+    if (c1 + 1 < N) {
+      if (m_base + r0 < M) {
+        *reinterpret_cast<float2*>(
+            out_f32 + static_cast<int64_t>(m_base + r0) * out_stride_m + c1) =
+            make_float2(fmaf(d1_0, sc1.x, bias1.x), fmaf(d1_1, sc1.y, bias1.y));
+      }
+      if (m_base + r0 + 8 < M) {
+        *reinterpret_cast<float2*>(
+            out_f32 + static_cast<int64_t>(m_base + r0 + 8) * out_stride_m + c1) =
+            make_float2(fmaf(d1_2, sc1.x, bias1.x), fmaf(d1_3, sc1.y, bias1.y));
+      }
+    }
+  } else {
+    reinterpret_cast<__nv_bfloat162*>(&smOut[r0][n_warp * 2 + 0])[tig] =
+        __floats2bfloat162_rn(fmaf(d0_0, sc0.x, bias0.x), fmaf(d0_1, sc0.y, bias0.y));
+    reinterpret_cast<__nv_bfloat162*>(&smOut[r0 + 8][n_warp * 2 + 0])[tig] =
+        __floats2bfloat162_rn(fmaf(d0_2, sc0.x, bias0.x), fmaf(d0_3, sc0.y, bias0.y));
+    reinterpret_cast<__nv_bfloat162*>(&smOut[r0][n_warp * 2 + 1])[tig] =
+        __floats2bfloat162_rn(fmaf(d1_0, sc1.x, bias1.x), fmaf(d1_1, sc1.y, bias1.y));
+    reinterpret_cast<__nv_bfloat162*>(&smOut[r0 + 8][n_warp * 2 + 1])[tig] =
+        __floats2bfloat162_rn(fmaf(d1_2, sc1.x, bias1.x), fmaf(d1_3, sc1.y, bias1.y));
+    __syncthreads();
+
+    const int mr = tx >> 2;
+    const int vc = tx & 3;
+    if (m_base + mr < M && n_base + vc * 8 < N) {
+      uint4 out_v = smOut[mr][vc];
+      if (!kDualOut && res_ptr != nullptr) {
+        const uint4 rv = *reinterpret_cast<const uint4*>(
+            res_ptr + static_cast<int64_t>(m_base + mr) * res_stride_m + n_base + vc * 8);
+        out_v = add_bf16x8_u4(out_v, rv);
+      }
+      *reinterpret_cast<uint4*>(
+          out_ptr + static_cast<int64_t>(m_base + mr) * out_stride_m + n_base + vc * 8) = out_v;
+    }
   }
 }
 
-template <bool kHasGate, bool kDualOut>
+template <bool kHasGate, bool kDualOut, bool kOutF32 = false>
 __global__ void __launch_bounds__(128, 3) linear_w8a16_ptpc_bm64_bn32_3stage_kernel(
     const __nv_bfloat16* __restrict__ x_ptr,     // [M, K]
     const __nv_bfloat16* __restrict__ gate_ptr,  // optional [M, K] or nullptr
@@ -9568,7 +9640,7 @@ __global__ void __launch_bounds__(128, 3) linear_w8a16_ptpc_bm64_bn32_3stage_ker
     const float* __restrict__ scale1_ptr,        // [N1] FP32 contiguous
     const __nv_bfloat16* __restrict__ bias_ptr,  // optional [N1] BF16 or nullptr
     const __nv_bfloat16* __restrict__ res_ptr,   // optional [M, N1] BF16 or nullptr
-    __nv_bfloat16* __restrict__ out1_ptr,        // [M, N1] BF16
+    void* __restrict__ out1_raw,                 // [M, N1] BF16 or FP32
     const uint8_t* __restrict__ w2_fp8_ptr,      // optional [N2, K] contiguous
     const float* __restrict__ scale2_ptr,        // optional [N2] FP32
     __nv_bfloat16* __restrict__ out2_ptr,        // optional [M, N2] BF16
@@ -9591,7 +9663,7 @@ __global__ void __launch_bounds__(128, 3) linear_w8a16_ptpc_bm64_bn32_3stage_ker
   const int32_t N = use_second ? N2 : N1;
   const uint8_t* w_fp8_ptr = use_second ? w2_fp8_ptr : w1_fp8_ptr;
   const float* scale_ptr = use_second ? scale2_ptr : scale1_ptr;
-  __nv_bfloat16* out_ptr = use_second ? out2_ptr : out1_ptr;
+  __nv_bfloat16* out_ptr = use_second ? out2_ptr : static_cast<__nv_bfloat16*>(out1_raw);
   const int64_t out_stride_m = use_second ? out2_stride_m : out1_stride_m;
   const int32_t w_stride_n = use_second ? w2_stride_n : w1_stride_n;
 
@@ -9728,44 +9800,63 @@ __global__ void __launch_bounds__(128, 3) linear_w8a16_ptpc_bm64_bn32_3stage_ker
     }
   }
 
-  reinterpret_cast<__nv_bfloat162*>(&smOut[r0][n_warp * 2 + 0])[tig] =
-      __floats2bfloat162_rn(fmaf(c00_0, sc0.x, b2f0.x), fmaf(c00_1, sc0.y, b2f0.y));
-  reinterpret_cast<__nv_bfloat162*>(&smOut[r0 + 8][n_warp * 2 + 0])[tig] =
-      __floats2bfloat162_rn(fmaf(c00_2, sc0.x, b2f0.x), fmaf(c00_3, sc0.y, b2f0.y));
-  reinterpret_cast<__nv_bfloat162*>(&smOut[r0 + 16][n_warp * 2 + 0])[tig] =
-      __floats2bfloat162_rn(fmaf(c10_0, sc0.x, b2f0.x), fmaf(c10_1, sc0.y, b2f0.y));
-  reinterpret_cast<__nv_bfloat162*>(&smOut[r0 + 24][n_warp * 2 + 0])[tig] =
-      __floats2bfloat162_rn(fmaf(c10_2, sc0.x, b2f0.x), fmaf(c10_3, sc0.y, b2f0.y));
+  if constexpr (kOutF32) {
+    float* out_f32 = static_cast<float*>(out1_raw);
+    auto store_f2 = [&](int roff, int col, float v0, float v1) {
+      if (m_base + r0 + roff < M && col + 1 < N) {
+        *reinterpret_cast<float2*>(
+            out_f32 + static_cast<int64_t>(m_base + r0 + roff) * out_stride_m + col) =
+            make_float2(v0, v1);
+      }
+    };
+    store_f2(0, c0, fmaf(c00_0, sc0.x, b2f0.x), fmaf(c00_1, sc0.y, b2f0.y));
+    store_f2(8, c0, fmaf(c00_2, sc0.x, b2f0.x), fmaf(c00_3, sc0.y, b2f0.y));
+    store_f2(16, c0, fmaf(c10_0, sc0.x, b2f0.x), fmaf(c10_1, sc0.y, b2f0.y));
+    store_f2(24, c0, fmaf(c10_2, sc0.x, b2f0.x), fmaf(c10_3, sc0.y, b2f0.y));
+    store_f2(0, c1, fmaf(c01_0, sc1.x, b2f1.x), fmaf(c01_1, sc1.y, b2f1.y));
+    store_f2(8, c1, fmaf(c01_2, sc1.x, b2f1.x), fmaf(c01_3, sc1.y, b2f1.y));
+    store_f2(16, c1, fmaf(c11_0, sc1.x, b2f1.x), fmaf(c11_1, sc1.y, b2f1.y));
+    store_f2(24, c1, fmaf(c11_2, sc1.x, b2f1.x), fmaf(c11_3, sc1.y, b2f1.y));
+  } else {
+    reinterpret_cast<__nv_bfloat162*>(&smOut[r0][n_warp * 2 + 0])[tig] =
+        __floats2bfloat162_rn(fmaf(c00_0, sc0.x, b2f0.x), fmaf(c00_1, sc0.y, b2f0.y));
+    reinterpret_cast<__nv_bfloat162*>(&smOut[r0 + 8][n_warp * 2 + 0])[tig] =
+        __floats2bfloat162_rn(fmaf(c00_2, sc0.x, b2f0.x), fmaf(c00_3, sc0.y, b2f0.y));
+    reinterpret_cast<__nv_bfloat162*>(&smOut[r0 + 16][n_warp * 2 + 0])[tig] =
+        __floats2bfloat162_rn(fmaf(c10_0, sc0.x, b2f0.x), fmaf(c10_1, sc0.y, b2f0.y));
+    reinterpret_cast<__nv_bfloat162*>(&smOut[r0 + 24][n_warp * 2 + 0])[tig] =
+        __floats2bfloat162_rn(fmaf(c10_2, sc0.x, b2f0.x), fmaf(c10_3, sc0.y, b2f0.y));
 
-  reinterpret_cast<__nv_bfloat162*>(&smOut[r0][n_warp * 2 + 1])[tig] =
-      __floats2bfloat162_rn(fmaf(c01_0, sc1.x, b2f1.x), fmaf(c01_1, sc1.y, b2f1.y));
-  reinterpret_cast<__nv_bfloat162*>(&smOut[r0 + 8][n_warp * 2 + 1])[tig] =
-      __floats2bfloat162_rn(fmaf(c01_2, sc1.x, b2f1.x), fmaf(c01_3, sc1.y, b2f1.y));
-  reinterpret_cast<__nv_bfloat162*>(&smOut[r0 + 16][n_warp * 2 + 1])[tig] =
-      __floats2bfloat162_rn(fmaf(c11_0, sc1.x, b2f1.x), fmaf(c11_1, sc1.y, b2f1.y));
-  reinterpret_cast<__nv_bfloat162*>(&smOut[r0 + 24][n_warp * 2 + 1])[tig] =
-      __floats2bfloat162_rn(fmaf(c11_2, sc1.x, b2f1.x), fmaf(c11_3, sc1.y, b2f1.y));
-  __syncthreads();
+    reinterpret_cast<__nv_bfloat162*>(&smOut[r0][n_warp * 2 + 1])[tig] =
+        __floats2bfloat162_rn(fmaf(c01_0, sc1.x, b2f1.x), fmaf(c01_1, sc1.y, b2f1.y));
+    reinterpret_cast<__nv_bfloat162*>(&smOut[r0 + 8][n_warp * 2 + 1])[tig] =
+        __floats2bfloat162_rn(fmaf(c01_2, sc1.x, b2f1.x), fmaf(c01_3, sc1.y, b2f1.y));
+    reinterpret_cast<__nv_bfloat162*>(&smOut[r0 + 16][n_warp * 2 + 1])[tig] =
+        __floats2bfloat162_rn(fmaf(c11_0, sc1.x, b2f1.x), fmaf(c11_1, sc1.y, b2f1.y));
+    reinterpret_cast<__nv_bfloat162*>(&smOut[r0 + 24][n_warp * 2 + 1])[tig] =
+        __floats2bfloat162_rn(fmaf(c11_2, sc1.x, b2f1.x), fmaf(c11_3, sc1.y, b2f1.y));
+    __syncthreads();
 
 #pragma unroll
-  for (int it = 0; it < 2; ++it) {
-    const int idx = it * 128 + tx;
-    const int mr = idx >> 2;
-    const int vc = idx & 3;
-    if (m_base + mr < M && n_base + vc * 8 < N) {
-      uint4 out_v = smOut[mr][vc];
-      if (!kDualOut && res_ptr != nullptr) {
-        const uint4 rv = *reinterpret_cast<const uint4*>(
-            res_ptr + static_cast<int64_t>(m_base + mr) * res_stride_m + n_base + vc * 8);
-        out_v = add_bf16x8_u4(out_v, rv);
+    for (int it = 0; it < 2; ++it) {
+      const int idx = it * 128 + tx;
+      const int mr = idx >> 2;
+      const int vc = idx & 3;
+      if (m_base + mr < M && n_base + vc * 8 < N) {
+        uint4 out_v = smOut[mr][vc];
+        if (!kDualOut && res_ptr != nullptr) {
+          const uint4 rv = *reinterpret_cast<const uint4*>(
+              res_ptr + static_cast<int64_t>(m_base + mr) * res_stride_m + n_base + vc * 8);
+          out_v = add_bf16x8_u4(out_v, rv);
+        }
+        *reinterpret_cast<uint4*>(
+            out_ptr + static_cast<int64_t>(m_base + mr) * out_stride_m + n_base + vc * 8) = out_v;
       }
-      *reinterpret_cast<uint4*>(
-          out_ptr + static_cast<int64_t>(m_base + mr) * out_stride_m + n_base + vc * 8) = out_v;
     }
   }
 }
 
-template <bool kHasGate, bool kDualOut>
+template <bool kHasGate, bool kDualOut, bool kOutF32 = false>
 __global__ void __launch_bounds__(128, 2) linear_w8a16_ptpc_bm64_bn64_3stage_kernel(
     const __nv_bfloat16* __restrict__ x_ptr,     // [M, K]
     const __nv_bfloat16* __restrict__ gate_ptr,  // optional [M, K] or nullptr
@@ -9773,7 +9864,7 @@ __global__ void __launch_bounds__(128, 2) linear_w8a16_ptpc_bm64_bn64_3stage_ker
     const float* __restrict__ scale1_ptr,        // [N1] FP32 contiguous
     const __nv_bfloat16* __restrict__ bias_ptr,  // optional [N1] BF16 or nullptr
     const __nv_bfloat16* __restrict__ res_ptr,   // optional [M, N1] BF16 or nullptr
-    __nv_bfloat16* __restrict__ out1_ptr,        // [M, N1] BF16
+    void* __restrict__ out1_raw,                 // [M, N1] BF16 or FP32
     const uint8_t* __restrict__ w2_fp8_ptr,      // optional [N2, K] contiguous
     const float* __restrict__ scale2_ptr,        // optional [N2] FP32
     __nv_bfloat16* __restrict__ out2_ptr,        // optional [M, N2] BF16
@@ -9796,7 +9887,7 @@ __global__ void __launch_bounds__(128, 2) linear_w8a16_ptpc_bm64_bn64_3stage_ker
   const int32_t N = use_second ? N2 : N1;
   const uint8_t* w_fp8_ptr = use_second ? w2_fp8_ptr : w1_fp8_ptr;
   const float* scale_ptr = use_second ? scale2_ptr : scale1_ptr;
-  __nv_bfloat16* out_ptr = use_second ? out2_ptr : out1_ptr;
+  __nv_bfloat16* out_ptr = use_second ? out2_ptr : static_cast<__nv_bfloat16*>(out1_raw);
   const int64_t out_stride_m = use_second ? out2_stride_m : out1_stride_m;
   const int32_t w_stride_n = use_second ? w2_stride_n : w1_stride_n;
 
@@ -9921,52 +10012,88 @@ __global__ void __launch_bounds__(128, 2) linear_w8a16_ptpc_bm64_bn64_3stage_ker
 
   uint4 (*smOut)[8] = reinterpret_cast<uint4 (*)[8]>(sm.smW);
   const int r0 = m_warp * 32 + grp;
-#define HY41_BM64_OUT_PTPC(NI)                                                             \
-  do {                                                                                     \
-    float2 scf = make_float2(0.0f, 0.0f);                                                  \
-    float2 b2f = make_float2(0.0f, 0.0f);                                                  \
-    const int col = n_base + n_warp * 32 + (NI) * 8 + tig * 2;                             \
-    if (col + 1 < N) {                                                                     \
-      scf = make_float2(__ldg(scale_ptr + col), __ldg(scale_ptr + col + 1));               \
-      if (!kDualOut && bias_ptr != nullptr) {                                              \
-        b2f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(bias_ptr + col));\
+  if constexpr (kOutF32) {
+    float* out_f32 = static_cast<float*>(out1_raw);
+#define HY41_BM64_OUT_PTPC_F32(NI)                                                         \
+    do {                                                                                   \
+      const int col = n_base + n_warp * 32 + (NI) * 8 + tig * 2;                           \
+      if (col + 1 < N) {                                                                   \
+        const float2 scf = make_float2(__ldg(scale_ptr + col), __ldg(scale_ptr + col + 1));\
+        float2 b2f = make_float2(0.0f, 0.0f);                                              \
+        if (bias_ptr != nullptr) {                                                         \
+          b2f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(bias_ptr + col));\
+        }                                                                                  \
+        if (m_base + r0 < M) {                                                             \
+          *reinterpret_cast<float2*>(out_f32 + static_cast<int64_t>(m_base + r0) * out_stride_m + col) = \
+              make_float2(fmaf(c0##NI##_0, scf.x, b2f.x), fmaf(c0##NI##_1, scf.y, b2f.y)); \
+        }                                                                                  \
+        if (m_base + r0 + 8 < M) {                                                         \
+          *reinterpret_cast<float2*>(out_f32 + static_cast<int64_t>(m_base + r0 + 8) * out_stride_m + col) = \
+              make_float2(fmaf(c0##NI##_2, scf.x, b2f.x), fmaf(c0##NI##_3, scf.y, b2f.y)); \
+        }                                                                                  \
+        if (m_base + r0 + 16 < M) {                                                        \
+          *reinterpret_cast<float2*>(out_f32 + static_cast<int64_t>(m_base + r0 + 16) * out_stride_m + col) = \
+              make_float2(fmaf(c1##NI##_0, scf.x, b2f.x), fmaf(c1##NI##_1, scf.y, b2f.y)); \
+        }                                                                                  \
+        if (m_base + r0 + 24 < M) {                                                        \
+          *reinterpret_cast<float2*>(out_f32 + static_cast<int64_t>(m_base + r0 + 24) * out_stride_m + col) = \
+              make_float2(fmaf(c1##NI##_2, scf.x, b2f.x), fmaf(c1##NI##_3, scf.y, b2f.y)); \
+        }                                                                                  \
       }                                                                                    \
-    }                                                                                      \
-    reinterpret_cast<__nv_bfloat162*>(&smOut[r0][n_warp * 4 + (NI)])[tig] =                \
-        __floats2bfloat162_rn(fmaf(c0##NI##_0, scf.x, b2f.x), fmaf(c0##NI##_1, scf.y, b2f.y)); \
-    reinterpret_cast<__nv_bfloat162*>(&smOut[r0 + 8][n_warp * 4 + (NI)])[tig] =            \
-        __floats2bfloat162_rn(fmaf(c0##NI##_2, scf.x, b2f.x), fmaf(c0##NI##_3, scf.y, b2f.y)); \
-    reinterpret_cast<__nv_bfloat162*>(&smOut[r0 + 16][n_warp * 4 + (NI)])[tig] =           \
-        __floats2bfloat162_rn(fmaf(c1##NI##_0, scf.x, b2f.x), fmaf(c1##NI##_1, scf.y, b2f.y)); \
-    reinterpret_cast<__nv_bfloat162*>(&smOut[r0 + 24][n_warp * 4 + (NI)])[tig] =           \
-        __floats2bfloat162_rn(fmaf(c1##NI##_2, scf.x, b2f.x), fmaf(c1##NI##_3, scf.y, b2f.y)); \
-  } while (0)
-  HY41_BM64_OUT_PTPC(0);
-  HY41_BM64_OUT_PTPC(1);
-  HY41_BM64_OUT_PTPC(2);
-  HY41_BM64_OUT_PTPC(3);
+    } while (0)
+    HY41_BM64_OUT_PTPC_F32(0);
+    HY41_BM64_OUT_PTPC_F32(1);
+    HY41_BM64_OUT_PTPC_F32(2);
+    HY41_BM64_OUT_PTPC_F32(3);
+#undef HY41_BM64_OUT_PTPC_F32
+  } else {
+#define HY41_BM64_OUT_PTPC(NI)                                                             \
+    do {                                                                                   \
+      float2 scf = make_float2(0.0f, 0.0f);                                                \
+      float2 b2f = make_float2(0.0f, 0.0f);                                                \
+      const int col = n_base + n_warp * 32 + (NI) * 8 + tig * 2;                           \
+      if (col + 1 < N) {                                                                   \
+        scf = make_float2(__ldg(scale_ptr + col), __ldg(scale_ptr + col + 1));             \
+        if (!kDualOut && bias_ptr != nullptr) {                                            \
+          b2f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(bias_ptr + col));\
+        }                                                                                  \
+      }                                                                                    \
+      reinterpret_cast<__nv_bfloat162*>(&smOut[r0][n_warp * 4 + (NI)])[tig] =              \
+          __floats2bfloat162_rn(fmaf(c0##NI##_0, scf.x, b2f.x), fmaf(c0##NI##_1, scf.y, b2f.y)); \
+      reinterpret_cast<__nv_bfloat162*>(&smOut[r0 + 8][n_warp * 4 + (NI)])[tig] =          \
+          __floats2bfloat162_rn(fmaf(c0##NI##_2, scf.x, b2f.x), fmaf(c0##NI##_3, scf.y, b2f.y)); \
+      reinterpret_cast<__nv_bfloat162*>(&smOut[r0 + 16][n_warp * 4 + (NI)])[tig] =         \
+          __floats2bfloat162_rn(fmaf(c1##NI##_0, scf.x, b2f.x), fmaf(c1##NI##_1, scf.y, b2f.y)); \
+      reinterpret_cast<__nv_bfloat162*>(&smOut[r0 + 24][n_warp * 4 + (NI)])[tig] =         \
+          __floats2bfloat162_rn(fmaf(c1##NI##_2, scf.x, b2f.x), fmaf(c1##NI##_3, scf.y, b2f.y)); \
+    } while (0)
+    HY41_BM64_OUT_PTPC(0);
+    HY41_BM64_OUT_PTPC(1);
+    HY41_BM64_OUT_PTPC(2);
+    HY41_BM64_OUT_PTPC(3);
 #undef HY41_BM64_OUT_PTPC
-  __syncthreads();
+    __syncthreads();
 
 #pragma unroll
-  for (int it = 0; it < 4; ++it) {
-    const int idx = it * 128 + tx;
-    const int mr = idx >> 3;
-    const int vc = idx & 7;
-    if (m_base + mr < M && n_base + vc * 8 < N) {
-      uint4 out_v = smOut[mr][vc];
-      if (!kDualOut && res_ptr != nullptr) {
-        const uint4 rv = *reinterpret_cast<const uint4*>(
-            res_ptr + static_cast<int64_t>(m_base + mr) * res_stride_m + n_base + vc * 8);
-        out_v = add_bf16x8_u4(out_v, rv);
+    for (int it = 0; it < 4; ++it) {
+      const int idx = it * 128 + tx;
+      const int mr = idx >> 3;
+      const int vc = idx & 7;
+      if (m_base + mr < M && n_base + vc * 8 < N) {
+        uint4 out_v = smOut[mr][vc];
+        if (!kDualOut && res_ptr != nullptr) {
+          const uint4 rv = *reinterpret_cast<const uint4*>(
+              res_ptr + static_cast<int64_t>(m_base + mr) * res_stride_m + n_base + vc * 8);
+          out_v = add_bf16x8_u4(out_v, rv);
+        }
+        *reinterpret_cast<uint4*>(
+            out_ptr + static_cast<int64_t>(m_base + mr) * out_stride_m + n_base + vc * 8) = out_v;
       }
-      *reinterpret_cast<uint4*>(
-          out_ptr + static_cast<int64_t>(m_base + mr) * out_stride_m + n_base + vc * 8) = out_v;
     }
   }
 }
 
-template <bool kHasGate>
+template <bool kHasGate, bool kOutF32 = false>
 static void dispatch_linear_w8a16_ptpc_single(
     const at::Tensor& x,
     const __nv_bfloat16* gate_ptr,
@@ -9998,8 +10125,8 @@ static void dispatch_linear_w8a16_ptpc_single(
               "linear_w8a16_ptpc_bf16 expects contiguous FP32 weight_scale [N]");
   TORCH_CHECK(out.dim() == 2 && out.size(0) == M && out.size(1) == N &&
                   out.stride(1) == 1 && ((out.stride(0) & 7) == 0) &&
-                  out.scalar_type() == at::kBFloat16,
-              "linear_w8a16_ptpc_bf16 expects BF16 out [M, N]");
+                  out.scalar_type() == (kOutF32 ? at::kFloat : at::kBFloat16),
+              "linear_w8a16_ptpc expects matching BF16/FP32 out [M, N]");
 
   const __nv_bfloat16* bias_ptr = nullptr;
   if (bias.has_value() && bias->defined()) {
@@ -10039,14 +10166,14 @@ static void dispatch_linear_w8a16_ptpc_single(
     const dim3 grid(
         static_cast<unsigned int>(tiles_n32),
         static_cast<unsigned int>(tiles_m16));
-    linear_w8a16_ptpc_bm16_bn32_4stage_kernel<kHasGate, false><<<grid, 128, 0, stream>>>(
+    linear_w8a16_ptpc_bm16_bn32_4stage_kernel<kHasGate, false, kOutF32><<<grid, 128, 0, stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()),
         gate_ptr,
         static_cast<const uint8_t*>(weight_fp8.data_ptr()),
         weight_scale.data_ptr<float>(),
         bias_ptr,
         res_ptr,
-        reinterpret_cast<__nv_bfloat16*>(out.data_ptr()),
+        out.data_ptr(),
         nullptr,
         nullptr,
         nullptr,
@@ -10066,14 +10193,14 @@ static void dispatch_linear_w8a16_ptpc_single(
     const dim3 grid(
         static_cast<unsigned int>(tiles_n64),
         static_cast<unsigned int>(tiles_m16));
-    linear_w8a16_ptpc_bm16_bn64_4stage_kernel<kHasGate, false><<<grid, 128, 0, stream>>>(
+    linear_w8a16_ptpc_bm16_bn64_4stage_kernel<kHasGate, false, kOutF32><<<grid, 128, 0, stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()),
         gate_ptr,
         static_cast<const uint8_t*>(weight_fp8.data_ptr()),
         weight_scale.data_ptr<float>(),
         bias_ptr,
         res_ptr,
-        reinterpret_cast<__nv_bfloat16*>(out.data_ptr()),
+        out.data_ptr(),
         nullptr,
         nullptr,
         nullptr,
@@ -10093,14 +10220,14 @@ static void dispatch_linear_w8a16_ptpc_single(
     const dim3 grid(
         static_cast<unsigned int>(tiles_n32),
         static_cast<unsigned int>(tiles_m32));
-    linear_w8a16_ptpc_bm32_bn32_4stage_kernel<kHasGate, false><<<grid, 128, 0, stream>>>(
+    linear_w8a16_ptpc_bm32_bn32_4stage_kernel<kHasGate, false, kOutF32><<<grid, 128, 0, stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()),
         gate_ptr,
         static_cast<const uint8_t*>(weight_fp8.data_ptr()),
         weight_scale.data_ptr<float>(),
         bias_ptr,
         res_ptr,
-        reinterpret_cast<__nv_bfloat16*>(out.data_ptr()),
+        out.data_ptr(),
         nullptr,
         nullptr,
         nullptr,
@@ -10120,14 +10247,14 @@ static void dispatch_linear_w8a16_ptpc_single(
     const dim3 grid(
         static_cast<unsigned int>(tiles_n32),
         static_cast<unsigned int>(tiles_m64));
-    linear_w8a16_ptpc_bm64_bn32_3stage_kernel<kHasGate, false><<<grid, 128, 0, stream>>>(
+    linear_w8a16_ptpc_bm64_bn32_3stage_kernel<kHasGate, false, kOutF32><<<grid, 128, 0, stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()),
         gate_ptr,
         static_cast<const uint8_t*>(weight_fp8.data_ptr()),
         weight_scale.data_ptr<float>(),
         bias_ptr,
         res_ptr,
-        reinterpret_cast<__nv_bfloat16*>(out.data_ptr()),
+        out.data_ptr(),
         nullptr,
         nullptr,
         nullptr,
@@ -10147,14 +10274,14 @@ static void dispatch_linear_w8a16_ptpc_single(
     const dim3 grid(
         static_cast<unsigned int>(tiles_n64),
         static_cast<unsigned int>(tiles_m64));
-    linear_w8a16_ptpc_bm64_bn64_3stage_kernel<kHasGate, false><<<grid, 128, 0, stream>>>(
+    linear_w8a16_ptpc_bm64_bn64_3stage_kernel<kHasGate, false, kOutF32><<<grid, 128, 0, stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()),
         gate_ptr,
         static_cast<const uint8_t*>(weight_fp8.data_ptr()),
         weight_scale.data_ptr<float>(),
         bias_ptr,
         res_ptr,
-        reinterpret_cast<__nv_bfloat16*>(out.data_ptr()),
+        out.data_ptr(),
         nullptr,
         nullptr,
         nullptr,
@@ -10181,8 +10308,19 @@ void linear_w8a16_ptpc_bf16(
     const c10::optional<at::Tensor>& bias,
     const c10::optional<at::Tensor>& residual,
     at::Tensor& out) {
-  dispatch_linear_w8a16_ptpc_single<false>(
+  dispatch_linear_w8a16_ptpc_single<false, false>(
       x, nullptr, 0, weight_fp8, weight_scale, bias, residual, out);
+}
+
+void linear_w8a16_ptpc_f32(
+    const at::Tensor& x,
+    const at::Tensor& weight_fp8,
+    const at::Tensor& weight_scale,
+    const c10::optional<at::Tensor>& bias,
+    at::Tensor& out) {
+  c10::optional<at::Tensor> no_res = c10::nullopt;
+  dispatch_linear_w8a16_ptpc_single<false, true>(
+      x, nullptr, 0, weight_fp8, weight_scale, bias, no_res, out);
 }
 
 void linear_w8a16_ptpc_gated_bf16(
@@ -12450,6 +12588,7 @@ TORCH_LIBRARY(hy41_sm121, m) {
   m.def("mla_uv_w8a16_bf16(Tensor x, Tensor w_uv_fp8, Tensor w_uv_scale, Tensor(a!) out) -> ()");
   m.def("linear_w8a16_ue8m0_bf16(Tensor x, Tensor weight_fp8, Tensor weight_scale_inv, Tensor? bias, Tensor? residual, Tensor(a!) out) -> ()");
   m.def("linear_w8a16_ptpc_bf16(Tensor x, Tensor weight_fp8, Tensor weight_scale, Tensor? bias, Tensor? residual, Tensor(a!) out) -> ()");
+  m.def("linear_w8a16_ptpc_f32(Tensor x, Tensor weight_fp8, Tensor weight_scale, Tensor? bias, Tensor(a!) out) -> ()");
   m.def("linear_w8a16_ptpc_gated_bf16(Tensor x, Tensor gate, Tensor weight_fp8, Tensor weight_scale, Tensor? bias, Tensor? residual, Tensor(a!) out) -> ()");
   m.def("linear_w8a16_ptpc_pair_bf16(Tensor x, Tensor w1_fp8, Tensor ws1, Tensor(a!) out1, Tensor w2_fp8, Tensor ws2, Tensor(b!) out2) -> ()");
   m.def("dequant_fp8_rowscale_bf16(Tensor w_fp8, Tensor scale_f32, Tensor(a!) out_bf16) -> ()");
@@ -12505,6 +12644,7 @@ TORCH_LIBRARY_IMPL(hy41_sm121, CUDA, m) {
   m.impl("mla_uv_w8a16_bf16", &mla_uv_w8a16_bf16);
   m.impl("linear_w8a16_ue8m0_bf16", &linear_w8a16_ue8m0_bf16);
   m.impl("linear_w8a16_ptpc_bf16", &linear_w8a16_ptpc_bf16);
+  m.impl("linear_w8a16_ptpc_f32", &linear_w8a16_ptpc_f32);
   m.impl("linear_w8a16_ptpc_gated_bf16", &linear_w8a16_ptpc_gated_bf16);
   m.impl("linear_w8a16_ptpc_pair_bf16", &linear_w8a16_ptpc_pair_bf16);
   m.impl("dequant_fp8_rowscale_bf16", &dequant_fp8_rowscale_bf16);

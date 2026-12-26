@@ -1730,6 +1730,110 @@ def test_wave11_step1_prefill_ops(device: torch.device) -> None:
     print("[PASS] Wave 11 Step 1 strided PTPC W8A16 (single/gated/pair 5-tile) & dequant 0-ULP parity")
 
 
+def test_wave12_decode_final_tune_ops(device: torch.device) -> None:
+    torch.manual_seed(12012)
+    f8_max = float(torch.finfo(torch.float8_e4m3fn).max)
+
+    # 1. `dfly_out_proj_add_top2_ptpc_bf16` 1x-weight 8-lane sub-warp butterfly batch tiling:
+    #    Every row of `B in (2, 3, 4, 7, 8, 11)` MUST match the `B=1` fast path 0-ULP bit-for-bit!
+    v_loc = 4096
+    ow_bf = (torch.randn((v_loc, 128), dtype=torch.float32, device=device) * 0.05).to(torch.bfloat16)
+    ows = (ow_bf.float().abs().amax(dim=-1) / f8_max).clamp(min=1e-12).contiguous()
+    ow_f8 = ((ow_bf.float() / ows.unsqueeze(-1)).clamp(-f8_max, f8_max)).to(torch.float8_e4m3fn).contiguous()
+    obias = (torch.randn((v_loc,), dtype=torch.float32, device=device) * 0.03).to(torch.bfloat16)
+    slot_sc = torch.tensor([1.0, 0.875, 0.725, 0.65], dtype=torch.bfloat16, device=device)
+    alive_one = torch.ones((1,), dtype=torch.int32, device=device)
+    alive_zero = torch.zeros((1,), dtype=torch.int32, device=device)
+
+    for b_sz in (2, 3, 4, 7, 8, 11):
+        low_b = torch.randn((b_sz, 128), dtype=torch.bfloat16, device=device)
+        base_b = torch.randn((b_sz, v_loc), dtype=torch.bfloat16, device=device)
+        cta_b = torch.empty((b_sz, 64, 4), dtype=torch.float32, device=device)
+        dcnt_b = torch.zeros(((b_sz + 7) // 8,), dtype=torch.int32, device=device)
+        pack_b = torch.empty((b_sz, 4), dtype=torch.float32, device=device)
+        torch.ops.hy41_sm121.dfly_out_proj_add_top2_ptpc_bf16(
+            low_b, slot_sc, 2, ow_f8, ows, obias, base_b, alive_one, cta_b, dcnt_b, 60416, v_loc, pack_b
+        )
+        assert int(dcnt_b.abs().max().item()) == 0
+        for r in range(b_sz):
+            cta_1 = torch.empty((1, 64, 4), dtype=torch.float32, device=device)
+            dcnt_1 = torch.zeros((1,), dtype=torch.int32, device=device)
+            pack_1 = torch.empty((1, 4), dtype=torch.float32, device=device)
+            torch.ops.hy41_sm121.dfly_out_proj_add_top2_ptpc_bf16(
+                low_b[r : r + 1],
+                slot_sc,
+                2,
+                ow_f8,
+                ows,
+                obias,
+                base_b[r : r + 1],
+                alive_one,
+                cta_1,
+                dcnt_1,
+                60416,
+                v_loc,
+                pack_1,
+            )
+            assert torch.equal(
+                pack_b[r].view(torch.int32), pack_1[0].view(torch.int32)
+            ), f"DFly batched8 vs B=1 0-ULP mismatch at B={b_sz}, row={r}"
+
+        pack_dead = torch.zeros_like(pack_b)
+        torch.ops.hy41_sm121.dfly_out_proj_add_top2_ptpc_bf16(
+            low_b, slot_sc, 3, ow_f8, ows, obias, base_b, alive_zero, cta_b, dcnt_b, 60416, v_loc, pack_dead
+        )
+        assert int(dcnt_b.abs().max().item()) == 0
+        assert torch.isneginf(pack_dead[:, 0]).all().item() and torch.isneginf(pack_dead[:, 2]).all().item()
+
+    # 2. `router_gemm_topk16_512_bf16` 64-CTA (BM=16, BN=8) full-48-SM 0-ULP batch invariance (`M=1..64`)
+    rw = (torch.randn((512, 3072), dtype=torch.float32, device=device) * 0.04).to(torch.bfloat16).contiguous()
+    rbias = (torch.randn((512,), dtype=torch.float32, device=device) * 0.02).contiguous()
+    rx64 = torch.randn((64, 3072), dtype=torch.bfloat16, device=device)
+    rscratch = torch.empty((64, 512), dtype=torch.float32, device=device)
+    rcnt4 = torch.zeros((4,), dtype=torch.int32, device=device)
+    rcnt1 = torch.zeros((1,), dtype=torch.int32, device=device)
+    tw1 = torch.empty((1, 16), dtype=torch.float32, device=device)
+    ti1 = torch.empty((1, 16), dtype=torch.int32, device=device)
+    torch.ops.hy41_sm121.router_gemm_topk16_512_bf16(
+        rx64[:1], rw, rbias, None, True, 3.998, rscratch, rcnt4, tw1, ti1
+    )
+    for m_r in (5, 16, 17, 32, 49, 64):
+        tw_m = torch.empty((m_r, 16), dtype=torch.float32, device=device)
+        ti_m = torch.empty((m_r, 16), dtype=torch.int32, device=device)
+        torch.ops.hy41_sm121.router_gemm_topk16_512_bf16(
+            rx64[:m_r], rw, rbias, None, True, 3.998, rscratch, rcnt4, tw_m, ti_m
+        )
+        assert int(rcnt4.abs().max().item()) == 0
+        assert torch.equal(tw1[0], tw_m[0]) and torch.equal(ti1[0], ti_m[0]), (
+            f"64-CTA router 0-ULP batch invariance failed at M={m_r}"
+        )
+        tw_s = torch.empty_like(tw_m)
+        ti_s = torch.empty_like(ti_m)
+        torch.ops.hy41_sm121.router_gemm_topk16_512_bf16(
+            rx64[:m_r], rw, rbias, None, True, 3.998, rscratch, rcnt1, tw_s, ti_s
+        )
+        assert int(rcnt1.item()) == 0
+        assert torch.equal(tw_m, tw_s) and torch.equal(ti_m, ti_s)
+
+    # 3. `linear_w8a16_ptpc_f32` direct FP32 Tensor-Core epilogue across all 5 tile regimes
+    for m_f, n_f, k_f in ((1, 2048, 512), (8, 8192, 512), (24, 2048, 512), (48, 2048, 512), (64, 8192, 512)):
+        xf = torch.randn((m_f, k_f), dtype=torch.bfloat16, device=device)
+        wf_full = (torch.randn((n_f, k_f * 2), device=device) * 1.3).to(torch.float8_e4m3fn)
+        wf_view = wf_full[:, k_f:]
+        wsf = (torch.rand((n_f,), dtype=torch.float32, device=device) * 0.04 + 0.005).contiguous()
+        bf = (torch.randn((n_f,), dtype=torch.float32, device=device) * 0.1).to(torch.bfloat16)
+        out_f32 = torch.empty((m_f, n_f), dtype=torch.float32, device=device)
+        torch.ops.hy41_sm121.linear_w8a16_ptpc_f32(xf, wf_view, wsf, bf, out_f32)
+        ref_f32 = (
+            torch.matmul(xf.float(), wf_view.to(torch.bfloat16).float().t()) * wsf.unsqueeze(0)
+            + bf.float().unsqueeze(0)
+        )
+        max_err = (out_f32 - ref_f32).abs().max().item()
+        assert max_err <= 2e-4, f"linear_w8a16_ptpc_f32 M={m_f} N={n_f} max_err={max_err}"
+
+    print("[PASS] Wave 12 decode final tune ops (1x-weight DFly batched8 Top-2, 64-CTA 48-SM router, direct-FP32 PTPC lm_head)")
+
+
 def main() -> None:
     so_arg = sys.argv[1] if len(sys.argv) > 1 else None
     _load_ops(so_arg)
@@ -1755,7 +1859,8 @@ def main() -> None:
     test_wave9b_sp_and_packed_fp4_moe_ops(dev)
     test_wave10_track_a_decode_ops(dev)
     test_wave11_step1_prefill_ops(dev)
-    print("All 24 SM121 CUDA kernel numerical parity tests PASSED.")
+    test_wave12_decode_final_tune_ops(dev)
+    print("All 25 SM121 CUDA kernel numerical parity tests PASSED.")
 
 
 if __name__ == "__main__":
