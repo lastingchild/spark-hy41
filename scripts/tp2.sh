@@ -214,7 +214,7 @@ SPARK_HY41_DFLY_FUSED_OUT_PROJ_MAX_B="${SPARK_HY41_DFLY_FUSED_OUT_PROJ_MAX_B:-64
 SPARK_HY41_DFLY_L2_PERSIST="${SPARK_HY41_DFLY_L2_PERSIST:-$_DEF_DFLY_L2_PERSIST}"
 SPARK_HY41_LATENT_UP_COMMUTATIVE="${SPARK_HY41_LATENT_UP_COMMUTATIVE:-1}"
 SPARK_HY41_MLA_BMM_FP8="${SPARK_HY41_MLA_BMM_FP8:-$_DEF_MLA_BMM_FP8}"
-SPARK_HY41_MLA_BMM_W8A16_MAX_M="${SPARK_HY41_MLA_BMM_W8A16_MAX_M:-128}"
+SPARK_HY41_MLA_BMM_W8A16_MAX_M="${SPARK_HY41_MLA_BMM_W8A16_MAX_M:-0}"
 SPARK_HY41_UNIFIED_PTPC_FP8="${SPARK_HY41_UNIFIED_PTPC_FP8:-$_DEF_UNIFIED_PTPC_FP8}"
 SPARK_HY41_PTPC_DECODE_PAIR="${SPARK_HY41_PTPC_DECODE_PAIR:-$_DEF_PTPC_DECODE_PAIR}"
 SPARK_HY41_PTPC_GATED_O_PROJ="${SPARK_HY41_PTPC_GATED_O_PROJ:-$_DEF_PTPC_GATED_O_PROJ}"
@@ -251,7 +251,7 @@ SPARK_HY41_SM121_SPARSE_MHA_PREFILL="${SPARK_HY41_SM121_SPARSE_MHA_PREFILL:-$_DE
 SPARK_HY41_SM121_SPARSE_MHA_MAX_SEQ_LEN="${SPARK_HY41_SM121_SPARSE_MHA_MAX_SEQ_LEN:-2048}"
 SPARK_HY41_PREFILL_DENSE_W8A8="${SPARK_HY41_PREFILL_DENSE_W8A8:-$_DEF_PREFILL_DENSE_W8A8}"
 SPARK_HY41_PREFILL_W8A8_MIN_M="${SPARK_HY41_PREFILL_W8A8_MIN_M:-129}"
-SPARK_HY41_PREFILL_W8A8_SUBCHUNK_M="${SPARK_HY41_PREFILL_W8A8_SUBCHUNK_M:-8192}"
+SPARK_HY41_PREFILL_W8A8_SUBCHUNK_M="${SPARK_HY41_PREFILL_W8A8_SUBCHUNK_M:-4096}"
 SPARK_HY41_PREFILL_SP="${SPARK_HY41_PREFILL_SP:-$_DEF_PREFILL_SP}"
 SPARK_HY41_PREFILL_SP_MIN_M="${SPARK_HY41_PREFILL_SP_MIN_M:-512}"
 SPARK_HY41_SWA_SP_FULL_HEADS="${SPARK_HY41_SWA_SP_FULL_HEADS:-$_DEF_SWA_SP_FULL_HEADS}"
@@ -671,9 +671,9 @@ case "${1:-}" in
           if [ $(printf '%q' "$DEFRAG_BEFORE_START") = '1' ]; then
             sudo -n sync && echo 3 | sudo -n tee /proc/sys/vm/drop_caches >/dev/null && echo 1 | sudo -n tee /proc/sys/vm/compact_memory >/dev/null
           elif [ $(printf '%q' "$DEFRAG_BEFORE_START") = 'auto' ]; then
-            avail_kb=\$(awk '/^MemAvailable:/ {print \$2}' /proc/meminfo)
+            free_kb=\$(awk '/^MemFree:/ {print \$2}' /proc/meminfo)
             min_kb=\$(( ${DEFRAG_DROP_CACHES_BELOW_GIB} * 1048576 ))
-            if [ \"\${avail_kb:-0}\" -lt \"\$min_kb\" ]; then
+            if [ \"\${free_kb:-0}\" -lt \"\$min_kb\" ]; then
               sudo -n sync && echo 3 | sudo -n tee /proc/sys/vm/drop_caches >/dev/null
             fi
             echo 1 | sudo -n tee /proc/sys/vm/compact_memory >/dev/null || true
