@@ -194,8 +194,8 @@ def stream_chat(
     prompt: str,
     *,
     max_tokens: int,
-    temperature: float,
-    top_p: float = 0.95,
+    temperature: float | None = None,
+    top_p: float | None = None,
     thinking: bool | None = None,
     timeout: float = 360.0,
 ) -> dict[str, Any]:
@@ -203,11 +203,13 @@ def stream_chat(
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
         "max_tokens": max_tokens,
-        "temperature": temperature,
-        "top_p": top_p,
         "stream": True,
         "stream_options": {"include_usage": True},
     }
+    if temperature is not None:
+        payload["temperature"] = temperature
+    if top_p is not None:
+        payload["top_p"] = top_p
     if thinking is not None:
         payload["chat_template_kwargs"] = hy41_thinking_kwargs(thinking)
 
@@ -368,8 +370,8 @@ def run_decode_bench(
     model: str,
     thinking_modes: list[bool],
     max_tokens: int,
-    temperature: float,
-    top_p: float = 0.95,
+    temperature: float | None = None,
+    top_p: float | None = None,
     decode_repeats: int = 3,
     min_decode_samples: int = 10,
     concurrencies: list[int] | None = None,
@@ -401,8 +403,10 @@ def run_decode_bench(
     for b_idx, (thinking, ptype, c) in enumerate(blocks):
         if thinking != cur_thinking:
             cur_thinking = thinking
+            t_lbl = "ckpt_default(0.9)" if temperature is None else str(temperature)
+            p_lbl = "ckpt_default(1.0)" if top_p is None else str(top_p)
             print(
-                f"\n--- thinking={str(thinking).lower()} (max_tokens={max_tokens}, T={temperature}, top_p={top_p}) ---",
+                f"\n--- thinking={str(thinking).lower()} (max_tokens={max_tokens}, T={t_lbl}, top_p={p_lbl}) ---",
                 flush=True,
             )
         base_prompt = DECODE_PROMPTS[ptype]
@@ -495,8 +499,8 @@ def main() -> None:
     ap.add_argument("--mode", choices=("all", "prefill", "decode"), default="all")
     ap.add_argument("--thinking", choices=("false", "true", "both"), default="false")
     ap.add_argument("--max-tokens", type=int, default=2048)
-    ap.add_argument("--temperature", type=float, default=0.6)
-    ap.add_argument("--top-p", type=float, default=0.95)
+    ap.add_argument("--temperature", type=float, default=None, help="Omit to use checkpoint generation_config.json default")
+    ap.add_argument("--top-p", type=float, default=None, help="Omit to use checkpoint generation_config.json default")
     ap.add_argument("--decode-repeats", type=int, default=3)
     ap.add_argument("--min-decode-samples", type=int, default=10)
     ap.add_argument("--concurrencies", default="1,2,4,8")

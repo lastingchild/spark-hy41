@@ -1082,14 +1082,14 @@ def test_wave7_roce_sp_collectives_loopback(device: torch.device) -> None:
 def test_wave8_linear_w8a16_ptpc(device: torch.device) -> None:
     torch.manual_seed(8081)
     f8_max = float(torch.finfo(torch.float8_e4m3fn).max)
-    # Exercise BM=16 BN=32 (N=16, 24, 1536, 2112), BM=16 BN=64 (N=8192, M<=16), and BM=64 BN=64 (M>16, N=8192/2112)
-    for n_dim, k_dim in ((16, 128), (24, 256), (1536, 3072), (2112, 3072), (8192, 1536)):
+    # Exercise BM=16 BN=32, BM=16 BN=64, BM=32 BN=32, BM=64 BN=32, and BM=64 BN=64
+    for n_dim, k_dim in ((16, 128), (24, 256), (1536, 3072), (2112, 3072), (3072, 1536), (8192, 1536)):
         w_f32 = torch.randn((n_dim, k_dim), dtype=torch.float32, device=device) * 0.08
         sc = (w_f32.abs().amax(dim=-1) / f8_max).clamp(min=1e-12).contiguous()
         w_fp8 = (w_f32 / sc.unsqueeze(-1)).clamp(-f8_max, f8_max).to(torch.float8_e4m3fn).contiguous()
         bias = torch.randn((n_dim,), dtype=torch.bfloat16, device=device)
 
-        for m in (1, 8, 16, 29, 65):
+        for m in (1, 8, 16, 29, 32, 48, 65):
             x_pad = torch.randn((m, k_dim + 16), dtype=torch.bfloat16, device=device)
             x = x_pad[:, :k_dim]  # strided 16B-aligned view
             out = torch.empty((m, n_dim), dtype=torch.bfloat16, device=device)

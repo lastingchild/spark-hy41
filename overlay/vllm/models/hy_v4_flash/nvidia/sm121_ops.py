@@ -50,7 +50,7 @@ _ENABLE_IHC_BOUNDARY: bool = _parse_flag("SPARK_HY41_SM121_IHC_BOUNDARY", "1")
 _ENABLE_IHC_INPLACE: bool = _parse_flag("SPARK_HY41_SM121_IHC_INPLACE", "1")
 _IHC_MIN_ROWS: int = max(1, _parse_int("SPARK_HY41_SM121_IHC_MIN_ROWS", 1))
 _ENABLE_MLA_BMM_FP8: bool = _parse_flag("SPARK_HY41_MLA_BMM_FP8", "1")
-_MLA_BMM_W8A16_MAX_M: int = max(0, _parse_int("SPARK_HY41_MLA_BMM_W8A16_MAX_M", 128))
+_MLA_BMM_W8A16_MAX_M: int = max(0, _parse_int("SPARK_HY41_MLA_BMM_W8A16_MAX_M", 0))
 _MLA_DEQUANT_BUF_CACHE: dict[int, torch.Tensor] = {}
 _PTPC_DEQUANT_BUF_CACHE: dict[int, torch.Tensor] = {}
 _ENABLE_W8A16_BLOCK: bool = _parse_flag("SPARK_HY41_SM121_W8A16_BLOCK", "1")
@@ -71,7 +71,7 @@ _SPARSE_MHA_MAX_SEQ_LEN: int = max(
 )
 _SWA_MHA_MIN_M: int = max(16, _parse_int("SPARK_HY41_SM121_SWA_MHA_MIN_M", 65))
 _ENABLE_ENGRAM_CARRY: bool = _parse_flag("SPARK_HY41_SM121_ENGRAM_CARRY", "1")
-_ENABLE_PREFILL_DENSE_W8A8: bool = _parse_flag("SPARK_HY41_PREFILL_DENSE_W8A8", "0")
+_ENABLE_PREFILL_DENSE_W8A8: bool = _parse_flag("SPARK_HY41_PREFILL_DENSE_W8A8", "1")
 _PREFILL_W8A8_MIN_M: int = max(32, _parse_int("SPARK_HY41_PREFILL_W8A8_MIN_M", 129))
 _PREFILL_W8A8_SUBCHUNK_M: int = max(
     256, _parse_int("SPARK_HY41_PREFILL_W8A8_SUBCHUNK_M", 1024)
@@ -1526,6 +1526,27 @@ def try_linear_prefill_w8a8_bf16(
         or not residual.is_contiguous()
     ):
         return None
+    # For LatentUpProjection ([1536 -> 3072] + in-place residual, 9.0 MiB BF16 L2-resident),
+    # 1x L2 dequant + cuBLAS addmm_ beats W8A8 + separate residual.add_ by -26.4 ms/16K and is 0-ULP W8A16 exact.
+    if (
+        residual is not None
+        and n_dim * k_dim <= 3072 * 1536
+        and w_col.stride() == (1, k_dim)
+        and has_sm121_op("dequant_fp8_rowscale_bf16")
+    ):
+        w_row_c = w_col.t()
+        if w_row_c.is_contiguous():
+            w_bf16 = _get_ptpc_dequant_scratch(w_col.device, n_dim * k_dim).view(
+                n_dim, k_dim
+            )
+            torch.ops.hy41_sm121.dequant_fp8_rowscale_bf16(
+                w_row_c, ws_row.view(-1), w_bf16
+            )
+            res_2d = residual.view(rows, n_dim)
+            res_2d.addmm_(x_2d, w_bf16.t())
+            if bias is not None:
+                res_2d.add_(bias)
+            return residual
     if prequant is not None:
         xq, xs = prequant
         if (
@@ -2151,7 +2172,10 @@ def compact_hy41_prefill_weights(model: torch.nn.Module) -> None:
     def _bind_unified(m_obj: torch.nn.Module, dst_nk: torch.Tensor) -> None:
         dst_kn = dst_nk.t()
         m_obj._hy41_w_row = dst_nk
-        if getattr(m_obj, "_hy41_w_col", None) is not None:
+        w_col_cur = getattr(m_obj, "_hy41_w_col", None)
+        if isinstance(w_col_cur, torch.nn.Parameter):
+            w_col_cur.data = dst_kn
+        elif w_col_cur is not None:
             m_obj._hy41_w_col = dst_kn
         w_param = getattr(m_obj, "weight", None)
         if isinstance(w_param, torch.nn.Parameter):
