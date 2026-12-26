@@ -347,6 +347,7 @@ _AV_KEY_ENV_VARS: tuple[str, ...] = (
     "SPARK_HY41_PREFILL_W8A8_SUBCHUNK_M",
     "SPARK_HY41_PREFILL_SP",
     "SPARK_HY41_SWA_SP_FULL_HEADS",
+    "SPARK_HY41_SPARSE_SP_FULL_HEADS",
     "SPARK_HY41_MOE_SP_LOCAL_LATENT",
     "SPARK_HY41_ASYNC_DIRECT_MESH_RS",
     "SPARK_HY41_ENGRAM_SP_ALL2ALL",
@@ -358,6 +359,8 @@ _AV_KEY_ENV_VARS: tuple[str, ...] = (
     "SPARK_HY41_TARGET_LOCAL_STOCHASTIC",
     "SPARK_HY41_DFLY_SURVIVAL_MIN_KEEP",
     "SPARK_HY41_TARGET_LM_HEAD_FP8",
+    "SPARK_HY41_DFLY_WEIGHTS_OVERRIDE",
+    "SPARK_HY41_DFLY_OVERRIDE_STRICT",
     "WEIGHTLESS_STEER_PATH",
     "SPARK_HY41_AV_CACHE_TAG",
 )
@@ -374,6 +377,28 @@ def _native_ops_digest() -> str:
     except OSError:
         pass
     return "none"
+
+
+def _dfly_override_digest() -> str:
+    ov_raw = (os.environ.get("SPARK_HY41_DFLY_WEIGHTS_OVERRIDE") or "").strip()
+    if not ov_raw:
+        return "stock"
+    ov_path = Path(ov_raw)
+    try:
+        if not ov_path.is_file():
+            return f"missing:{ov_raw}"
+        st = ov_path.stat()
+        h = hashlib.sha256()
+        h.update(f"{st.st_size}:".encode("utf-8"))
+        with ov_path.open("rb") as f:
+            head = f.read(1 << 18)
+            h.update(head)
+            if st.st_size > (1 << 18):
+                f.seek(max(0, st.st_size - (1 << 18)))
+                h.update(f.read(1 << 18))
+        return h.hexdigest()[:16]
+    except OSError:
+        return f"err:{ov_raw}"
 
 
 def _compute_av_cache_file(
@@ -411,6 +436,7 @@ def _compute_av_cache_file(
         "device": dev_name,
         "sm_count": sm_count,
         "native_ops_sha256": _native_ops_digest(),
+        "dfly_override_sha256": _dfly_override_digest(),
         "env": {k: os.environ.get(k, "") for k in _AV_KEY_ENV_VARS},
     }
     digest = hashlib.sha256(
@@ -453,6 +479,68 @@ def _save_av_curve_json(
         os.replace(tmp, path)
     except OSError:
         pass
+
+
+def maybe_warmup_prefill_kernels_hy41(model_runner: Any) -> bool:
+    """Post-KV prefill kernel warmup (`M=2,560`, `context_len=2,560`) before `lock_workspace()`.
+
+    Eliminates 1.3 s - 6.5 s cold first-request TTFT spikes by pre-warming `sub=1024`
+    Cutlass FP8 W8A8 GEMMs, 30L SWA 64h SP, 12L Sparse 32h SP (both `seq<=2048` MHA and
+    `seq>2048` Complementary Quarter-Split `FlashCompressedIndexer` DeepGEMM/Triton +
+    32h `sink_mla_extend_bf16`), and `moe_prefill_w4a4`/`w4a8` before `/health` opens.
+    """
+    if getattr(model_runner, "_hy41_prefill_warmed", False):
+        return False
+    setattr(model_runner, "_hy41_prefill_warmed", True)
+    if not _env_flag("SPARK_HY41_PREFILL_WARMUP", "1"):
+        return False
+    max_toks = int(getattr(model_runner, "max_num_tokens", 0))
+    max_model_len = int(getattr(model_runner, "max_model_len", 0))
+    target_toks = _env_int("SPARK_HY41_PREFILL_WARMUP_TOKENS", 2560)
+    if target_toks <= 0 or max_toks < 512:
+        return False
+
+    import logging
+
+    try:
+        from vllm.logger import init_logger
+
+        logger = init_logger(__name__)
+    except Exception:
+        logger = logging.getLogger(__name__)
+    t_w0 = time.perf_counter()
+    warm_toks = min(target_toks, max_toks)
+    # 1) Short-sequence SP prefill (seq <= 2048 -> 32h/64h swa_sink_mha_prefill_bf16_offset)
+    if warm_toks >= 512:
+        model_runner._dummy_run(
+            num_tokens=min(512, warm_toks),
+            context_len=0,
+            randomize_inputs=True,
+            skip_eplb=True,
+            allow_skip_drafts=True,
+        )
+    # 2) Long-sequence SP prefill (num_tokens=2560 > 2*1024 subchunk, context_len=2560 > 2048
+    #    -> exercises sub=1024 Cutlass W8A8, Quarter-Split IndexPool DeepGEMM/Triton, 32h extend,
+    #    and Direct-Humming W4A4/W4A8 MoE)
+    target_ctx = _env_int("SPARK_HY41_PREFILL_WARMUP_CTX", 2560)
+    eff_ctx = 0
+    if max_model_len > warm_toks + 64 and target_ctx > 0:
+        eff_ctx = min(target_ctx, max_model_len - warm_toks)
+    model_runner._dummy_run(
+        num_tokens=warm_toks,
+        context_len=eff_ctx,
+        randomize_inputs=True,
+        skip_eplb=True,
+        allow_skip_drafts=True,
+    )
+    torch.accelerator.synchronize()
+    logger.info(
+        "HY41 post-KV prefill kernels pre-warmed (M=%d, ctx=%d) in %.2fs.",
+        warm_toks,
+        eff_ctx,
+        time.perf_counter() - t_w0,
+    )
+    return True
 
 
 def run_profile_adaptive_verification_hy41(model_runner: Any) -> bool:
@@ -560,6 +648,7 @@ def run_profile_adaptive_verification_hy41(model_runner: Any) -> bool:
                     live_probe_ms,
                     float(cached_probe_ms or 0.0),
                 )
+            maybe_warmup_prefill_kernels_hy41(model_runner)
             return True
         if is_rank0:
             logger.info(
@@ -588,6 +677,7 @@ def run_profile_adaptive_verification_hy41(model_runner: Any) -> bool:
                 cache_path,
                 time.perf_counter() - t0,
             )
+    maybe_warmup_prefill_kernels_hy41(model_runner)
     return True
 
 

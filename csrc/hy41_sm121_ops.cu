@@ -13990,7 +13990,7 @@ __global__ void __launch_bounds__(256, 2) moe_w4a4_bn128_hy41_kernel(
   constexpr bool IS_W2 = !FUSED_W13_SWIGLU;
 
   __shared__ __align__(16) uint8_t smA[3][64][32];
-  __shared__ __align__(16) uint32_t smSFA[3][64];
+  __shared__ __align__(16) uint32_t smSFA_all[64][K_STEPS];
   __shared__ __align__(16) uint4 smB[3][2][4][32];
   __shared__ __align__(16) uint64_t smSFB[3][2][4][8];
   __shared__ int32_t smTok[64];
@@ -14050,14 +14050,6 @@ __global__ void __launch_bounds__(256, 2) moe_w4a4_bn128_hy41_kernel(
           Bs_exp + static_cast<int64_t>(4 * ko + sg) * (24 * 64) + nbc * 64 + sp * 16,
           true);
     }
-    if (tx >= 192) {
-      const int sr = tx - 192;
-      const int32_t stok = smTok[sr];
-      const int64_t s_row_idx = IS_W2 ? static_cast<int64_t>(m_off + sr) : static_cast<int64_t>(stok);
-      smSFA[stg][sr] = (stok >= 0)
-                           ? *reinterpret_cast<const uint32_t*>(A_sf + s_row_idx * A_SF_COLS + 4 * ko)
-                           : 0u;
-    }
     moe_pf_cp_async_commit();
   };
 
@@ -14069,6 +14061,24 @@ __global__ void __launch_bounds__(256, 2) moe_w4a4_bn128_hy41_kernel(
 #pragma unroll
       for (int c = 0; c < 4; ++c) acc[mi][ni][c] = 0.f;
 
+  // Coalesced 16B cp.async preload of all K_STEPS activation scales once per tile
+  // (folded into stage-0 cp.async commit group: 0 inner-loop synchronous global loads).
+  {
+    constexpr int SFA_VECS_PER_ROW = K_STEPS / 4;
+#pragma unroll
+    for (int idx = tx; idx < 64 * SFA_VECS_PER_ROW; idx += 256) {
+      const int sr = idx / SFA_VECS_PER_ROW;
+      const int sv = idx % SFA_VECS_PER_ROW;
+      const int32_t stok = smTok[sr];
+      const bool s_pred = (stok >= 0);
+      const int64_t s_row_idx =
+          IS_W2 ? static_cast<int64_t>(m_off + sr) : static_cast<int64_t>(s_pred ? stok : 0);
+      moe_pf_cp_async16_zfill(
+          reinterpret_cast<uint8_t*>(&smSFA_all[sr][0]) + sv * 16,
+          A_sf + s_row_idx * A_SF_COLS + sv * 16,
+          s_pred);
+    }
+  }
   issue_stage(0, 0);
   if (K_STEPS > 1) issue_stage(1, 1);
 
@@ -14099,7 +14109,7 @@ __global__ void __launch_bounds__(256, 2) moe_w4a4_bn128_hy41_kernel(
       a_frag[mi][1] = *reinterpret_cast<const uint32_t*>(&smA[cur][r1][tid * 4]);
       a_frag[mi][2] = *reinterpret_cast<const uint32_t*>(&smA[cur][r0][16 + tid * 4]);
       a_frag[mi][3] = *reinterpret_cast<const uint32_t*>(&smA[cur][r1][16 + tid * 4]);
-      sfa_frag[mi] = smSFA[cur][(tid == 1) ? r1 : r0];
+      sfa_frag[mi] = smSFA_all[(tid == 1) ? r1 : r0][ko];
     }
 
     if constexpr (FUSED_W13_SWIGLU) {
@@ -14271,7 +14281,7 @@ __global__ void __launch_bounds__(256, 2) moe_w4a8_mxf8_1x_bn128_hy41_kernel(
   constexpr bool IS_W2 = !FUSED_W13_SWIGLU;
 
   __shared__ __align__(16) uint8_t smA[3][64][64];
-  __shared__ __align__(16) uint16_t smSFA[3][64];
+  __shared__ __align__(16) uint16_t smSFA_all[64][K_OUTER];
   __shared__ __align__(16) uint4 smB[3][2][4][32];
   __shared__ __align__(16) uint64_t smSFB[3][2][4][8];
   __shared__ __align__(16) uint2 smB_fp8[2][4][4][32];
@@ -14318,14 +14328,6 @@ __global__ void __launch_bounds__(256, 2) moe_w4a8_mxf8_1x_bn128_hy41_kernel(
           Bs_exp + static_cast<int64_t>(4 * ko + sg) * (24 * 64) + nbc * 64 + sp * 16,
           true);
     }
-    if (tx >= 192) {
-      const int sr = tx - 192;
-      const int32_t stok = smTok[sr];
-      const int64_t s_row_idx = IS_W2 ? static_cast<int64_t>(m_off + sr) : static_cast<int64_t>(stok);
-      smSFA[stg][sr] = (stok >= 0)
-                           ? *reinterpret_cast<const uint16_t*>(A_sfa32 + s_row_idx * SFA32_COLS + 2 * ko)
-                           : 0x7F7Fu;
-    }
     moe_pf_cp_async_commit();
   };
 
@@ -14337,6 +14339,29 @@ __global__ void __launch_bounds__(256, 2) moe_w4a8_mxf8_1x_bn128_hy41_kernel(
 #pragma unroll
       for (int c = 0; c < 4; ++c) acc[mi][ni][c] = 0.f;
 
+  // Coalesced 16B cp.async preload of all K_OUTER MXFP8 UE8M0 scale pairs once per tile.
+  if constexpr (IS_W2) {
+    // SFA32_COLS == 24 (not 16B-aligned per odd row), while m_off is 64-aligned
+    // (m_off * 24 is 1536B-aligned) and rows [m_off .. m_off + 63] occupy 96 x 16B contiguously.
+    if (tx < 96) {
+      moe_pf_cp_async16_zfill(
+          reinterpret_cast<uint8_t*>(&smSFA_all[0][0]) + tx * 16,
+          A_sfa32 + static_cast<int64_t>(m_off) * 24 + tx * 16,
+          true);
+    }
+  } else {
+    // SFA32_COLS == 48 (3 x 16B per row, 16B-aligned for every row).
+    if (tx < 192) {
+      const int sr = tx / 3;
+      const int sv = tx % 3;
+      const int32_t stok = smTok[sr];
+      const bool s_pred = (stok >= 0);
+      moe_pf_cp_async16_zfill(
+          reinterpret_cast<uint8_t*>(&smSFA_all[sr][0]) + sv * 16,
+          A_sfa32 + static_cast<int64_t>(s_pred ? stok : 0) * 48 + sv * 16,
+          s_pred);
+    }
+  }
   issue_stage(0, 0);
   if (K_OUTER > 1) issue_stage(1, 1);
 
@@ -14417,7 +14442,7 @@ __global__ void __launch_bounds__(256, 2) moe_w4a8_mxf8_1x_bn128_hy41_kernel(
         a_frag[mi][1] = *reinterpret_cast<const uint32_t*>(&smA[cur][r1][a_off + tid * 4]);
         a_frag[mi][2] = *reinterpret_cast<const uint32_t*>(&smA[cur][r0][a_off + 16 + tid * 4]);
         a_frag[mi][3] = *reinterpret_cast<const uint32_t*>(&smA[cur][r1][a_off + 16 + tid * 4]);
-        const uint16_t sfa2 = smSFA[cur][(tid & 1) ? r1 : r0];
+        const uint16_t sfa2 = smSFA_all[(tid & 1) ? r1 : r0][ko];
         const uint32_t sb8 = (ks == 0) ? (sfa2 & 0xFFu) : (sfa2 >> 8);
         sfa_frag[mi] = sb8 * 0x01010101u;
       }
