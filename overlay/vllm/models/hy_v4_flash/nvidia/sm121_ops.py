@@ -2,8 +2,9 @@
 """Runtime dispatchers for zero-spill AOT SM121 native CUDA kernels (`hy41_sm121_ops.so`).
 
 Every custom path is opt-in via `SPARK_HY41_SM121_*` environment flags so
-`PROFILE=lossless` can freeze an untouched 0-ULP stock reference while
-`PROFILE=fast` (or selective flags) activates SM121 Tensor-Core / RoCE fusions.
+`PROFILE=reference` can freeze an untouched 0-ULP raw BF16 reference while
+`PROFILE=lossless` and `PROFILE=fast` run `fp8_per_channel` ON by default
+with `KL=0` speculative decoding and SM121 Tensor-Core / RoCE fusions.
 """
 
 from __future__ import annotations

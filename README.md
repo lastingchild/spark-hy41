@@ -7,9 +7,9 @@ Modeled after `spark-ernie55`, built on top of the public ARM64 `vllm/vllm-opena
 ## Architecture & Pre-Wired GB10 SM121 Tunings
 
 - **Base Model**: `HYV4FlashForConditionalGeneration` — `42` layers (`1` Dense + `41` LatentMoE `E=512, top-16, H=3072, K_lat=1536, I_moe=1536`, `swiglu_limit=10.0`), `4`-stream **iHC** (`comb = I_4`), `30` SWA MLA (`64h, win=512`) + `12` Sparse MLA (`32h, top-2048`) + `12` `IndexPool` (`ratio=4, 16h x 128d`), `4` `FlashEngram` tables (`0-based L1,11,21,31`, `60.24 GiB` FP8 -> `30.12 GiB/rank`), `27`-layer SigLIP2 ViT (`0.43B`), and `5`-layer `DFly2.1` block drafter (`block_size=8, k=7`, KV + Index Share on `L25,29,33,37,41`).
-- **Two Serving Profiles (`scripts/tp2.sh`)**:
-  - `PROFILE=lossless` (default): `W4A16_NVFP4` Marlin FP4xBF16 MoE (`KL = 0.0179`, `2.36x` lower KL than W4A4), FP32 router GEMM, and on-load PTPC FP8 `DFly2.1` (`0-ULP` target distribution).
-  - `PROFILE=fast`: `W4A4` NVFP4 MoE (`289 TFLOP/s` prefill), `SPARK_HY41_BF16_ROUTER_GEMM=1` (cuBLAS BF16->FP32 Tensor Core router, eliminating the `146 ms @ 16K` SM121 SIMT SGEMM cliff), and on-load PTPC FP8 `DFly2.1`.
+- **Serving Profiles (`scripts/tp2.sh`, `fp8_per_channel` unconditionally ON for serving — matching Tencent's official `Hy4.1-flash-INT4` / `FP8` API spec with Routed MoE in `NVFP4`)**:
+  - `PROFILE=fast` (default) / `PROFILE=lossless`: `fp8_per_channel` (`334` Target + `35` `DFly2.1` PTPC FP8 linears via zero-hole `256 MiB` unified slabs: `W8A16` decode + `0`-byte `W8A8` `M >= 129` prefill), `W4A16` `HummingIndexedExperts` MoE, `BF16 -> FP32` Tensor-Core router, and `KL = 0.000000` speculative decoding (`1x`-weight `B=1..64` `DFly2.1` Sparse Top-8 probabilistic draft + `64 B/row` TP-local `0-KLD` sparse residual verifier + `AdaptiveVerification` + `1`-Split `Y-Tree` + `CopyDrafter(31)`). `PROFILE=lossless` strictly pins unquantized `BF16 -> FP32` target `lm_head` (`SPARK_HY41_TARGET_LM_HEAD_FP8=0`).
+  - `PROFILE=reference`: Raw unquantized-BF16 checkpoint baseline (`W4A16_NVFP4` Marlin MoE, `BF16` dense linears, `FP32` router; audit-only).
 - **SparkNet v0.9.4 + GB10 CPU Core Isolation**: One-shot DirectMesh RoCE (`<=2 MiB`, `SPARKNET_MULTI_CTA=0`) + 1-hop commutative PyNCCL RDMA (`>2 MiB` prefill) with dedicated GB10 Cortex-X925 pinning (`CPU 19` `sparknet-proxy`, `CPU 18` `VLLM::Worker_TP*`, `CPU 9` `sparknet-mesh`, `CPUs 5..8` `worker_aux`, `CPU 17` `EngineCore`).
 - **GB10 UMA Protections**: Host-heap `malloc_trim(0)` + `c10::mi_collect` reclaim, `SPARK_HY41_PF_DISCARD_L2=1` (`24 MiB` `discard.global.L2` dead-scratch clamp), fixed-128 padded `prompt_logprob` chunking (`~62 MiB`), and dual-phase `memguard`.
 - **Lossless GLP v1-v4 Co-Serving**: Zero-spill `H=3072` (`threads=384, vec=8, chunks=1, span=8`) TileLang `iHC` projection + `HYV4FlashModelState` (`DeepseekV41ModelState` subclass preserving `lookback_token_ids` and SWA replay) + MLA KV / `IndexPoolCache` block-hash isolation.
@@ -18,8 +18,8 @@ Modeled after `spark-ernie55`, built on top of the public ARM64 `vllm/vllm-opena
 
 ```bash
 cp .env.local.example .env.local   # fill in HEAD, WORKER, MASTER, MODEL
-./scripts/build.sh spark-f124 --sync-to spark-ab5b
-PROFILE=lossless ./scripts/tp2.sh up
+WORKER_SYNC_IP=192.168.200.6 ./scripts/build.sh spark-f124 --sync-to spark-ab5b
+./scripts/tp2.sh up                # defaults to PROFILE=fast (fp8_per_channel ON); or PROFILE=lossless
 ./scripts/tp2.sh status
 ```
 

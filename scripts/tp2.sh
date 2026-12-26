@@ -3,12 +3,16 @@
 #   scripts/tp2.sh up [image] [extra serve args...]
 #   scripts/tp2.sh down | logs [head|worker] | status | guard [steady|stop]
 #
-# Profiles:
-#   PROFILE=fast (default) : Winning SM121 ceiling stack: W4A16 Humming MoE + 334x Target / 35x DFly PTPC FP8 W8A16 Humming linears
-#                            (preserving target lm_head BF16->FP32 head_dtype), BF16->FP32 Tensor Core router,
-#                            AdaptiveVerification + 1-Split Y-Tree + TP-Local Greedy + CopyDrafter(31)
-#   PROFILE=lossless       : Pure reference W4A16_NVFP4 MoE (Marlin FP4xBF16, BF16 target linears, FP32 router)
-#   PROFILE=w4a4           : Experimental W4A4 NVFP4 MoE
+# Profiles (fp8_per_channel is ON by default across all serving profiles):
+#   PROFILE=fast (default) : Production SM121 ceiling stack: fp8_per_channel (334x Target + 35x DFly PTPC FP8) +
+#                            W4A16 Humming MoE + BF16->FP32 Tensor Core router + KL=0 speculative decoding
+#                            (1x-weight Sparse Top-8 draft + 64 B/row TP-local 0-KLD verify + AV + 1-Split Y-Tree + CopyDrafter(31);
+#                             allows opt-in/Track-B FP8->FP32 target lm_head via SPARK_HY41_TARGET_LM_HEAD_FP8)
+#   PROFILE=lossless       : Strict KL=0 serving stack: fp8_per_channel (334x Target + 35x DFly PTPC FP8) +
+#                            W4A16 Humming MoE + unquantized BF16->FP32 target lm_head (SPARK_HY41_TARGET_LM_HEAD_FP8=0) +
+#                            KL=0 speculative decoding (Wave 12 Track A / Wave 13 KL=0 level)
+#   PROFILE=reference      : Raw unquantized-BF16 target baseline (Marlin W4A16_NVFP4 MoE, BF16 target linears, FP32 router; audit-only)
+#   PROFILE=w4a4           : Experimental W4A4 NVFP4 MoE (fp8_per_channel ON)
 #
 # Configure cluster nodes via environment variables or a gitignored .env.local file
 # (see .env.local.example).
@@ -41,7 +45,7 @@ _KCFG_HUMMING_DEFAULT='{"linear_backend_per_quant":{"fp8_w8a8":"humming"}}'
 
 PROFILE="${PROFILE:-fast}"
 case "$PROFILE" in
-  lossless)
+  reference)
     _DEF_MOE_MODE="w4a16"
     _DEF_MOE_BACKEND=""
     _DEF_BF16_ROUTER="0"
@@ -64,6 +68,7 @@ case "$PROFILE" in
     _DEF_YTREE="0"
     _DEF_TARGET_LOCAL_GREEDY="0"
     _DEF_TARGET_LOCAL_STOCHASTIC="0"
+    _DEF_TARGET_LM_HEAD_FP8="0"
     _DEF_COPY_DRAFTER="0"
     _DEF_MROPE_NORM="0"
     _DEF_MOE_MUL_SUM="0"
@@ -93,7 +98,7 @@ case "$PROFILE" in
     _DEF_KERNEL_CONFIG=""
     _DEF_QUANT_CONFIG=""
     ;;
-  fast)
+  lossless|fast)
     _DEF_MOE_MODE="w4a16"
     _DEF_MOE_BACKEND="humming"
     _DEF_BF16_ROUTER="1"
@@ -116,6 +121,7 @@ case "$PROFILE" in
     _DEF_YTREE="1"
     _DEF_TARGET_LOCAL_GREEDY="1"
     _DEF_TARGET_LOCAL_STOCHASTIC="1"
+    _DEF_TARGET_LM_HEAD_FP8="0"
     _DEF_COPY_DRAFTER="1"
     _DEF_MROPE_NORM="1"
     _DEF_MOE_MUL_SUM="1"
@@ -168,6 +174,7 @@ case "$PROFILE" in
     _DEF_YTREE="1"
     _DEF_TARGET_LOCAL_GREEDY="1"
     _DEF_TARGET_LOCAL_STOCHASTIC="1"
+    _DEF_TARGET_LM_HEAD_FP8="0"
     _DEF_COPY_DRAFTER="1"
     _DEF_MROPE_NORM="1"
     _DEF_MOE_MUL_SUM="1"
@@ -198,7 +205,7 @@ case "$PROFILE" in
     _DEF_QUANT_CONFIG="$_QCFG_PTPC_DEFAULT"
     ;;
   *)
-    echo "Unknown PROFILE='$PROFILE' (expected fast, lossless, or w4a4)" >&2
+    echo "Unknown PROFILE='$PROFILE' (expected fast, lossless, reference, or w4a4)" >&2
     exit 2
     ;;
 esac
@@ -287,7 +294,12 @@ SPARK_HY41_YTREE_MIN_ALT_UTILITY_T1="${SPARK_HY41_YTREE_MIN_ALT_UTILITY_T1:-0.10
 SPARK_HY41_YTREE_TEMP_BETA="${SPARK_HY41_YTREE_TEMP_BETA:-$_DEF_YTREE_TEMP_BETA}"
 SPARK_HY41_TARGET_LOCAL_GREEDY="${SPARK_HY41_TARGET_LOCAL_GREEDY:-$_DEF_TARGET_LOCAL_GREEDY}"
 SPARK_HY41_TARGET_LOCAL_STOCHASTIC="${SPARK_HY41_TARGET_LOCAL_STOCHASTIC:-$_DEF_TARGET_LOCAL_STOCHASTIC}"
-SPARK_HY41_TARGET_LM_HEAD_FP8="${SPARK_HY41_TARGET_LM_HEAD_FP8:-0}"
+if [ "$PROFILE" = "lossless" ] || [ "$PROFILE" = "reference" ]; then
+  # PROFILE=lossless strictly guarantees unquantized BF16->FP32 target lm_head (KL=0 wrt fp8_per_channel target)
+  SPARK_HY41_TARGET_LM_HEAD_FP8="${SPARK_HY41_TARGET_LM_HEAD_FP8:-0}"
+else
+  SPARK_HY41_TARGET_LM_HEAD_FP8="${SPARK_HY41_TARGET_LM_HEAD_FP8:-$_DEF_TARGET_LM_HEAD_FP8}"
+fi
 SPARK_HY41_TARGET_LM_HEAD_W8A16_MAX_M="${SPARK_HY41_TARGET_LM_HEAD_W8A16_MAX_M:-128}"
 SPARK_HY41_COPY_DRAFTER="${SPARK_HY41_COPY_DRAFTER:-$_DEF_COPY_DRAFTER}"
 SPARK_HY41_COPY_MIN_MATCH="${SPARK_HY41_COPY_MIN_MATCH:-16}"
@@ -798,5 +810,5 @@ case "${1:-}" in
     echo "health $(probe_health_code || true)"
     ;;
   *)
-    sed -n '2,9p' "$0"; exit 2 ;;
+    sed -n '2,16p' "$0"; exit 2 ;;
 esac
