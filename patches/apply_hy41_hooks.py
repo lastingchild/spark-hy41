@@ -902,9 +902,24 @@ def patch_dfly(vllm_root: Path) -> None:
         "            raise RuntimeError(\n"
         '                "DFly requires the target LM head before computing logits"\n'
         "            )\n"
+        "        if (\n"
+        "            getattr(self.lm_head, '_hy41_unified_ptpc', False)\n"
+        "            and self.logits_processor.soft_cap is None\n"
+        "            and getattr(self.lm_head, 'bias', None) is None\n"
+        "        ):\n"
+        "            from vllm.models.hy_v4_flash.nvidia.sm121_ops import (\n"
+        "                try_linear_w8a16_ptpc_bf16,\n"
+        "            )\n"
+        "            fast_bf16 = try_linear_w8a16_ptpc_bf16(\n"
+        "                hidden_states,\n"
+        "                getattr(self.lm_head, '_hy41_w_row', None),\n"
+        "                getattr(self.lm_head, '_hy41_ws_row', None),\n"
+        "            )\n"
+        "            if fast_bf16 is not None:\n"
+        "                return fast_bf16\n"
         "        out = self.logits_processor(self.lm_head, hidden_states, skip_gather=True)\n"
         "        assert out is not None\n"
-        "        return out\n\n"
+        "        return out if out.dtype == torch.bfloat16 else out.to(torch.bfloat16)\n\n"
         "    def compute_lc_low_local(\n"
         "        self,\n"
         "        hidden: torch.Tensor,\n"
@@ -4709,6 +4724,14 @@ def patch_ytree_and_copy_drafter(vllm_root: Path) -> None:
         "            _spec_m = getattr(getattr(self, 'speculator', None), 'draft_model', None) or getattr(getattr(self, 'speculator', None), 'model', None)\n"
         "            if isinstance(_spec_m, torch.nn.Module):\n"
         "                compact_hy41_prefill_weights(_spec_m)",
+    )
+    _patch_once(
+        p_mr,
+        "compact_hy41_prefill_weights(self.speculator.model)",
+        "                    self.speculator.free_unused_weights(self.model)",
+        "                    self.speculator.free_unused_weights(self.model)\n"
+        "                    if isinstance(getattr(self.speculator, 'model', None), torch.nn.Module):\n"
+        "                        compact_hy41_prefill_weights(self.speculator.model)",
     )
     _patch_once(
         p_mr,

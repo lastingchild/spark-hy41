@@ -1885,6 +1885,10 @@ def maybe_quantize_target_lm_head_fp8(model: torch.nn.Module) -> bool:
         head.quant_method = _Hy41TargetLmHeadPtpcFp8Method(
             getattr(head, "quant_method", None)
         )
+        lp = getattr(lm, "logits_processor", None)
+        if lp is not None and getattr(lp, "head_dtype", None) == torch.float32:
+            # _Hy41TargetLmHeadPtpcFp8Method.apply returns float32 directly from linear_w8a16_ptpc_f32
+            lp.head_dtype = None
     logging.getLogger(__name__).info(
         "HY41 Track B target lm_head quantized to per-channel FP8 -> FP32 PTPC "
         "([%d, %d], -%.1f MiB/rank BF16 weight freed prior to slab compaction).",
