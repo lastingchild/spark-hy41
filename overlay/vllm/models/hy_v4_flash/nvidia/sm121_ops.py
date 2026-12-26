@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Runtime dispatchers for zero-spill AOT SM121 native CUDA kernels (`hy41_sm121_ops.so`).
 
-Every custom path is opt-in via `SPARK_HY41_SM121_*` environment flags so
-`PROFILE=reference` can freeze an untouched 0-ULP raw BF16 reference while
-`PROFILE=lossless` and `PROFILE=fast` run `fp8_per_channel` ON by default
-with `KL=0` speculative decoding and SM121 Tensor-Core / RoCE fusions.
+Every custom path is opt-in via `SPARK_HY41_SM121_*` environment flags.
+Both serving profiles (`PROFILE=reference` and default `PROFILE=fast`) run
+`fp8_per_channel` ON + `W4A16` MoE + `KL=0` speculative decoding (`reference`
+strictly pins `BF16 -> FP32` target `lm_head`; `fast` allows validated FP8
+target `lm_head` epilogue).
 """
 
 from __future__ import annotations

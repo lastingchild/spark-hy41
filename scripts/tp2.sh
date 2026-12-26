@@ -3,16 +3,12 @@
 #   scripts/tp2.sh up [image] [extra serve args...]
 #   scripts/tp2.sh down | logs [head|worker] | status | guard [steady|stop]
 #
-# Profiles (fp8_per_channel is ON by default across all serving profiles):
-#   PROFILE=fast (default) : Production SM121 ceiling stack: fp8_per_channel (334x Target + 35x DFly PTPC FP8) +
-#                            W4A16 Humming MoE + BF16->FP32 Tensor Core router + KL=0 speculative decoding
-#                            (1x-weight Sparse Top-8 draft + 64 B/row TP-local 0-KLD verify + AV + 1-Split Y-Tree + CopyDrafter(31);
-#                             allows opt-in/Track-B FP8->FP32 target lm_head via SPARK_HY41_TARGET_LM_HEAD_FP8)
-#   PROFILE=lossless       : Strict KL=0 serving stack: fp8_per_channel (334x Target + 35x DFly PTPC FP8) +
-#                            W4A16 Humming MoE + unquantized BF16->FP32 target lm_head (SPARK_HY41_TARGET_LM_HEAD_FP8=0) +
-#                            KL=0 speculative decoding (Wave 12 Track A / Wave 13 KL=0 level)
-#   PROFILE=reference      : Raw unquantized-BF16 target baseline (Marlin W4A16_NVFP4 MoE, BF16 target linears, FP32 router; audit-only)
-#   PROFILE=w4a4           : Experimental W4A4 NVFP4 MoE (fp8_per_channel ON)
+# Profiles (2 serving profiles; fp8_per_channel is always ON by default):
+#   PROFILE=fast (default) : fp8_per_channel (334x Target + 35x DFly PTPC FP8) + W4A16 Humming MoE +
+#                            KL=0 speculative decoding (allows validated FP8->FP32 target lm_head epilogue)
+#   PROFILE=reference      : Official-spec lossless serving: fp8_per_channel (334x Target + 35x DFly PTPC FP8) +
+#                            W4A16 Humming MoE + BF16->FP32 target lm_head pinned (SPARK_HY41_TARGET_LM_HEAD_FP8=0) +
+#                            KL=0 speculative decoding
 #
 # Configure cluster nodes via environment variables or a gitignored .env.local file
 # (see .env.local.example).
@@ -45,60 +41,7 @@ _KCFG_HUMMING_DEFAULT='{"linear_backend_per_quant":{"fp8_w8a8":"humming"}}'
 
 PROFILE="${PROFILE:-fast}"
 case "$PROFILE" in
-  reference)
-    _DEF_MOE_MODE="w4a16"
-    _DEF_MOE_BACKEND=""
-    _DEF_BF16_ROUTER="0"
-    _DEF_DFLY_FP8="1"
-    _DEF_DFLY_TOPK_PROB="0"
-    _DEF_DFLY_TEMP_SCALE="1.0"
-    _DEF_DFLY_FUSED_LC="0"
-    _DEF_DFLY_SURVIVAL_GATE="0"
-    _DEF_DFLY_L2_PERSIST="0"
-    _DEF_ENGRAM_FP8="0"
-    _DEF_MLA_EXTEND="0"
-    _DEF_ONESHOT_NORM="0"
-    _DEF_ONESHOT_IHC_FUSED="0"
-    _DEF_ROUTER_TOPK="0"
-    _DEF_FUSED_ROUTER="0"
-    _DEF_GATE_MUL="0"
-    _DEF_ENGRAM="0"
-    _DEF_ENGRAM_PREFETCH="0"
-    _DEF_MLA_BMM_FP8="0"
-    _DEF_YTREE="0"
-    _DEF_TARGET_LOCAL_GREEDY="0"
-    _DEF_TARGET_LOCAL_STOCHASTIC="0"
-    _DEF_TARGET_LM_HEAD_FP8="0"
-    _DEF_COPY_DRAFTER="0"
-    _DEF_MROPE_NORM="0"
-    _DEF_MOE_MUL_SUM="0"
-    _DEF_SWA_MHA_PREFILL="0"
-    _DEF_SPARSE_MHA_PREFILL="0"
-    _DEF_UNIFIED_PTPC_FP8="0"
-    _DEF_PTPC_DECODE_PAIR="0"
-    _DEF_PTPC_GATED_O_PROJ="0"
-    _DEF_ENGRAM_CARRY="0"
-    _DEF_PACK_SWA_STATE="0"
-    _DEF_COMPACT_DFLY="0"
-    _DEF_PREFILL_DENSE_W8A8="0"
-    _DEF_PREFILL_SP="0"
-    _DEF_SWA_SP_FULL_HEADS="0"
-    _DEF_MOE_SP_LOCAL_LATENT="0"
-    _DEF_ASYNC_DIRECT_MESH_RS="0"
-    _DEF_ENGRAM_SP_ALL2ALL="0"
-    _DEF_SP_FINAL_TAIL_GATHER="0"
-    _DEF_PREFILL_PACKED_FP4_MOE="0"
-    _DEF_FINE_DECODE_GRAPHS="0"
-    _DEF_AV_MIN_SURVIVAL="0.0"
-    _DEF_AV_VERIFY_COST_SCALE="1.0"
-    _DEF_AV_TEMP_BETA="0.0"
-    _DEF_AV_RESPECT_CG_CAP="0"
-    _DEF_YTREE_TEMP_BETA="0.0"
-    _DEF_SPEC_CONFIG='{"method":"dfly","num_speculative_tokens":7}'
-    _DEF_KERNEL_CONFIG=""
-    _DEF_QUANT_CONFIG=""
-    ;;
-  lossless|fast)
+  reference|fast)
     _DEF_MOE_MODE="w4a16"
     _DEF_MOE_BACKEND="humming"
     _DEF_BF16_ROUTER="1"
@@ -121,60 +64,11 @@ case "$PROFILE" in
     _DEF_YTREE="1"
     _DEF_TARGET_LOCAL_GREEDY="1"
     _DEF_TARGET_LOCAL_STOCHASTIC="1"
-    _DEF_TARGET_LM_HEAD_FP8="0"
-    _DEF_COPY_DRAFTER="1"
-    _DEF_MROPE_NORM="1"
-    _DEF_MOE_MUL_SUM="1"
-    _DEF_SWA_MHA_PREFILL="1"
-    _DEF_SPARSE_MHA_PREFILL="1"
-    _DEF_UNIFIED_PTPC_FP8="1"
-    _DEF_PTPC_DECODE_PAIR="1"
-    _DEF_PTPC_GATED_O_PROJ="0"
-    _DEF_ENGRAM_CARRY="1"
-    _DEF_PACK_SWA_STATE="1"
-    _DEF_COMPACT_DFLY="1"
-    _DEF_PREFILL_DENSE_W8A8="1"
-    _DEF_PREFILL_SP="1"
-    _DEF_SWA_SP_FULL_HEADS="1"
-    _DEF_MOE_SP_LOCAL_LATENT="1"
-    _DEF_ASYNC_DIRECT_MESH_RS="1"
-    _DEF_ENGRAM_SP_ALL2ALL="1"
-    _DEF_SP_FINAL_TAIL_GATHER="1"
-    _DEF_PREFILL_PACKED_FP4_MOE="0"
-    _DEF_FINE_DECODE_GRAPHS="0"
-    _DEF_AV_MIN_SURVIVAL="0.08"
-    _DEF_AV_VERIFY_COST_SCALE="2.6"
-    _DEF_AV_TEMP_BETA="0.0"
-    _DEF_AV_RESPECT_CG_CAP="1"
-    _DEF_YTREE_TEMP_BETA="0.12"
-    _DEF_SPEC_CONFIG='{"method":"dfly","num_speculative_tokens":7,"enable_adaptive_verification":true}'
-    _DEF_KERNEL_CONFIG="$_KCFG_HUMMING_DEFAULT"
-    _DEF_QUANT_CONFIG="$_QCFG_PTPC_DEFAULT"
-    ;;
-  w4a4)
-    _DEF_MOE_MODE="w4a4"
-    _DEF_MOE_BACKEND=""
-    _DEF_BF16_ROUTER="1"
-    _DEF_DFLY_FP8="1"
-    _DEF_DFLY_TOPK_PROB="8"
-    _DEF_DFLY_TEMP_SCALE="0.75"
-    _DEF_DFLY_FUSED_LC="1"
-    _DEF_DFLY_SURVIVAL_GATE="1"
-    _DEF_DFLY_L2_PERSIST="0"
-    _DEF_ENGRAM_FP8="1"
-    _DEF_MLA_EXTEND="2"
-    _DEF_ONESHOT_NORM="1"
-    _DEF_ONESHOT_IHC_FUSED="1"
-    _DEF_ROUTER_TOPK="1"
-    _DEF_FUSED_ROUTER="1"
-    _DEF_GATE_MUL="1"
-    _DEF_ENGRAM="1"
-    _DEF_ENGRAM_PREFETCH="1"
-    _DEF_MLA_BMM_FP8="1"
-    _DEF_YTREE="1"
-    _DEF_TARGET_LOCAL_GREEDY="1"
-    _DEF_TARGET_LOCAL_STOCHASTIC="1"
-    _DEF_TARGET_LM_HEAD_FP8="0"
+    if [ "$PROFILE" = "reference" ]; then
+      _DEF_TARGET_LM_HEAD_FP8="0"
+    else
+      _DEF_TARGET_LM_HEAD_FP8="0"
+    fi
     _DEF_COPY_DRAFTER="1"
     _DEF_MROPE_NORM="1"
     _DEF_MOE_MUL_SUM="1"
@@ -205,7 +99,7 @@ case "$PROFILE" in
     _DEF_QUANT_CONFIG="$_QCFG_PTPC_DEFAULT"
     ;;
   *)
-    echo "Unknown PROFILE='$PROFILE' (expected fast, lossless, reference, or w4a4)" >&2
+    echo "Unknown PROFILE='$PROFILE' (expected fast or reference)" >&2
     exit 2
     ;;
 esac
@@ -294,9 +188,9 @@ SPARK_HY41_YTREE_MIN_ALT_UTILITY_T1="${SPARK_HY41_YTREE_MIN_ALT_UTILITY_T1:-0.10
 SPARK_HY41_YTREE_TEMP_BETA="${SPARK_HY41_YTREE_TEMP_BETA:-$_DEF_YTREE_TEMP_BETA}"
 SPARK_HY41_TARGET_LOCAL_GREEDY="${SPARK_HY41_TARGET_LOCAL_GREEDY:-$_DEF_TARGET_LOCAL_GREEDY}"
 SPARK_HY41_TARGET_LOCAL_STOCHASTIC="${SPARK_HY41_TARGET_LOCAL_STOCHASTIC:-$_DEF_TARGET_LOCAL_STOCHASTIC}"
-if [ "$PROFILE" = "lossless" ] || [ "$PROFILE" = "reference" ]; then
-  # PROFILE=lossless strictly guarantees unquantized BF16->FP32 target lm_head (KL=0 wrt fp8_per_channel target)
-  SPARK_HY41_TARGET_LM_HEAD_FP8="${SPARK_HY41_TARGET_LM_HEAD_FP8:-0}"
+if [ "$PROFILE" = "reference" ]; then
+  # PROFILE=reference strictly pins BF16->FP32 target lm_head (official-spec lossless serving)
+  SPARK_HY41_TARGET_LM_HEAD_FP8="0"
 else
   SPARK_HY41_TARGET_LM_HEAD_FP8="${SPARK_HY41_TARGET_LM_HEAD_FP8:-$_DEF_TARGET_LM_HEAD_FP8}"
 fi
@@ -810,5 +704,5 @@ case "${1:-}" in
     echo "health $(probe_health_code || true)"
     ;;
   *)
-    sed -n '2,16p' "$0"; exit 2 ;;
+    sed -n '2,12p' "$0"; exit 2 ;;
 esac
