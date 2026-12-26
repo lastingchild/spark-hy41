@@ -3449,6 +3449,24 @@ __global__ void __launch_bounds__(128, 2) mla_uv_w8a16_bm64_kernel(
     }
   }
 }
+
+__device__ __forceinline__ float load_ue8m0_block_scale(
+    const int32_t* __restrict__ scale_inv_ptr,
+    int64_t scale_stride_n,
+    int64_t scale_stride_k,
+    int n_idx,
+    int N,
+    int kb) {
+  if (n_idx >= N) {
+    return 0.0f;
+  }
+  const int32_t packed =
+      scale_inv_ptr[static_cast<int64_t>(n_idx) * scale_stride_n +
+                    static_cast<int64_t>(kb >> 2) * scale_stride_k];
+  const uint32_t eb = (static_cast<uint32_t>(packed) >> ((kb & 3) * 8)) & 0xffu;
+  return __uint_as_float(eb << 23);
+}
+
 __global__ void __launch_bounds__(128, 4) linear_w8a16_ue8m0_bm16_kernel(
     const __nv_bfloat16* __restrict__ x_ptr,     // [M, K]
     const uint8_t* __restrict__ w_fp8_ptr,       // [N, K] contiguous
@@ -11272,8 +11290,7 @@ __global__ void __launch_bounds__(128, 3) router_gemm_topk16_512_bm16_kernel(
           w_ptr + static_cast<int64_t>(n_cta + br) * 3072 + k0 + bc * 8,
           16);
     }
-    asm volatile("cp.async.commit_group;
-" ::: "memory");
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
   };
 
   float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
@@ -11290,14 +11307,11 @@ __global__ void __launch_bounds__(128, 3) router_gemm_topk16_512_bm16_kernel(
   for (int kt = 0; kt < 48; ++kt) {
     const int cur = kt & 3;
     if (kt + 2 < 48) {
-      asm volatile("cp.async.wait_group 2;
-" ::: "memory");
+      asm volatile("cp.async.wait_group 2;\n" ::: "memory");
     } else if (kt + 1 < 48) {
-      asm volatile("cp.async.wait_group 1;
-" ::: "memory");
+      asm volatile("cp.async.wait_group 1;\n" ::: "memory");
     } else {
-      asm volatile("cp.async.wait_group 0;
-" ::: "memory");
+      asm volatile("cp.async.wait_group 0;\n" ::: "memory");
     }
     __syncthreads();
     if (kt + 3 < 48) {
@@ -11414,8 +11428,7 @@ __global__ void __launch_bounds__(128, 2) router_gemm_topk16_512_bm64_kernel(
           w_ptr + static_cast<int64_t>(n_cta + br) * 3072 + k0 + bc * 8,
           16);
     }
-    asm volatile("cp.async.commit_group;
-" ::: "memory");
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
   };
 
   float d0_0 = 0.0f, d0_1 = 0.0f, d0_2 = 0.0f, d0_3 = 0.0f;
@@ -11435,11 +11448,9 @@ __global__ void __launch_bounds__(128, 2) router_gemm_topk16_512_bm64_kernel(
   for (int kt = 0; kt < 48; ++kt) {
     const int cur = kt % 3;
     if (kt + 1 < 48) {
-      asm volatile("cp.async.wait_group 1;
-" ::: "memory");
+      asm volatile("cp.async.wait_group 1;\n" ::: "memory");
     } else {
-      asm volatile("cp.async.wait_group 0;
-" ::: "memory");
+      asm volatile("cp.async.wait_group 0;\n" ::: "memory");
     }
     __syncthreads();
     if (kt + 2 < 48) {
@@ -12227,8 +12238,8 @@ void set_stream_l2_persisting_hy41(int64_t base_ptr, int64_t num_bytes) {
   attr.accessPolicyWindow.base_ptr = reinterpret_cast<void*>(static_cast<uintptr_t>(base_ptr));
   attr.accessPolicyWindow.num_bytes = win_bytes;
   attr.accessPolicyWindow.hitRatio = 1.0f;
-  attr.accessPolicyWindow.hitProp = cudaAccessPolicyPersisting;
-  attr.accessPolicyWindow.missProp = cudaAccessPolicyStreaming;
+  attr.accessPolicyWindow.hitProp = cudaAccessPropertyPersisting;
+  attr.accessPolicyWindow.missProp = cudaAccessPropertyStreaming;
   (void)cudaStreamSetAttribute(stream, cudaStreamAttributeAccessPolicyWindow, &attr);
   (void)cudaGetLastError();
 }
