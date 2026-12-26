@@ -8320,8 +8320,10 @@ __global__ void __launch_bounds__(512, 1) moe_win_scan_tiles_hy41_kernel(
     int32_t* __restrict__ tile_expert_ptr,
     int32_t* __restrict__ tile_moff_ptr,
     int32_t* __restrict__ meta_out_ptr,
-    int32_t bm_shift) {
+    int32_t bm_shift,
+    int32_t meta_len) {
   __shared__ int32_t smWarpTiles[16];
+  __shared__ int32_t smWarpActive[16];
 
   const int tx = static_cast<int>(threadIdx.x);  // 0..511 (1 thread/expert)
   const int warp_id = tx >> 5;
@@ -8329,6 +8331,7 @@ __global__ void __launch_bounds__(512, 1) moe_win_scan_tiles_hy41_kernel(
   const int32_t bm = 1 << bm_shift;
   const int32_t cnt = counts_ptr[tx];
   const int32_t tiles_e = (cnt > 0) ? ((cnt + bm - 1) >> bm_shift) : 0;
+  const uint32_t act_mask = __ballot_sync(0xffffffffu, cnt > 0);
 
   int32_t scan_t = tiles_e;
 #pragma unroll
@@ -8340,20 +8343,27 @@ __global__ void __launch_bounds__(512, 1) moe_win_scan_tiles_hy41_kernel(
   }
   if (lane == 31) {
     smWarpTiles[warp_id] = scan_t;
+    smWarpActive[warp_id] = __popc(act_mask);
   }
   __syncthreads();
 
   if (warp_id == 0) {
     int32_t wt = (lane < 16) ? smWarpTiles[lane] : 0;
+    int32_t wa = (lane < 16) ? smWarpActive[lane] : 0;
 #pragma unroll
     for (int off = 1; off < 16; off <<= 1) {
       const int32_t n = __shfl_up_sync(0xffffffffu, wt, off);
+      const int32_t na = __shfl_up_sync(0xffffffffu, wa, off);
       if (lane >= off) {
         wt += n;
+        wa += na;
       }
     }
     if (lane < 16) {
       smWarpTiles[lane] = wt - smWarpTiles[lane];
+    }
+    if (lane == 15 && meta_len >= 3) {
+      meta_out_ptr[2] = wa;
     }
   }
   __syncthreads();
@@ -8471,7 +8481,8 @@ void build_moe_window_tiles_hy41(
       tile_expert.data_ptr<int32_t>(),
       tile_m_offset.data_ptr<int32_t>(),
       meta_out.data_ptr<int32_t>(),
-      bm_shift);
+      bm_shift,
+      static_cast<int32_t>(meta_out.numel()));
 
   const unsigned int pad_blocks = static_cast<unsigned int>((max_padded + 255) >> 8);
   moe_win_clear_pad_hy41_kernel<<<pad_blocks, 256, 0, stream>>>(

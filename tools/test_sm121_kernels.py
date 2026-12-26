@@ -1314,7 +1314,7 @@ def test_wave9b_sp_and_packed_fp4_moe_ops(device: torch.device) -> None:
     torch.ops.hy41_sm121.swa_sink_mha_prefill_bf16_offset(
         q_full[:half_q],
         q_kv[:half_q],
-        q_kpe,
+        q_kpe[:half_q],
         p_kv,
         p_kpe,
         q_start_t,
@@ -1332,7 +1332,7 @@ def test_wave9b_sp_and_packed_fp4_moe_ops(device: torch.device) -> None:
     torch.ops.hy41_sm121.swa_sink_mha_prefill_bf16_offset(
         q_full[half_q:],
         q_kv[kv_off_r1:],
-        q_kpe,
+        q_kpe[kv_off_r1:],
         p_kv,
         p_kpe,
         q_start_t,
