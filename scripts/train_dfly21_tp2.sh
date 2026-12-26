@@ -26,28 +26,40 @@ MODEL="${MODEL:-$HOME/models/Xylolabs-Hy4.1-flash-NVFP4}"
 CACHE_DIR="${CACHE_DIR:-$HOME/.cache/spark-hy41-jit}"
 RUN_DIR="${DFLY21_RUN_DIR:-$HOME/runs/dfly21-cpt}"
 PROMPTS_JSONL="${DFLY21_PROMPTS_JSONL:-$RUN_DIR/prompts_8k_35_25_20_20.jsonl}"
-ROLLOUT_JSONL="${DFLY21_ROLLOUT_JSONL:-$RUN_DIR/rollouts_t09_highthink.jsonl}"
+if [ -z "${DFLY21_ROLLOUT_JSONL:-}" ] && [ -s "$RUN_DIR/train_combined_2400.jsonl" ]; then
+  ROLLOUT_JSONL="$RUN_DIR/train_combined_2400.jsonl"
+else
+  ROLLOUT_JSONL="${DFLY21_ROLLOUT_JSONL:-$RUN_DIR/rollouts_t09_highthink.jsonl}"
+fi
+VAL_ROLLOUT_JSONL="${DFLY21_VAL_ROLLOUT_JSONL:-$RUN_DIR/val80_rollouts.jsonl}"
 SIDECAR_OUT="${DFLY_OVERRIDE_PATH:-$RUN_DIR/dfly21_override.safetensors}"
 TRAIN_CONTAINER="${TRAIN_CONTAINER_NAME:-hy41-dfly21-cpt}"
 SERVE_CONTAINER="${CONTAINER_NAME:-hy41-tp2}"
 
-# Default AngelSpec + pierrelouisdelx validated hyperparameters
+# Serving-aligned warm-start CPT hyperparameters (`serving-greedy` Pure Top-1024 Forward KL + holdout gate)
 STAGE="${DFLY21_STAGE:-2}"                       # 1 = fast heads (mtp_fusion+logit_correction+confidence_head), 2 = full 5L+heads 0.85B CPT
-OPTIMIZER="${DFLY21_OPTIMIZER:-muon}"            # HeadwiseMuonAdamW (head-wise q_b_proj/kv_b_proj/linear_gate Newton-Schulz)
-LR="${DFLY21_LR:-1.0e-5}"                        # warm-start safe base LR
-MIN_LR="${DFLY21_MIN_LR:-1.0e-6}"
-EPOCHS="${DFLY21_EPOCHS:-2}"
-MAX_STEPS="${DFLY21_MAX_STEPS:-0}"               # 0 = full epochs
+OBJECTIVE="${DFLY21_OBJECTIVE:-serving-greedy}"  # serving-greedy = marginal-exact Top-K Forward KL (T_kl=1.0, rev_kl=0.0) + P_0.9(argmax) D-PACE & conf calibration
+OPTIMIZER="${DFLY21_OPTIMIZER:-adamw}"           # scale-aware FP32-master AdamW (trunk 3e-6, heads 2.5x=7.5e-6, conf 10x=3e-5, gate1/2 0.05x)
+LR="${DFLY21_LR:-3.0e-6}"
+MIN_LR="${DFLY21_MIN_LR:-5.0e-7}"
+WARMUP_RATIO="${DFLY21_WARMUP_RATIO:-0.08}"
+EPOCHS="${DFLY21_EPOCHS:-1}"
+MAX_STEPS="${DFLY21_MAX_STEPS:-240}"             # 240 steps (~960 unique rollouts) keeps trunk inside zero-forgetting window
 GRAD_ACCUM="${DFLY21_GRAD_ACCUM:-4}"
 MAX_SEQ_LEN="${DFLY21_MAX_SEQ_LEN:-4608}"
 NUM_ANCHORS="${DFLY21_NUM_ANCHORS:-48}"
 ANCHOR_CHUNK="${DFLY21_ANCHOR_CHUNK:-12}"
 TEMPERATURE="${DFLY21_TEMPERATURE:-0.9}"
-TOPK="${DFLY21_TOPK:-10000}"
+KL_TEMPERATURE="${DFLY21_KL_TEMPERATURE:-1.0}"
+REVERSE_KL_WEIGHT="${DFLY21_REVERSE_KL_WEIGHT:-0.0}"
+TOPK="${DFLY21_TOPK:-1024}"
 LK_ETA="${DFLY21_LK_ETA:-3.0}"
-DPACE_ALPHA="${DFLY21_DPACE_ALPHA:-0.5}"
+DPACE_ALPHA="${DFLY21_DPACE_ALPHA:-0.60}"
 E2E_TV_WEIGHT="${DFLY21_E2E_TV_WEIGHT:-0.5}"
-CONF_WEIGHT="${DFLY21_CONF_WEIGHT:-0.1}"
+CONF_WEIGHT="${DFLY21_CONF_WEIGHT:-0.15}"
+FREEZE_CONFIDENCE_HEAD="${DFLY21_FREEZE_CONFIDENCE_HEAD:-1}" # 1 = keep Stock T=0 confidence_head for PROFILE=fast AdaptiveVerification
+VAL_ANCHORS="${DFLY21_VAL_ANCHORS:-24}"
+EVAL_EVERY="${DFLY21_EVAL_EVERY:-30}"
 NUM_PROMPTS="${DFLY21_NUM_PROMPTS:-8000}"
 MAX_TOKENS="${DFLY21_MAX_TOKENS:-4096}"
 HIGH_THINK_RATIO="${DFLY21_HIGH_THINK_RATIO:-0.61}"
@@ -150,6 +162,11 @@ case "$cmd" in
     fi
     echo "[1/4] Staging rollout corpus and trainer onto $HEAD and $WORKER..."
     sync_file_to_nodes "$ROLLOUT_JSONL" "$ROLLOUT_JSONL"
+    _val_args=()
+    if [ -s "$VAL_ROLLOUT_JSONL" ]; then
+      sync_file_to_nodes "$VAL_ROLLOUT_JSONL" "$VAL_ROLLOUT_JSONL"
+      _val_args=(--val-rollouts "/workspace/dfly21/$(basename "$VAL_ROLLOUT_JSONL")" --val-anchors "$VAL_ANCHORS" --eval-every "$EVAL_EVERY")
+    fi
     for node in "$HEAD" "$WORKER"; do
       ssh "$node" "mkdir -p $(printf '%q' "$RUN_DIR/work")"
       rsync -az --checksum "$ROOT/tools/train_dfly21_cpt.py" "${node}:${RUN_DIR}/work/train_dfly21_cpt.py"
@@ -208,16 +225,24 @@ case "$cmd" in
       --nnodes=2 --nproc_per_node=1
       --master_addr="$MASTER" --master_port="$TRAIN_PORT"
     )
+    _conf_args=(--freeze-confidence-head)
+    if [ "$FREEZE_CONFIDENCE_HEAD" = "0" ]; then
+      _conf_args=(--train-confidence-head)
+    fi
     script_cli=(
       /workspace/dfly21/work/train_dfly21_cpt.py
       --mode online-vllm
       --model /models/hy41
       --rollouts "/workspace/dfly21/$(basename "$ROLLOUT_JSONL")"
+      "${_val_args[@]}"
+      "${_conf_args[@]}"
       --output "/workspace/dfly21/$(basename "$SIDECAR_OUT")"
       --stage "$STAGE"
+      --objective "$OBJECTIVE"
       --optimizer "$OPTIMIZER"
       --lr "$LR"
       --min-lr "$MIN_LR"
+      --warmup-ratio "$WARMUP_RATIO"
       --epochs "$EPOCHS"
       --max-steps "$MAX_STEPS"
       --grad-accum "$GRAD_ACCUM"
@@ -225,6 +250,8 @@ case "$cmd" in
       --num-anchors "$NUM_ANCHORS"
       --anchor-chunk "$ANCHOR_CHUNK"
       --temperature "$TEMPERATURE"
+      --kl-temperature "$KL_TEMPERATURE"
+      --reverse-kl-weight "$REVERSE_KL_WEIGHT"
       --topk "$TOPK"
       --lk-eta "$LK_ETA"
       --dpace-alpha "$DPACE_ALPHA"
@@ -234,7 +261,7 @@ case "$cmd" in
       "$@"
     )
 
-    echo "[3/4] Launching 2x DGX Spark TP=2 DFly2.1 CPT (Stage=${STAGE}, Opt=${OPTIMIZER}, T=${TEMPERATURE}, eta=${LK_ETA}, dpace=${DPACE_ALPHA}, e2e_tv=${E2E_TV_WEIGHT})..."
+    echo "[3/4] Launching 2x DGX Spark TP=2 DFly2.1 CPT (Obj=${OBJECTIVE}, Stage=${STAGE}, Opt=${OPTIMIZER}, LR=${LR}, T=${TEMPERATURE}, T_kl=${KL_TEMPERATURE}, rev_kl=${REVERSE_KL_WEIGHT}, topk=${TOPK}, dpace=${DPACE_ALPHA})..."
     _cleanup_train_containers() {
       for _n in "$WORKER" "$HEAD"; do
         ssh "$_n" "docker rm -f ${TRAIN_CONTAINER} >/dev/null 2>&1 || true" &
@@ -264,6 +291,7 @@ case "$cmd" in
     trap - INT TERM EXIT
 
     echo "[4/4] Syncing consolidated sidecar (${SIDECAR_OUT}) from $HEAD to local & $WORKER..."
+    ssh "$HEAD" "sudo -n chown \$(id -u):\$(id -g) $(printf '%q' "$SIDECAR_OUT") && chmod 644 $(printf '%q' "$SIDECAR_OUT")" || true
     mkdir -p "$(dirname "$SIDECAR_OUT")"
     rsync -az --checksum "${HEAD}:${SIDECAR_OUT}" "$SIDECAR_OUT"
     rsync -az --checksum "$SIDECAR_OUT" "${WORKER}:${SIDECAR_OUT}"
