@@ -768,9 +768,11 @@ def compare_greedy(args: argparse.Namespace) -> None:
     out_rows = []
 
     print(
-        f"=== Greedy T=0 Trajectory Comparison: Local ({args.local_model}) vs Official ({ref_doc.get('model')}) ==="
+        f"=== Greedy T=0 Trajectory Comparison: Local ({args.local_model}) vs Official ({ref_doc.get('model')}), C={args.concurrency} ===",
+        flush=True,
     )
-    for row in ref_rows:
+
+    def _eval_one(row: dict[str, Any]) -> tuple[dict[str, Any], str]:
         max_tok = args.max_tokens_think if row["thinking"] else args.max_tokens_nothink
         loc = _call_chat(
             local_base,
@@ -789,27 +791,32 @@ def compare_greedy(args: argparse.Namespace) -> None:
             ref_c = (row.get("reasoning") or "").strip()
             loc_c = (loc.get("reasoning") or "").strip()
         is_exact = ref_c == loc_c
-        exact += int(is_exact)
         cp = _common_prefix_chars(ref_c, loc_c)
         pr = cp / max(len(ref_c), 1)
         sim = SequenceMatcher(None, ref_c, loc_c).ratio()
-        sims.append(sim)
-        pref_ratios.append(pr)
-        out_rows.append(
-            {
-                "id": row["id"],
-                "thinking": row["thinking"],
-                "exact": is_exact,
-                "prefix_chars": cp,
-                "ref_chars": len(ref_c),
-                "prefix_ratio": round(pr, 4),
-                "similarity": round(sim, 4),
-            }
-        )
-        print(
+        rec = {
+            "id": row["id"],
+            "thinking": row["thinking"],
+            "exact": is_exact,
+            "prefix_chars": cp,
+            "ref_chars": len(ref_c),
+            "prefix_ratio": round(pr, 4),
+            "similarity": round(sim, 4),
+        }
+        line = (
             f"  [{row['id']:26s}] exact={str(is_exact):5s} "
             f"prefix={cp:4d}/{len(ref_c):4d} ({pr*100:5.1f}%) sim={sim*100:5.1f}%"
         )
+        return rec, line
+
+    conc = max(1, int(getattr(args, "concurrency", 8) or 1))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=conc) as ex:
+        for rec, line in ex.map(_eval_one, ref_rows):
+            exact += int(rec["exact"])
+            pref_ratios.append(rec["prefix_ratio"])
+            sims.append(rec["similarity"])
+            out_rows.append(rec)
+            print(line, flush=True)
 
     n = max(len(ref_rows), 1)
     print(
@@ -858,7 +865,8 @@ def main() -> None:
     p_cmp.add_argument("--limit-prompts", type=int, default=0)
     p_cmp.add_argument("--max-tokens-nothink", type=int, default=768)
     p_cmp.add_argument("--max-tokens-think", type=int, default=2048)
-    p_cmp.add_argument("--timeout", type=int, default=240)
+    p_cmp.add_argument("--concurrency", type=int, default=8)
+    p_cmp.add_argument("--timeout", type=int, default=360)
     p_cmp.add_argument("--out", default=None)
 
     p_reb = sub.add_parser("rebuild-corpus", help="Rebuild exact finish_reason-faithful TF corpus from saved rollouts")

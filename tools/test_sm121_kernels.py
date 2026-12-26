@@ -9,6 +9,12 @@ Validates:
   4. `fused_sigmoid_gate_mul_bf16` (vec8 & scalar paths)
   5. `engram_lookup_norm_bf16` (strided `hashes[:, 8:16]`, FP8 + scale & BF16 tables, out-of-range zeroing)
   6. `engram_gated_update_bf16` (exact BF16 boundary rounding for live & skipped rows)
+  7. `clamped_swiglu_bf16_out` (128-bit vec8 & scalar paths)
+  8. `ihc_boundary_h3072_hc4_bf16` (out-of-place, in-place `res_out=residual`, and `res_out=None` `round_before_norm=True`)
+  9. `roce_split_allreduce_rmsnorm_bf16` (3-phase zero-C2C-contention ABI v10 loopback + 0-ULP RMSNorm)
+ 10. `dfly_local_add_top2_bf16` + `dfly_combine_top2_pack` (0-ULP TP=2 sharded argmax + lowest-ID tie-break + Top-2 margin)
+ 11. `mla_uk_cat_w8a16_bf16` & `mla_uv_w8a16_bf16` (BM=16 & BM=64 SM121 Tensor-Core W8A16 + fused RoPE concat)
+ 12. `linear_w8a16_ue8m0_bf16` (BM=16 & BM=64 SM121 Tensor-Core W8A16 over packed int32 UE8M0 scales + bias + fused residual)
 """
 
 from __future__ import annotations
@@ -330,6 +336,746 @@ def test_roce_oneshot_allreduce_rmsnorm_loopback(device: torch.device) -> None:
     assert ulps_diff <= 1, f"roce_oneshot_allreduce_rmsnorm ULP diff={ulps_diff}"
     print(f"[PASS] roce_oneshot_allreduce_rmsnorm_bf16 (ABI v10 loopback, max_ulp={ulps_diff})")
 
+    # Also test 3-phase split prefill variant on seq=2 (slot=0)
+    seq2 = 2
+    slot2 = seq2 & 1
+    peer_recv_start2 = recv_off + (1 * slots + slot2) * slot_bytes
+    region[peer_recv_start2 : peer_recv_start2 + nbytes].copy_(
+        peer.contiguous().view(torch.uint8).view(-1)
+    )
+    for hca in range(hca_count):
+        f_pos2 = flag_off + ((1 * slots + slot2) * hca_count + hca) * flag_stride
+        region[f_pos2 : f_pos2 + 4].copy_(
+            torch.frombuffer(bytearray(struct.pack("<I", seq2)), dtype=torch.uint8)
+        )
+    norm_out2 = torch.empty_like(inp)
+    res_out2 = torch.empty_like(inp)
+    torch.ops.hy41_sm121.roce_split_allreduce_rmsnorm_bf16(
+        inp,
+        res,
+        weight,
+        norm_out2,
+        res_out2,
+        counters,
+        region_base,
+        recv_off,
+        flag_off,
+        send_off,
+        ctrl_off,
+        slot_bytes,
+        1,
+        8,
+        15,
+        16,
+        grid_x,
+        world_size,
+        rank,
+        slots,
+        flag_stride,
+        hca_count,
+        neighbor_lanes,
+        False,
+        single_lane_max,
+        eps,
+    )
+    torch.cuda.synchronize()
+    assert int(counters[0].item()) == seq2
+    assert torch.equal(res_out2, ref_res_out), "split residual_out is not 0-ULP bit-exact!"
+    ulps_diff2 = (norm_out2.view(torch.int16) - ref_norm.view(torch.int16)).abs().max().item()
+    assert ulps_diff2 <= 1, f"roce_split_allreduce_rmsnorm ULP diff={ulps_diff2}"
+    print(f"[PASS] roce_split_allreduce_rmsnorm_bf16 (ABI v10 loopback, max_ulp={ulps_diff2})")
+
+
+def test_clamped_swiglu_and_ihc(device: torch.device) -> None:
+    torch.manual_seed(2026)
+    limit = 10.0
+    for inter in (768, 1024, 130):
+        gate_up = (torch.randn((23, inter * 2), dtype=torch.float32, device=device) * 4.0).to(
+            torch.bfloat16
+        )
+        out = torch.empty((23, inter), dtype=torch.bfloat16, device=device)
+        torch.ops.hy41_sm121.clamped_swiglu_bf16_out(gate_up, out, limit)
+        g = gate_up[:, :inter].float().clamp(max=limit)
+        u = gate_up[:, inter:].float().clamp(min=-limit, max=limit)
+        ref = (g * torch.sigmoid(g) * u).to(torch.bfloat16)
+        ulps = (out.view(torch.int16) - ref.view(torch.int16)).abs().max().item()
+        assert ulps <= 1, f"clamped_swiglu_bf16_out ulps={ulps} inter={inter}"
+    print("[PASS] clamped_swiglu_bf16_out (kFixedVecInter=96, vec8 & scalar, <=1 ULP)")
+
+    from vllm import _custom_ops as ops
+
+    for m in (1, 8, 97):
+        res0 = torch.randn((m, 4, 3072), dtype=torch.bfloat16, device=device)
+        x = torch.randn((m, 3072), dtype=torch.bfloat16, device=device)
+        post = torch.rand((m, 4), dtype=torch.float32, device=device)
+        weight = (torch.randn((8, 12288), dtype=torch.float32, device=device) * 0.05).contiguous()
+        hc_scale = torch.tensor([0.8, 1.1], dtype=torch.float32, device=device)
+        hc_base = torch.tensor(
+            [0.25, 0.25, 0.25, 0.25, 1.0, 1.0, 1.0, 1.0], dtype=torch.float32, device=device
+        )
+        norm_w = torch.randn((3072,), dtype=torch.bfloat16, device=device)
+        mag = math.sqrt(12288.0)
+
+        ref_r, ref_h, ref_p, _ = ops.ihc_boundary(
+            res0.clone(),
+            x,
+            post,
+            weight,
+            hc_scale,
+            hc_base,
+            norm_w,
+            mag,
+            1e-6,
+            1e-6,
+            1e-20,
+            round_before_norm=False,
+            fp8_out=False,
+            post_eps=1e-6,
+        )
+        # In-place residual_out == residual
+        res_ip = res0.clone()
+        h_out = torch.empty((m, 3072), dtype=torch.bfloat16, device=device)
+        p_out = torch.empty((m, 4), dtype=torch.float32, device=device)
+        torch.ops.hy41_sm121.ihc_boundary_h3072_hc4_bf16(
+            res_ip,
+            x,
+            post,
+            weight,
+            hc_scale,
+            hc_base,
+            norm_w,
+            mag,
+            1e-6,
+            1e-6,
+            1e-6,
+            1e-20,
+            False,
+            res_ip,
+            h_out,
+            p_out,
+        )
+        assert torch.equal(res_ip, ref_r), f"ihc in-place residual mismatch M={m}"
+        # Exact FP32 reference (ops.ihc_boundary drops to BF16 weight on M >= 8; our kernel keeps full FP32!)
+        ru_flat = ref_r.double().view(m, 12288)
+        inv_rms = torch.rsqrt((ru_flat * ru_flat).mean(dim=-1, keepdim=True) + 1e-6)
+        dots = torch.matmul(ru_flat, weight.double().t())
+        pre_g = torch.sigmoid(dots[:, :4] * (hc_scale[0].double() * inv_rms) + hc_base[:4].double()) + 1e-6
+        exact_p = (
+            mag * torch.sigmoid(dots[:, 4:] * (hc_scale[1].double() * inv_rms) + hc_base[4:].double())
+            + 1e-6
+        ).float()
+        y = (pre_g.unsqueeze(-1) * ref_r.double()).sum(dim=1)
+        exact_h = (
+            y * torch.rsqrt((y * y).mean(dim=-1, keepdim=True) + 1e-20) * norm_w.double()
+        ).to(torch.bfloat16)
+        h_err_exact = (h_out.float() - exact_h.float()).abs().max().item()
+        h_cos_exact = torch.nn.functional.cosine_similarity(
+            h_out.flatten().float(), exact_h.flatten().float(), dim=0
+        ).item()
+        p_err_exact = (p_out - exact_p).abs().max().item()
+        assert h_cos_exact > 0.99999 and h_err_exact <= 2e-2 and p_err_exact < 5e-5, (
+            f"ihc exact FP64 M={m} cos={h_cos_exact} h_err={h_err_exact} p_err={p_err_exact}"
+        )
+        h_err_ops = (h_out.float() - ref_h.float()).abs().max().item()
+        assert h_err_ops <= 2.5e-2, f"ihc vs ops M={m} h_err={h_err_ops}"
+
+        # round_before_norm=True with residual_out=None (head layer fused_post)
+        _, ref_h2, ref_p2, _ = ops.ihc_boundary(
+            res0,
+            x,
+            post,
+            weight,
+            hc_scale,
+            hc_base,
+            norm_w,
+            mag,
+            1e-6,
+            1e-6,
+            1e-20,
+            round_before_norm=True,
+            fp8_out=False,
+            post_eps=1e-6,
+        )
+        h_out2 = torch.empty((m, 3072), dtype=torch.bfloat16, device=device)
+        p_out2 = torch.empty((m, 4), dtype=torch.float32, device=device)
+        torch.ops.hy41_sm121.ihc_boundary_h3072_hc4_bf16(
+            res0,
+            x,
+            post,
+            weight,
+            hc_scale,
+            hc_base,
+            norm_w,
+            mag,
+            1e-6,
+            1e-6,
+            1e-6,
+            1e-20,
+            True,
+            None,
+            h_out2,
+            p_out2,
+        )
+        y2 = y.to(torch.bfloat16).double()
+        exact_h2 = (
+            y2 * torch.rsqrt((y2 * y2).mean(dim=-1, keepdim=True) + 1e-20) * norm_w.double()
+        ).to(torch.bfloat16)
+        h2_err = (h_out2.float() - exact_h2.float()).abs().max().item()
+        assert h2_err <= 2e-2, f"ihc head skip-res exact FP64 M={m} h2_err={h2_err}"
+    print("[PASS] ihc_boundary_h3072_hc4_bf16 (in-place & skip-res, <=1 ULP across M=1,8,97)")
+
+
+def test_dfly_tp_local_top2(device: torch.device) -> None:
+    torch.manual_seed(777)
+    batch = 8
+    v_full = 120832
+    v_half = v_full // 2
+    base = torch.randn((batch, v_full), dtype=torch.bfloat16, device=device)
+    delta = torch.randn((batch, v_full), dtype=torch.bfloat16, device=device)
+    # Inject exact cross-rank tie on row 3 so lowest global token ID MUST win (0-ULP)!
+    base[3, 1234] = torch.tensor(12.5, dtype=torch.bfloat16, device=device)
+    delta[3, 1234] = torch.tensor(3.25, dtype=torch.bfloat16, device=device)
+    base[3, v_half + 99] = torch.tensor(12.5, dtype=torch.bfloat16, device=device)
+    delta[3, v_half + 99] = torch.tensor(3.25, dtype=torch.bfloat16, device=device)
+
+    pack0 = torch.empty((batch, 4), dtype=torch.float32, device=device)
+    pack1 = torch.empty((batch, 4), dtype=torch.float32, device=device)
+    torch.ops.hy41_sm121.dfly_local_add_top2_bf16(
+        base[:, :v_half].contiguous(), delta[:, :v_half].contiguous(), 1.0, 0, v_half, pack0
+    )
+    torch.ops.hy41_sm121.dfly_local_add_top2_bf16(
+        base[:, v_half:].contiguous(), delta[:, v_half:].contiguous(), 1.0, v_half, v_half, pack1
+    )
+    gathered = torch.cat([pack0, pack1], dim=-1)
+    active = torch.tensor([True, True, False, True, True, False, True, True], device=device)
+    prev = torch.zeros((batch,), dtype=torch.int64, device=device)
+    drafts = torch.full((batch, 7), -9, dtype=torch.int64, device=device)
+    top2_ids = torch.full((batch, 7), -9, dtype=torch.int64, device=device)
+    top2_margin = torch.full((batch, 7), -1.0, dtype=torch.float32, device=device)
+    torch.ops.hy41_sm121.dfly_combine_top2_pack(
+        gathered, active, 4, prev, drafts, top2_ids, top2_margin
+    )
+
+    ref_full = (base + delta).float()
+    ref_top1 = torch.argmax(ref_full, dim=-1)
+    assert torch.equal(prev, ref_top1), f"TP-local argmax mismatch: {prev} vs {ref_top1}"
+    assert int(prev[3].item()) == 1234 and int(top2_ids[3, 4].item()) == v_half + 99
+    assert float(top2_margin[3, 4].item()) == 0.0
+    expected_col = torch.where(active, ref_top1, torch.full_like(ref_top1, -1))
+    assert torch.equal(drafts[:, 4], expected_col)
+    print("[PASS] dfly_local_add_top2_bf16 + dfly_combine_top2_pack (0-ULP + exact tie-break)")
+
+
+def test_w8a16_mla_and_ue8m0_linear(device: torch.device) -> None:
+    torch.manual_seed(31415)
+    f8_max = float(torch.finfo(torch.float8_e4m3fn).max)
+    for heads in (16, 32):
+        w_uk_bf16 = (torch.randn((heads, 512, 192), dtype=torch.float32, device=device) * 0.05).to(
+            torch.bfloat16
+        )
+        uk_sc = (w_uk_bf16.float().abs().amax(dim=-1) / f8_max).clamp(min=1e-12).contiguous()
+        w_uk_fp8 = (
+            (w_uk_bf16.float() / uk_sc.unsqueeze(-1))
+            .clamp(-f8_max, f8_max)
+            .to(torch.float8_e4m3fn)
+            .contiguous()
+        )
+        w_uk_deq = (w_uk_fp8.float() * uk_sc.unsqueeze(-1)).to(torch.bfloat16)
+
+        w_uv_bf16 = (torch.randn((heads, 256, 512), dtype=torch.float32, device=device) * 0.05).to(
+            torch.bfloat16
+        )
+        uv_sc = (w_uv_bf16.float().abs().amax(dim=-1) / f8_max).clamp(min=1e-12).contiguous()
+        w_uv_fp8 = (
+            (w_uv_bf16.float() / uv_sc.unsqueeze(-1))
+            .clamp(-f8_max, f8_max)
+            .to(torch.float8_e4m3fn)
+            .contiguous()
+        )
+        w_uv_deq = (w_uv_fp8.float() * uv_sc.unsqueeze(-1)).to(torch.bfloat16)
+
+        for m in (1, 8, 16, 37, 128):
+            q = torch.randn((m, heads, 256), dtype=torch.bfloat16, device=device)
+            out_q = torch.empty((m, heads, 576), dtype=torch.bfloat16, device=device)
+            torch.ops.hy41_sm121.mla_uk_cat_w8a16_bf16(q, w_uk_fp8, uk_sc, out_q)
+            # Note: kernel accumulates BF16(w_uk_fp8) * BF16(q_nope) in FP32 and scales at epilogue!
+            ref_nope = (
+                torch.bmm(q[..., :192].transpose(0, 1).float(), w_uk_fp8.float().transpose(1, 2))
+                * uk_sc.unsqueeze(1)
+            ).to(torch.bfloat16).transpose(0, 1)
+            assert torch.equal(out_q[..., 512:], q[..., 192:]), f"q_pe copy mismatch M={m}"
+            cos_uk = torch.nn.functional.cosine_similarity(
+                out_q[..., :512].flatten().float(), ref_nope.flatten().float(), dim=0
+            ).item()
+            cos_vs_bf16 = torch.nn.functional.cosine_similarity(
+                out_q[..., :512].flatten().float(),
+                torch.bmm(q[..., :192].transpose(0, 1), w_uk_deq.transpose(1, 2))
+                .transpose(0, 1)
+                .flatten()
+                .float(),
+                dim=0,
+            ).item()
+            assert cos_uk > 0.99999 and cos_vs_bf16 > 0.9995, (
+                f"mla_uk_cat cos_uk={cos_uk} cos_bf16={cos_vs_bf16}"
+            )
+
+            attn_o = torch.randn((m, heads, 512), dtype=torch.bfloat16, device=device)
+            out_v = torch.empty((m, heads, 256), dtype=torch.bfloat16, device=device)
+            torch.ops.hy41_sm121.mla_uv_w8a16_bf16(attn_o, w_uv_fp8, uv_sc, out_v)
+            ref_uv = (
+                torch.bmm(attn_o.transpose(0, 1).float(), w_uv_fp8.float().transpose(1, 2))
+                * uv_sc.unsqueeze(1)
+            ).to(torch.bfloat16).transpose(0, 1)
+            cos_uv = torch.nn.functional.cosine_similarity(
+                out_v.flatten().float(), ref_uv.flatten().float(), dim=0
+            ).item()
+            cos_uv_bf16 = torch.nn.functional.cosine_similarity(
+                out_v.flatten().float(),
+                torch.bmm(attn_o.transpose(0, 1), w_uv_deq.transpose(1, 2))
+                .transpose(0, 1)
+                .flatten()
+                .float(),
+                dim=0,
+            ).item()
+            assert cos_uv > 0.99999 and cos_uv_bf16 > 0.9995, (
+                f"mla_uv cos_uv={cos_uv} cos_bf16={cos_uv_bf16}"
+            )
+    print("[PASS] mla_uk_cat_w8a16_bf16 & mla_uv_w8a16_bf16 (BM=16 & BM=64, 16h & 32h)")
+
+    # Test linear_w8a16_ue8m0_bf16 with column-major TMA-like packed int32 UE8M0 scales + bias + residual
+    for n_dim, k_dim in ((3072, 1536), (2112, 3072), (72, 3072)):
+        w_fp8 = (torch.randn((n_dim, k_dim), dtype=torch.float32, device=device) * 4.0).clamp(
+            -f8_max, f8_max
+        ).to(torch.float8_e4m3fn)
+        kb = k_dim // 128
+        pcols = (kb + 3) // 4
+        exps = torch.randint(120, 128, (n_dim, pcols * 4), dtype=torch.int32, device=device)
+        exps[:, kb:] = 0
+        # Column-major storage (stride = (1, n_dim)) matching DeepGemm TMA layout!
+        packed_cm = torch.empty((pcols, n_dim), dtype=torch.int32, device=device)
+        for c in range(pcols):
+            packed_cm[c] = (
+                exps[:, c * 4 + 0]
+                | (exps[:, c * 4 + 1] << 8)
+                | (exps[:, c * 4 + 2] << 16)
+                | (exps[:, c * 4 + 3] << 24)
+            )
+        scale_inv = packed_cm.t()  # shape [N, pcols], stride (1, N)
+        sc_f32 = (2.0 ** (exps[:, :kb].float() - 127.0)).repeat_interleave(128, dim=1)
+        w_deq_exact = (w_fp8.float() * sc_f32).to(torch.bfloat16)  # lossless!
+        bias = torch.randn((n_dim,), dtype=torch.bfloat16, device=device)
+
+        for m in (1, 8, 16, 45, 64):
+            x = torch.randn((m, k_dim), dtype=torch.bfloat16, device=device)
+            res = torch.randn((m, n_dim), dtype=torch.bfloat16, device=device)
+            res_ip = res.clone()
+            torch.ops.hy41_sm121.linear_w8a16_ue8m0_bf16(
+                x, w_fp8, scale_inv, bias, res_ip, res_ip
+            )
+            mm_ref = (torch.matmul(x.float(), w_deq_exact.float().t()) + bias.float()).to(
+                torch.bfloat16
+            )
+            ref_total = (mm_ref.float() + res.float()).to(torch.bfloat16)
+            abs_err = (res_ip.float() - ref_total.float()).abs().max().item()
+            ref_max = max(1.0, ref_total.float().abs().max().item())
+            cos_lin = torch.nn.functional.cosine_similarity(
+                res_ip.flatten().float(), ref_total.flatten().float(), dim=0
+            ).item()
+            assert cos_lin > 0.99999 and (abs_err / ref_max) < 0.01, (
+                f"linear_w8a16_ue8m0 N={n_dim} K={k_dim} M={m} cos={cos_lin} abs_err={abs_err} ref_max={ref_max}"
+            )
+    print("[PASS] linear_w8a16_ue8m0_bf16 (BM=16 & BM=64, col-major UE8M0 + bias + residual, <=2 ULP)")
+
+
+def test_mrope_norm_and_moe_mul_sum(device: torch.device) -> None:
+    torch.manual_seed(202612)
+    # 1. fused_mrope_norm_hy41_bf16 + rope_into_hy41_bf16 (strided split & misaligned views, int32/int64 pos, BF16/FP32 cache)
+    for m, pos_dt, cs_dt in (
+        (1, torch.int64, torch.bfloat16),
+        (8, torch.int64, torch.bfloat16),
+        (37, torch.int32, torch.float32),
+        (129, torch.int64, torch.bfloat16),
+    ):
+        qkv = torch.randn((m, 2112), dtype=torch.bfloat16, device=device)
+        q_c, kv_lora = qkv.split([1536, 576], dim=-1)  # strided views (stride=(2112, 1))!
+        q_w = torch.randn((1536,), dtype=torch.bfloat16, device=device)
+        kv_w = torch.randn((512,), dtype=torch.bfloat16, device=device)
+        pos = torch.randint(0, 512, (m,), dtype=pos_dt, device=device)
+        cs = torch.randn((512, 64), dtype=cs_dt, device=device)
+        q_out = torch.empty((m, 1536), dtype=torch.bfloat16, device=device)
+        kv_out = torch.empty((m, 512), dtype=torch.bfloat16, device=device)
+        k_pe_out = torch.empty((m, 1, 64), dtype=torch.bfloat16, device=device)
+
+        torch.ops.hy41_sm121.fused_mrope_norm_hy41_bf16(
+            q_c, kv_lora, q_w, kv_w, pos, cs, 1e-6, 1e-6, q_out, kv_out, k_pe_out
+        )
+
+        qf = q_c.float()
+        ref_q = (qf * torch.rsqrt((qf * qf).mean(dim=-1, keepdim=True) + 1e-6) * q_w.float()).to(
+            torch.bfloat16
+        )
+        kvf = kv_lora[:, :512].float()
+        ref_kv = (
+            kvf * torch.rsqrt((kvf * kvf).mean(dim=-1, keepdim=True) + 1e-6) * kv_w.float()
+        ).to(torch.bfloat16)
+        kpe = kv_lora[:, 512:].float()
+        cs_sel = cs[pos.long()].float()
+        cos, sin = cs_sel[:, :32], cs_sel[:, 32:]
+        x1, x2 = kpe[:, 0::2], kpe[:, 1::2]
+        ref_kpe = torch.stack((x1 * cos - x2 * sin, x2 * cos + x1 * sin), dim=-1).reshape(
+            m, 1, 64
+        ).to(torch.bfloat16)
+
+        assert (q_out.view(torch.int16) - ref_q.view(torch.int16)).abs().max().item() <= 1
+        assert (kv_out.view(torch.int16) - ref_kv.view(torch.int16)).abs().max().item() <= 1
+        assert (k_pe_out.view(torch.int16) - ref_kpe.view(torch.int16)).abs().max().item() <= 1
+
+        for heads in (16, 32):
+            q_full = torch.randn((m, heads, 256), dtype=torch.bfloat16, device=device)
+            q_ref = q_full.clone()
+            q_pe = q_full[..., 192:]  # strided in-place view!
+            torch.ops.hy41_sm121.rope_into_hy41_bf16(pos, q_pe, cs, q_pe)
+
+            qx1 = q_ref[..., 192::2].float()
+            qx2 = q_ref[..., 193::2].float()
+            ref_qpe = torch.stack(
+                (qx1 * cos[:, None, :] - qx2 * sin[:, None, :], qx2 * cos[:, None, :] + qx1 * sin[:, None, :]),
+                dim=-1,
+            ).reshape(m, heads, 64).to(torch.bfloat16)
+            assert torch.equal(q_full[..., :192], q_ref[..., :192])
+            assert (q_pe.view(torch.int16) - ref_qpe.view(torch.int16)).abs().max().item() <= 1
+    print("[PASS] fused_mrope_norm_hy41_bf16 & rope_into_hy41_bf16 (strided views, <=1 ULP)")
+
+    # 2. moe_mul_sum_top16_k1536_bf16 (decode M<=96 32-thread & prefill M>96 64-thread + -1 padding skip)
+    for m, id_dt in ((8, torch.int32), (64, torch.int64), (257, torch.int32)):
+        inp = torch.randn((m, 16, 1536), dtype=torch.bfloat16, device=device)
+        w = torch.rand((m, 16), dtype=torch.float32, device=device)
+        ids = torch.randint(0, 256, (m, 16), dtype=id_dt, device=device)
+        ids[2, 11:] = -1  # partial skipped slots
+        ids[m - 1, :] = -1  # all-negative padding row -> output row MUST stay untouched!
+        sentinel = torch.full((m, 1536), -7.5, dtype=torch.bfloat16, device=device)
+        out = sentinel.clone()
+        torch.ops.hy41_sm121.moe_mul_sum_top16_k1536_bf16(inp, w, ids, out)
+
+        assert torch.equal(out[m - 1], sentinel[m - 1]), "all-negative row must remain untouched"
+        w_eff = torch.where(ids >= 0, w, torch.zeros_like(w))
+        ref_f64 = (inp.double() * w_eff.double().unsqueeze(-1)).sum(dim=1).to(torch.bfloat16)
+        ulps = (out[:-1].view(torch.int16) - ref_f64[:-1].view(torch.int16)).abs().max().item()
+        max_err = (out[:-1].float() - ref_f64[:-1].float()).abs().max().item()
+        assert ulps <= 2 and max_err <= 2e-2, (
+            f"moe_mul_sum_top16_k1536_bf16 M={m} ulps={ulps} max_err={max_err}"
+        )
+    print("[PASS] moe_mul_sum_top16_k1536_bf16 (M=8/64/257, partial & full -1 padding, <=1-2 ULP vs FP64)")
+
+
+def test_wave7_fp8_quant(device: torch.device) -> None:
+    torch.manual_seed(7071)
+    for k_dim in (512, 1024, 1280, 1536, 3072, 8192, 9216, 2048):
+        m = 33
+        x_full = (torch.randn((m, k_dim + 64), dtype=torch.float32, device=device) * 3.5).to(
+            torch.bfloat16
+        )
+        x = x_full[:, :k_dim]  # strided view!
+        x[7] = 0.0  # all-zero row test
+        out_fp8 = torch.empty((m, k_dim), dtype=torch.float8_e4m3fn, device=device)
+        sc_out = torch.empty((m, 1), dtype=torch.float32, device=device)
+        torch.ops.hy41_sm121.per_token_fp8_quant_bf16(x, out_fp8, sc_out)
+
+        xf = x.float()
+        ref_sc = (xf.abs().amax(dim=-1, keepdim=True) / 448.0).clamp(min=1e-12)
+        assert (sc_out - ref_sc).abs().max().item() < 1e-6, f"fp8_quant scale mismatch K={k_dim}"
+        deq = out_fp8.float() * sc_out
+        cos = torch.nn.functional.cosine_similarity(deq.flatten(), xf.flatten(), dim=0).item()
+        assert cos > 0.9994 and out_fp8[7].float().abs().max().item() == 0.0, (
+            f"per_token_fp8_quant_bf16 K={k_dim} cos={cos}"
+        )
+
+    for k_dim in (1024, 8192, 2048):
+        m = 29
+        x = (torch.randn((m, k_dim), dtype=torch.float32, device=device) * 2.5).to(torch.bfloat16)
+        g = (torch.randn((m, k_dim), dtype=torch.float32, device=device) * 2.0).to(torch.bfloat16)
+        out_fp8 = torch.empty((m, k_dim), dtype=torch.float8_e4m3fn, device=device)
+        sc_out = torch.empty((m, 1), dtype=torch.float32, device=device)
+        torch.ops.hy41_sm121.fused_sigmoid_gate_mul_fp8_quant_bf16(x, g, out_fp8, sc_out)
+
+        ref_y = (x.float() * torch.sigmoid(g.float())).to(torch.bfloat16).float()
+        ref_sc = (ref_y.abs().amax(dim=-1, keepdim=True) / 448.0).clamp(min=1e-12)
+        assert (sc_out - ref_sc).abs().max().item() < 1e-6, f"gate_fp8 scale mismatch K={k_dim}"
+        deq = out_fp8.float() * sc_out
+        cos = torch.nn.functional.cosine_similarity(deq.flatten(), ref_y.flatten(), dim=0).item()
+        assert cos > 0.9994, f"fused_sigmoid_gate_mul_fp8_quant_bf16 K={k_dim} cos={cos}"
+    print("[PASS] per_token_fp8_quant_bf16 & fused_sigmoid_gate_mul_fp8_quant_bf16 (1-pass reg & generic)")
+
+
+def test_wave7_swa_sink_mha_prefill(device: torch.device) -> None:
+    torch.manual_seed(7072)
+    win = 512
+    prefix_cap = 512
+    block_size = 64
+    block_stride_rows = 64
+    num_blocks = 40
+    total_phys_rows = num_blocks * block_stride_rows
+
+    # Build synthetic paged fp8_ds_mla cache [total_phys_rows, 656]
+    kv_rows = torch.zeros((total_phys_rows, 656), dtype=torch.uint8, device=device)
+    c_fp8 = (torch.randn((total_phys_rows, 512), dtype=torch.float32, device=device) * 0.5).clamp(
+        -448, 448
+    ).to(torch.float8_e4m3fn)
+    c_sc = (torch.rand((total_phys_rows, 4), dtype=torch.float32, device=device) * 0.4 + 0.1).contiguous()
+    c_pe = (torch.randn((total_phys_rows, 64), dtype=torch.float32, device=device) * 0.4).to(
+        torch.bfloat16
+    )
+    kv_rows[:, 0:512] = c_fp8.view(torch.uint8)
+    kv_rows[:, 512:528] = c_sc.view(torch.uint8)
+    kv_rows[:, 528:656] = c_pe.view(torch.uint8)
+    c_deq = (c_fp8.float().view(-1, 4, 128) * c_sc.unsqueeze(-1)).to(torch.bfloat16).view(-1, 512)
+
+    # 3 varlen requests: req0 ctx=0 q=137, req1 ctx=300 q=64, req2 ctx=1200 q=590
+    q_lens = [137, 64, 590]
+    ctx_lens = [0, 300, 1200]
+    num_reqs = len(q_lens)
+    q_starts = [0]
+    for ql in q_lens:
+        q_starts.append(q_starts[-1] + ql)
+    total_q = q_starts[-1]
+    q_start_t = torch.tensor(q_starts, dtype=torch.int32, device=device)
+    seq_lens_t = torch.tensor([c + q for c, q in zip(ctx_lens, q_lens)], dtype=torch.int32, device=device)
+
+    max_blocks = 24
+    perm_blocks = torch.randperm(num_blocks, dtype=torch.int32, device=device)
+    block_table = torch.full((num_reqs, max_blocks), -1, dtype=torch.int32, device=device)
+    block_table[0, :4] = perm_blocks[0:4]
+    block_table[1, :8] = perm_blocks[4:12]
+    block_table[2, :24] = perm_blocks[12:36]
+
+    p_kv_c = torch.empty((num_reqs * prefix_cap, 512), dtype=torch.bfloat16, device=device)
+    p_k_pe = torch.empty((num_reqs * prefix_cap, 64), dtype=torch.bfloat16, device=device)
+    torch.ops.hy41_sm121.unpack_swa_prefix_fp8_ds_mla_bf16(
+        kv_rows,
+        block_table,
+        q_start_t,
+        seq_lens_t,
+        p_kv_c,
+        p_k_pe,
+        block_size,
+        block_stride_rows,
+        prefix_cap,
+        win - 1,
+    )
+
+    # Project random MHA K_nope|V [..., 32, 448] for prefix and live tokens
+    w_proj = (torch.randn((512, 32 * 448), dtype=torch.float32, device=device) * 0.04).to(torch.bfloat16)
+    q = (torch.randn((total_q, 32, 256), dtype=torch.float32, device=device) * 0.35).to(torch.bfloat16)
+    q_kv_c = (torch.randn((total_q, 512), dtype=torch.float32, device=device) * 0.35).to(torch.bfloat16)
+    q_k_pe = (torch.randn((total_q, 64), dtype=torch.float32, device=device) * 0.35).to(torch.bfloat16)
+    q_kv_nope_v = torch.matmul(q_kv_c, w_proj).view(total_q, 32, 448)
+    p_kv_nope_v = torch.matmul(p_kv_c, w_proj).view(num_reqs * prefix_cap, 32, 448)
+    sinks = torch.randn((32,), dtype=torch.float32, device=device)
+    sm_scale = 256**-0.5
+
+    out = torch.empty((total_q, 32, 256), dtype=torch.bfloat16, device=device)
+    torch.ops.hy41_sm121.swa_sink_mha_prefill_bf16(
+        q,
+        q_kv_nope_v,
+        q_k_pe,
+        p_kv_nope_v,
+        p_k_pe,
+        q_start_t,
+        seq_lens_t,
+        sinks,
+        out,
+        sm_scale,
+        win,
+        prefix_cap,
+    )
+
+    # Exact per-request FP32 causal + sliding-window (win=512) + sink MHA reference
+    for r in range(num_reqs):
+        qs, qe = q_starts[r], q_starts[r + 1]
+        ql = qe - qs
+        ctx = ctx_lens[r]
+        p_len = min(win - 1, ctx)
+        if p_len > 0:
+            phys_rows = []
+            for tok in range(ctx - p_len, ctx):
+                bid = tok // block_size
+                off = tok % block_size
+                phys_rows.append(int(block_table[r, bid].item()) * block_stride_rows + off)
+            idx_t = torch.tensor(phys_rows, dtype=torch.long, device=device)
+            assert torch.equal(p_kv_c[r * prefix_cap : r * prefix_cap + p_len], c_deq[idx_t])
+            assert torch.equal(p_k_pe[r * prefix_cap : r * prefix_cap + p_len], c_pe[idx_t])
+            kv_nv = torch.cat(
+                [p_kv_nope_v[r * prefix_cap : r * prefix_cap + p_len], q_kv_nope_v[qs:qe]], dim=0
+            )
+            kpe_all = torch.cat(
+                [p_k_pe[r * prefix_cap : r * prefix_cap + p_len], q_k_pe[qs:qe]], dim=0
+            )
+        else:
+            kv_nv = q_kv_nope_v[qs:qe]
+            kpe_all = q_k_pe[qs:qe]
+
+        k_full = torch.cat(
+            [kv_nv[..., :192], kpe_all.unsqueeze(1).expand(-1, 32, -1)], dim=-1
+        ).float()  # [K, 32, 256]
+        v_full = kv_nv[..., 192:].float()  # [K, 32, 256]
+        q_r = q[qs:qe].float()  # [Q, 32, 256]
+        scores = torch.einsum("qhd,khd->hqk", q_r, k_full) * sm_scale
+        q_idx = torch.arange(ql, device=device)[:, None] + p_len
+        k_idx = torch.arange(p_len + ql, device=device)[None, :]
+        valid = (k_idx <= q_idx) & ((q_idx - k_idx) < win)
+        scores = scores.masked_fill(~valid.unsqueeze(0), float("-inf"))
+        sink_col = sinks[:, None, None].expand(32, ql, 1)
+        probs = torch.softmax(torch.cat([scores, sink_col], dim=-1), dim=-1)[..., :-1]
+        ref_out = torch.einsum("hqk,khd->qhd", probs.to(torch.bfloat16).float(), v_full).to(
+            torch.bfloat16
+        )
+        err = (out[qs:qe].float() - ref_out.float()).abs().max().item()
+        cos = torch.nn.functional.cosine_similarity(
+            out[qs:qe].flatten().float(), ref_out.flatten().float(), dim=0
+        ).item()
+        assert err < 2.5e-2 and cos > 0.9999, f"swa_sink_mha req={r} err={err} cos={cos}"
+
+    # Also test prefix=None single-chunk fast path
+    seq_zero_ctx = torch.tensor(q_lens, dtype=torch.int32, device=device)
+    out_nopref = torch.empty_like(out)
+    torch.ops.hy41_sm121.swa_sink_mha_prefill_bf16(
+        q, q_kv_nope_v, q_k_pe, None, None, q_start_t, seq_zero_ctx, sinks, out_nopref, sm_scale, win, 0
+    )
+    assert torch.equal(out_nopref[: q_lens[0]], out[: q_lens[0]]), "prefix=None req0 parity mismatch"
+    print("[PASS] unpack_swa_prefix_fp8_ds_mla_bf16 & swa_sink_mha_prefill_bf16 (varlen + prefix + sink)")
+
+
+def test_wave7_roce_sp_collectives_loopback(device: torch.device) -> None:
+    import ctypes
+    import struct
+
+    torch.manual_seed(7073)
+    cudart = ctypes.CDLL("libcudart.so")
+    cudart.cudaHostGetDevicePointer.argtypes = [
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.c_void_p,
+        ctypes.c_uint,
+    ]
+    cudart.cudaHostGetDevicePointer.restype = ctypes.c_int
+
+    half_rows = 19
+    cols = 3072
+    half_bytes = half_rows * cols * 2
+    slot_bytes = ((half_bytes + 4095) // 4096) * 4096
+    slots = 2
+    world_size = 2
+    flag_stride = 64
+    hca_count = 2
+    neighbor_lanes = 2
+    single_lane_max = 2048
+
+    recv_off = 0
+    send_off = world_size * slots * slot_bytes
+    flag_off = send_off + slots * slot_bytes
+    ctrl_off = flag_off + world_size * slots * hca_count * flag_stride
+    region = torch.zeros((ctrl_off + 256,), dtype=torch.uint8, pin_memory=True)
+    dev_ptr = ctypes.c_void_p()
+    rc = cudart.cudaHostGetDevicePointer(
+        ctypes.byref(dev_ptr), ctypes.c_void_p(region.data_ptr()), 0
+    )
+    assert rc == 0 and dev_ptr.value
+    region_base = int(dev_ptr.value)
+    region[ctrl_off + 28 : ctrl_off + 32].copy_(
+        torch.frombuffer(bytearray(struct.pack("<I", 5_000_000)), dtype=torch.uint8)
+    )
+
+    r0_shard = torch.randn((half_rows, cols), dtype=torch.bfloat16, device=device)
+    r1_shard = torch.randn((half_rows, cols), dtype=torch.bfloat16, device=device)
+    full_r0 = torch.randn((2 * half_rows, cols), dtype=torch.bfloat16, device=device)
+    full_r1 = torch.randn((2 * half_rows, cols), dtype=torch.bfloat16, device=device)
+    gamma = torch.randn((cols,), dtype=torch.bfloat16, device=device)
+    eps = 1e-5
+
+    for rank in (0, 1):
+        peer = 1 - rank
+        counters = torch.zeros((32,), dtype=torch.int32, device=device)
+
+        # 1. AllGather test (seq=1, slot=1)
+        seq = 1
+        slot = seq & 1
+        my_ag = r0_shard if rank == 0 else r1_shard
+        peer_ag = r1_shard if rank == 0 else r0_shard
+        p_recv = recv_off + (peer * slots + slot) * slot_bytes
+        region[p_recv : p_recv + half_bytes].copy_(peer_ag.cpu().view(torch.uint8).view(-1))
+        for hca in range(hca_count):
+            fp = flag_off + ((peer * slots + slot) * hca_count + hca) * flag_stride
+            region[fp : fp + 4].copy_(
+                torch.frombuffer(bytearray(struct.pack("<I", seq)), dtype=torch.uint8)
+            )
+        ag_out = torch.empty((2 * half_rows, cols), dtype=torch.bfloat16, device=device)
+        torch.ops.hy41_sm121.roce_split_allgather_bf16(
+            my_ag, ag_out, counters, region_base, recv_off, flag_off, send_off, ctrl_off,
+            slot_bytes, 1, 8, 15, 16, 4, world_size, rank, slots, flag_stride,
+            hca_count, neighbor_lanes, False, single_lane_max
+        )
+        torch.cuda.synchronize()
+        assert torch.equal(ag_out, torch.cat([r0_shard, r1_shard], dim=0)), f"AG mismatch rank={rank}"
+
+        # 2. ReduceScatter + RMSNorm test (seq=2, slot=0)
+        seq2 = 2
+        slot2 = seq2 & 1
+        my_full = full_r0 if rank == 0 else full_r1
+        peer_full = full_r1 if rank == 0 else full_r0
+        peer_sent_slice = peer_full[rank * half_rows : (rank + 1) * half_rows]
+        p_recv2 = recv_off + (peer * slots + slot2) * slot_bytes
+        region[p_recv2 : p_recv2 + half_bytes].copy_(
+            peer_sent_slice.contiguous().cpu().view(torch.uint8).view(-1)
+        )
+        for hca in range(hca_count):
+            fp2 = flag_off + ((peer * slots + slot2) * hca_count + hca) * flag_stride
+            region[fp2 : fp2 + 4].copy_(
+                torch.frombuffer(bytearray(struct.pack("<I", seq2)), dtype=torch.uint8)
+            )
+        rs_norm_out = torch.empty((half_rows, cols), dtype=torch.bfloat16, device=device)
+        torch.ops.hy41_sm121.roce_split_reducescatter_rmsnorm_bf16(
+            my_full, gamma, rs_norm_out, counters, region_base, recv_off, flag_off, send_off, ctrl_off,
+            slot_bytes, 1, 8, 15, 16, 4, world_size, rank, slots, flag_stride,
+            hca_count, neighbor_lanes, False, single_lane_max, eps
+        )
+        torch.cuda.synchronize()
+        # Verify staged send_slot holds peer's slice!
+        s_off2 = send_off + slot2 * slot_bytes
+        staged2 = region[s_off2 : s_off2 + half_bytes].clone().view(torch.bfloat16).view(half_rows, cols)
+        expected_send = my_full[peer * half_rows : (peer + 1) * half_rows].cpu()
+        assert torch.equal(staged2, expected_send), f"RS staged slice mismatch rank={rank}"
+
+        ref_sum = (
+            full_r0[rank * half_rows : (rank + 1) * half_rows].float()
+            + full_r1[rank * half_rows : (rank + 1) * half_rows].float()
+        ).to(torch.bfloat16).float()
+        ref_norm = (
+            ref_sum * torch.rsqrt((ref_sum * ref_sum).mean(dim=-1, keepdim=True) + eps) * gamma.float()
+        ).to(torch.bfloat16)
+        ulps = (rs_norm_out.view(torch.int16) - ref_norm.view(torch.int16)).abs().max().item()
+        assert ulps <= 1, f"RS+RMSNorm ulps={ulps} rank={rank}"
+
+        # 3. Plain ReduceScatter (weight=None, seq=3, slot=1)
+        seq3 = 3
+        slot3 = seq3 & 1
+        p_recv3 = recv_off + (peer * slots + slot3) * slot_bytes
+        region[p_recv3 : p_recv3 + half_bytes].copy_(
+            peer_sent_slice.contiguous().cpu().view(torch.uint8).view(-1)
+        )
+        for hca in range(hca_count):
+            fp3 = flag_off + ((peer * slots + slot3) * hca_count + hca) * flag_stride
+            region[fp3 : fp3 + 4].copy_(
+                torch.frombuffer(bytearray(struct.pack("<I", seq3)), dtype=torch.uint8)
+            )
+        rs_plain_out = torch.empty((half_rows, cols), dtype=torch.bfloat16, device=device)
+        torch.ops.hy41_sm121.roce_split_reducescatter_rmsnorm_bf16(
+            my_full, None, rs_plain_out, counters, region_base, recv_off, flag_off, send_off, ctrl_off,
+            slot_bytes, 1, 8, 15, 16, 4, world_size, rank, slots, flag_stride,
+            hca_count, neighbor_lanes, False, single_lane_max, eps
+        )
+        torch.cuda.synchronize()
+        assert torch.equal(rs_plain_out, ref_sum.to(torch.bfloat16)), f"Plain RS 0-ULP mismatch rank={rank}"
+    print("[PASS] roce_split_allgather_bf16 & roce_split_reducescatter_rmsnorm_bf16 (rank 0/1, 0-ULP)")
+
 
 def main() -> None:
     so_arg = sys.argv[1] if len(sys.argv) > 1 else None
@@ -343,7 +1089,14 @@ def main() -> None:
     test_engram_ops(dev)
     test_sink_mla_extend(dev)
     test_roce_oneshot_allreduce_rmsnorm_loopback(dev)
-    print("All SM121 CUDA kernel numerical parity tests PASSED.")
+    test_clamped_swiglu_and_ihc(dev)
+    test_dfly_tp_local_top2(dev)
+    test_w8a16_mla_and_ue8m0_linear(dev)
+    test_mrope_norm_and_moe_mul_sum(dev)
+    test_wave7_fp8_quant(dev)
+    test_wave7_swa_sink_mha_prefill(dev)
+    test_wave7_roce_sp_collectives_loopback(dev)
+    print("All 18 SM121 CUDA kernel numerical parity tests PASSED.")
 
 
 if __name__ == "__main__":

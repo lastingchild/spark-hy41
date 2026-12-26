@@ -124,7 +124,10 @@ def discover_files(
 def inspect_cubin(path: str, cuobjdump: str, docker: str | None) -> list[KernelReport]:
     rc, out, err = run_cmd([cuobjdump, "--dump-resource-usage", path], docker=docker)
     if rc != 0:
-        raise RuntimeError(f"cuobjdump failed for {path}: {err.strip()}")
+        msg = f"{out}\n{err}".strip()
+        if path.endswith(".so") and "does not contain device code" in msg:
+            return []
+        raise RuntimeError(f"cuobjdump failed for {path}: {msg}")
     reports: list[KernelReport] = []
     cur_fn: str | None = None
     for line in out.splitlines():
@@ -226,7 +229,10 @@ PTX_RG = re.compile(r"Used\s+(\d+)\s+registers")
 def do_cubin(p):
     pr = subprocess.run([cfg["cuobjdump"], "--dump-resource-usage", p], capture_output=True, text=True)
     if pr.returncode != 0:
-        raise RuntimeError(f"cuobjdump failed for {p}: {pr.stderr.strip()}")
+        msg = (pr.stdout + "\n" + pr.stderr).strip()
+        if p.endswith(".so") and "does not contain device code" in msg:
+            return []
+        raise RuntimeError(f"cuobjdump failed for {p}: {msg}")
     res, fn = [], None
     for ln in pr.stdout.splitlines():
         m = FUNC_RE.match(ln)
