@@ -23,8 +23,9 @@ Wave 13 implements the proven **Tencent AngelSpec (`arXiv:2607.25852v1`) + DFly2
 
 ## 2. Target-Aligned High-Think + Bilingual Prose + Code Rollout Collector
 
-- **`tools/rollout_dfly21_corpus.py`**:
-  - Collects live `T=0.9, top_p=1.0` trajectories from `tp2.sh` (`/v1/chat/completions`) mixing `High-think` (`enable_thinking=True, reasoning_effort="high"`, `65%`) and `no_think` (`enable_thinking=False, reasoning_effort="no_think"`, `35%`) across `ko_prose` (`35%`), `en_prose` (`25%`), `reasoning_math_swe` (`25%`), and `code_structured` (`15%` replay guard).
+- **`tools/build_dfly21_prompts_8k.py` & `tools/rollout_dfly21_corpus.py`**:
+  - `build_dfly21_prompts_8k.py` streams 7 ungated public HuggingFace datasets (`OpenThoughts-114k`, `Magpie-Pro-300K-Filtered`, `ultrachat_200k`, `Magicoder-OSS-Instruct-75K`, `hermes-function-calling-v1`, `evol-instruct-korean`, `KoAlpaca-v1.1a`) via Parquet CDN to build a globally deduplicated `8,000`-prompt manifest in the `35 : 25 : 20 : 20` ratio (`reasoning_math_swe` `2,800` [EN 75% / KO+CS 25%, High-think 85%], `en_prose` `2,000` [High-think 50%], `code_structured` `1,600` [EN 70% / KO->EN 30%, High-think 45%], `ko_prose` `1,600` [High-think 50%]), evenly interleaved so any pilot prefix (`600` rows) preserves the exact `35:25:20:20` mix.
+  - `rollout_dfly21_corpus.py` defaults to `--max-tokens 4096`, `--num-prompts 8000`, `T=0.9, top_p=1.0`, and supports sealed LiteLLM (`--via-litellm`), direct OpenRouter (`--openrouter`, `provider.only=["Tencent"]`), and local `tp2.sh`.
   - Preserves `<think>...</think>` spans and exact token IDs (`return_token_ids=True` with `/tokenize` and `AutoTokenizer` fallbacks), plus `--from-own-corpus docs/hy41_own_answers_corpus.json` offline conversion.
 
 ## 3. `2x DGX Spark TP=2` `DFly2.1` CPT Engine & Turnkey Launcher

@@ -25,6 +25,7 @@ SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-Hy4.1-flash}"
 MODEL="${MODEL:-$HOME/models/Xylolabs-Hy4.1-flash-NVFP4}"
 CACHE_DIR="${CACHE_DIR:-$HOME/.cache/spark-hy41-jit}"
 RUN_DIR="${DFLY21_RUN_DIR:-$HOME/runs/dfly21-cpt}"
+PROMPTS_JSONL="${DFLY21_PROMPTS_JSONL:-$RUN_DIR/prompts_8k_35_25_20_20.jsonl}"
 ROLLOUT_JSONL="${DFLY21_ROLLOUT_JSONL:-$RUN_DIR/rollouts_t09_highthink.jsonl}"
 SIDECAR_OUT="${DFLY_OVERRIDE_PATH:-$RUN_DIR/dfly21_override.safetensors}"
 TRAIN_CONTAINER="${TRAIN_CONTAINER_NAME:-hy41-dfly21-cpt}"
@@ -38,7 +39,7 @@ MIN_LR="${DFLY21_MIN_LR:-1.0e-6}"
 EPOCHS="${DFLY21_EPOCHS:-2}"
 MAX_STEPS="${DFLY21_MAX_STEPS:-0}"               # 0 = full epochs
 GRAD_ACCUM="${DFLY21_GRAD_ACCUM:-4}"
-MAX_SEQ_LEN="${DFLY21_MAX_SEQ_LEN:-4096}"
+MAX_SEQ_LEN="${DFLY21_MAX_SEQ_LEN:-4608}"
 NUM_ANCHORS="${DFLY21_NUM_ANCHORS:-48}"
 ANCHOR_CHUNK="${DFLY21_ANCHOR_CHUNK:-12}"
 TEMPERATURE="${DFLY21_TEMPERATURE:-0.9}"
@@ -47,8 +48,10 @@ LK_ETA="${DFLY21_LK_ETA:-3.0}"
 DPACE_ALPHA="${DFLY21_DPACE_ALPHA:-0.5}"
 E2E_TV_WEIGHT="${DFLY21_E2E_TV_WEIGHT:-0.5}"
 CONF_WEIGHT="${DFLY21_CONF_WEIGHT:-0.1}"
-NUM_PROMPTS="${DFLY21_NUM_PROMPTS:-2400}"
-HIGH_THINK_RATIO="${DFLY21_HIGH_THINK_RATIO:-0.65}"
+NUM_PROMPTS="${DFLY21_NUM_PROMPTS:-8000}"
+MAX_TOKENS="${DFLY21_MAX_TOKENS:-4096}"
+HIGH_THINK_RATIO="${DFLY21_HIGH_THINK_RATIO:-0.61}"
+USE_HF_PROMPTS="${DFLY21_USE_HF_PROMPTS:-1}"
 ROLLOUT_CONCURRENCY="${DFLY21_ROLLOUT_CONCURRENCY:-8}"
 TRAIN_KV_BYTES="${DFLY21_TRAIN_KV_BYTES:-4294967296}" # 4 GiB/rank frozen-target prefill KV pool -> ~40 GiB/rank free UMA for autograd
 
@@ -75,14 +78,36 @@ cmd="${1:-help}"
 shift || true
 
 case "$cmd" in
+  prompts)
+    mkdir -p "$RUN_DIR"
+    python3 "$ROOT/tools/build_dfly21_prompts_8k.py" \
+      --total "$NUM_PROMPTS" \
+      --cache-dir "$CACHE_DIR/hf_prompt_shards" \
+      --output "$PROMPTS_JSONL" \
+      "$@"
+    ;;
+
   rollout)
     mkdir -p "$RUN_DIR"
     _remote_mode=0
+    _has_custom_input=0
     for _arg in "$@"; do
       case "$_arg" in
         --openrouter|--via-litellm|--via-litellm=*) _remote_mode=1 ;;
+        --input-jsonl|--input-jsonl=*|--from-own-corpus|--from-own-corpus=*) _has_custom_input=1 ;;
       esac
     done
+    _input_args=()
+    if [ "$_has_custom_input" = "0" ] && [ "$USE_HF_PROMPTS" = "1" ]; then
+      if [ ! -s "$PROMPTS_JSONL" ] || [ "$(wc -l < "$PROMPTS_JSONL")" -lt "$NUM_PROMPTS" ]; then
+        echo "[prompts] Building deduplicated ${NUM_PROMPTS}-prompt 35:25:20:20 HF manifest -> $PROMPTS_JSONL..."
+        python3 "$ROOT/tools/build_dfly21_prompts_8k.py" \
+          --total "$NUM_PROMPTS" \
+          --cache-dir "$CACHE_DIR/hf_prompt_shards" \
+          --output "$PROMPTS_JSONL"
+      fi
+      _input_args=(--input-jsonl "$PROMPTS_JSONL")
+    fi
     _tok_args=()
     if [ -f "$MODEL/tokenizer_config.json" ]; then
       _tok_args=(--tokenizer "$MODEL")
@@ -91,22 +116,26 @@ case "$cmd" in
       _or_conc="${DFLY21_OR_CONCURRENCY:-32}"
       python3 "$ROOT/tools/rollout_dfly21_corpus.py" \
         "${_tok_args[@]}" \
+        "${_input_args[@]}" \
         --num-prompts "$NUM_PROMPTS" \
         --high-think-ratio "$HIGH_THINK_RATIO" \
         --temperature "$TEMPERATURE" \
         --top-p 1.0 \
+        --max-tokens "$MAX_TOKENS" \
         --concurrency "$_or_conc" \
         --output "$ROLLOUT_JSONL" \
         "$@"
     else
       python3 "$ROOT/tools/rollout_dfly21_corpus.py" \
         "${_tok_args[@]}" \
+        "${_input_args[@]}" \
         --base-url "http://${API_HOST}:${API_PORT}" \
         --model "$SERVED_MODEL_NAME" \
         --num-prompts "$NUM_PROMPTS" \
         --high-think-ratio "$HIGH_THINK_RATIO" \
         --temperature "$TEMPERATURE" \
         --top-p 1.0 \
+        --max-tokens "$MAX_TOKENS" \
         --concurrency "$ROLLOUT_CONCURRENCY" \
         --output "$ROLLOUT_JSONL" \
         "$@"
@@ -221,9 +250,10 @@ case "$cmd" in
 
   *)
     cat <<USAGE
-Usage: $0 <rollout|train|sync|serve> [extra args...]
+Usage: $0 <prompts|rollout|train|sync|serve> [extra args...]
 
 Commands:
+  prompts   Build deduplicated 8,000-prompt 35:25:20:20 JSONL from public HuggingFace datasets
   rollout   Collect T=0.9, top_p=1.0 High-think + ko/en prose + code rollouts from live tp2.sh
   train     Run 2x DGX Spark TP=2 DFly2.1 CPT (HeadwiseMuonAdamW + lk_hybrid + reach_worth + e2e_tv=0.5)
   sync      Copy consolidated dfly21_override.safetensors to both $HEAD and $WORKER
