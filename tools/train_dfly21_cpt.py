@@ -1849,8 +1849,14 @@ class VllmTP2TargetFeatureExtractor:
         }
 
 
-def load_rollouts_jsonl(path: Path, max_seq_len: int) -> list[dict[str, Any]]:
+def load_rollouts_jsonl(
+    path: Path,
+    max_seq_len: int,
+    tokenizer_dir: Path | None = None,
+    tokenizer_obj: Any = None,
+) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
+    hf_tok = tokenizer_obj
     with path.open("r", encoding="utf-8") as f:
         for line in f:
             line = line.strip()
@@ -1858,10 +1864,24 @@ def load_rollouts_jsonl(path: Path, max_seq_len: int) -> list[dict[str, Any]]:
                 continue
             obj = json.loads(line)
             ids = obj.get("token_ids")
+            p_len_raw = obj.get("prompt_len", 1)
+            if (not isinstance(ids, list) or not ids) and isinstance(obj.get("prompt_text"), str) and isinstance(obj.get("assistant_suffix"), str):
+                if hf_tok is None:
+                    if tokenizer_dir is None:
+                        raise RuntimeError(
+                            f"Rollout {obj.get('prompt_id')} has deferred_tokenize=True; pass tokenizer_dir (--model)"
+                        )
+                    from transformers import AutoTokenizer
+
+                    hf_tok = AutoTokenizer.from_pretrained(str(tokenizer_dir), trust_remote_code=True)
+                p_ids = [int(x) for x in hf_tok.encode(obj["prompt_text"], add_special_tokens=False)]
+                r_ids = [int(x) for x in hf_tok.encode(obj["assistant_suffix"], add_special_tokens=False)]
+                ids = p_ids + r_ids
+                p_len_raw = len(p_ids)
             if not isinstance(ids, list) or len(ids) < 16:
                 continue
             clipped = [int(x) for x in ids[:max_seq_len]]
-            p_len = min(int(obj.get("prompt_len", 1)), max(1, len(clipped) - 10))
+            p_len = min(int(p_len_raw), max(1, len(clipped) - 10))
             if len(clipped) - p_len < 9:
                 continue
             records.append(
@@ -2100,7 +2120,7 @@ def run_training_cli(argv: list[str] | None = None) -> int:
 
     if args.mode == "extract-cache":
         assert extractor is not None and args.rollouts is not None and args.cache_dir is not None
-        rollouts = load_rollouts_jsonl(args.rollouts, args.max_seq_len)
+        rollouts = load_rollouts_jsonl(args.rollouts, args.max_seq_len, tokenizer_dir=args.model)
         if rank == 0:
             args.cache_dir.mkdir(parents=True, exist_ok=True)
         rng = random.Random(args.seed)
@@ -2165,7 +2185,7 @@ def run_training_cli(argv: list[str] | None = None) -> int:
         dataset_items: list[Any] = sorted(args.cache_dir.glob("sample_*.pt"))
     else:
         assert args.rollouts is not None
-        dataset_items = load_rollouts_jsonl(args.rollouts, args.max_seq_len)
+        dataset_items = load_rollouts_jsonl(args.rollouts, args.max_seq_len, tokenizer_dir=args.model)
 
     if not dataset_items:
         raise RuntimeError("0 valid training trajectories found")

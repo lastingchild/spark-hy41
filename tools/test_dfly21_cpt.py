@@ -706,7 +706,7 @@ class TestDFly21CPTPipeline(unittest.TestCase):
         full_txt, r_txt, _ = rollout_mod.reconstruct_assistant_text(
             {"reasoning_content": "step 1", "content": "final answer"}
         )
-        self.assertEqual(full_txt, "<think>step 1</think>final answer")
+        self.assertEqual(full_txt, "<think>\nstep 1\n</think>\nfinal answer")
         self.assertEqual(r_txt, "step 1")
 
         own_corpus = REPO_ROOT / "docs" / "hy41_own_answers_corpus.json"
@@ -723,6 +723,153 @@ class TestDFly21CPTPipeline(unittest.TestCase):
                     loaded[0]["prompt_len"], len(loaded[0]["token_ids"]), 8, 16, rng
                 )
                 self.assertGreater(len(anchors), 0)
+
+
+    def test_08_openrouter_and_litellm_payloads_thinking_and_deferred_tokenize(self) -> None:
+        import http.server
+        import json as _json
+        import threading as _th
+
+        # 1. Verify OpenRouter & LiteLLM payload construction (`provider.only=['Tencent']` + `effort='high'`)
+        or_high = rollout_mod.build_chat_completion_payload(
+            backend="openrouter",
+            model="tencent/hy4.1-flash",
+            messages=[{"role": "user", "content": "안녕"}],
+            thinking_mode="high",
+            temperature=0.9,
+            top_p=1.0,
+            max_tokens=1024,
+            provider_pin="Tencent",
+            allow_fallbacks=False,
+        )
+        self.assertEqual(or_high["provider"], {"only": ["Tencent"], "allow_fallbacks": False})
+        self.assertEqual(or_high["reasoning"], {"enabled": True, "effort": "high"})
+        self.assertTrue(or_high["include_reasoning"])
+        self.assertNotIn("return_token_ids", or_high)
+
+        or_nothink = rollout_mod.build_chat_completion_payload(
+            backend="openrouter",
+            model="tencent/hy4.1-flash",
+            messages=[{"role": "user", "content": "hi"}],
+            thinking_mode="no_think",
+            temperature=0.9,
+            top_p=1.0,
+            max_tokens=512,
+        )
+        self.assertEqual(or_nothink["reasoning"], {"enabled": False})
+
+        ll_high = rollout_mod.build_chat_completion_payload(
+            backend="litellm",
+            model="openrouter-hy41-dfly21-cpt-test",
+            messages=[{"role": "user", "content": "추론 테스트"}],
+            thinking_mode="high",
+            temperature=0.9,
+            top_p=1.0,
+            max_tokens=1024,
+            provider_pin="Tencent",
+            allow_fallbacks=False,
+        )
+        self.assertEqual(ll_high["reasoning_effort"], "high")
+        self.assertEqual(
+            ll_high["extra_body"]["provider"],
+            {"only": ["Tencent"], "allow_fallbacks": False},
+        )
+        self.assertEqual(ll_high["extra_body"]["reasoning"], {"enabled": True, "effort": "high"})
+
+        # 2. Verify end-to-end mock LiteLLM HTTP proxy lifecycle (`/model/new`, `/v1/chat/completions`, `/model/delete`)
+        recorded: list[tuple[str, dict[str, Any], str]] = []
+
+        class _MockLiteLLMHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A003
+                return
+
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                body = _json.loads(self.rfile.read(length).decode("utf-8"))
+                auth = self.headers.get("Authorization", "")
+                recorded.append((self.path, body, auth))
+                if self.path in ("/model/new", "/model/delete"):
+                    resp_obj: dict[str, Any] = {"status": "ok"}
+                elif self.path in ("/v1/chat/completions", "/chat/completions"):
+                    is_high_req = body.get("reasoning_effort") == "high" or (
+                        isinstance(body.get("reasoning"), dict)
+                        and body["reasoning"].get("enabled")
+                    )
+                    resp_obj = {
+                        "choices": [
+                            {
+                                "finish_reason": "stop",
+                                "message": {
+                                    "role": "assistant",
+                                    "reasoning": "깊은 사고 단계 1 -> 단계 2" if is_high_req else "",
+                                    "content": "최종 한국어 산문 응답 본문입니다. " * 6,
+                                },
+                            }
+                        ],
+                        "usage": {"prompt_tokens": 42, "completion_tokens": 64},
+                    }
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                raw = _json.dumps(resp_obj, ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MockLiteLLMHandler)
+        port = srv.server_address[1]
+        th = _th.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                out_jsonl = Path(tmp) / "litellm_rollouts.jsonl"
+                rc = rollout_mod.main(
+                    [
+                        "--via-litellm",
+                        f"http://127.0.0.1:{port}",
+                        "--litellm-api-key",
+                        "sk-litellm-test-master",
+                        "--num-prompts",
+                        "4",
+                        "--min-response-tokens",
+                        "16",
+                        "--concurrency",
+                        "2",
+                        "--allow-deferred-tokenize",
+                        "--output",
+                        str(out_jsonl),
+                    ]
+                )
+                self.assertEqual(rc, 0)
+                paths_called = [p for p, _, _ in recorded]
+                self.assertEqual(paths_called[0], "/model/new")
+                self.assertEqual(paths_called[-1], "/model/delete")
+                new_body = recorded[0][1]
+                self.assertEqual(new_body["litellm_params"]["litellm_credential_name"], "openrouter")
+                self.assertEqual(
+                    new_body["litellm_params"]["extra_body"]["provider"],
+                    {"only": ["Tencent"], "allow_fallbacks": False},
+                )
+                self.assertFalse(new_body["model_info"]["discoverable"])
+                self.assertTrue(all(a == "Bearer sk-litellm-test-master" for _, _, a in recorded))
+
+                # Verify deferred tokenization resolves seamlessly inside `cpt.load_rollouts_jsonl`
+                class _StubHFTokenizer:
+                    def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+                        return [10 + (b % 100) for b in text.encode("utf-8")]
+
+                loaded = cpt.load_rollouts_jsonl(
+                    out_jsonl, max_seq_len=2048, tokenizer_obj=_StubHFTokenizer()
+                )
+                self.assertEqual(len(loaded), 4)
+                for row in loaded:
+                    self.assertGreater(len(row["token_ids"]), row["prompt_len"] + 20)
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == "__main__":

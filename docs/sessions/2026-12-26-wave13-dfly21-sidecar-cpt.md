@@ -38,7 +38,13 @@ Wave 13 implements the proven **Tencent AngelSpec (`arXiv:2607.25852v1`) + DFly2
     - `L_conf` (`0.1`) BCE calibration of `confidence_head` (`[1, 3200]`) against detached $T=0.9$ overlap acceptance $\alpha_{i,k}$.
   - **End-to-End Cluster Workflow**:
     ```bash
-    ./scripts/train_dfly21_tp2.sh rollout   # 1) collect T=0.9 High-think + ko/en prose + code rollouts
+    # Option 1A (Recommended, ~20 min, ~$0.45 for 2,400 rollouts): OpenRouter Tencent upstream via sealed LiteLLM
+    ./scripts/train_dfly21_tp2.sh rollout --via-litellm http://192.168.0.122:4000
+    # Option 1B: Direct OpenRouter API key (strictly pinned to provider.only=["Tencent"])
+    OPENROUTER_API_KEY=sk-or-... ./scripts/train_dfly21_tp2.sh rollout --openrouter
+    # Option 1C: Local tp2.sh server rollout
+    ./scripts/train_dfly21_tp2.sh rollout
+
     ./scripts/train_dfly21_tp2.sh train     # 2) run TP=2 CPT on HEAD+WORKER & sync consolidated BF16 sidecar
     ./scripts/train_dfly21_tp2.sh serve     # 3) relaunch tp2.sh with DFLY_OVERRIDE_PATH mounted :ro
     ```

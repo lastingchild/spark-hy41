@@ -77,16 +77,40 @@ shift || true
 case "$cmd" in
   rollout)
     mkdir -p "$RUN_DIR"
-    python3 "$ROOT/tools/rollout_dfly21_corpus.py" \
-      --base-url "http://${API_HOST}:${API_PORT}" \
-      --model "$SERVED_MODEL_NAME" \
-      --num-prompts "$NUM_PROMPTS" \
-      --high-think-ratio "$HIGH_THINK_RATIO" \
-      --temperature "$TEMPERATURE" \
-      --top-p 1.0 \
-      --concurrency "$ROLLOUT_CONCURRENCY" \
-      --output "$ROLLOUT_JSONL" \
-      "$@"
+    _remote_mode=0
+    for _arg in "$@"; do
+      case "$_arg" in
+        --openrouter|--via-litellm|--via-litellm=*) _remote_mode=1 ;;
+      esac
+    done
+    _tok_args=()
+    if [ -f "$MODEL/tokenizer_config.json" ]; then
+      _tok_args=(--tokenizer "$MODEL")
+    fi
+    if [ "$_remote_mode" = "1" ]; then
+      _or_conc="${DFLY21_OR_CONCURRENCY:-32}"
+      python3 "$ROOT/tools/rollout_dfly21_corpus.py" \
+        "${_tok_args[@]}" \
+        --num-prompts "$NUM_PROMPTS" \
+        --high-think-ratio "$HIGH_THINK_RATIO" \
+        --temperature "$TEMPERATURE" \
+        --top-p 1.0 \
+        --concurrency "$_or_conc" \
+        --output "$ROLLOUT_JSONL" \
+        "$@"
+    else
+      python3 "$ROOT/tools/rollout_dfly21_corpus.py" \
+        "${_tok_args[@]}" \
+        --base-url "http://${API_HOST}:${API_PORT}" \
+        --model "$SERVED_MODEL_NAME" \
+        --num-prompts "$NUM_PROMPTS" \
+        --high-think-ratio "$HIGH_THINK_RATIO" \
+        --temperature "$TEMPERATURE" \
+        --top-p 1.0 \
+        --concurrency "$ROLLOUT_CONCURRENCY" \
+        --output "$ROLLOUT_JSONL" \
+        "$@"
+    fi
     ;;
 
   train)

@@ -2,49 +2,54 @@
 # SPDX-License-Identifier: Apache-2.0
 """Target-Aligned High-Think + Bilingual Prose + Code Replay Rollout Collector for DFly2.1 CPT.
 
-Generates on-policy / live-target training trajectories from `Hy4.1-flash` (`scripts/tp2.sh`
-OpenAI-compatible endpoint) at the exact production sampling point (`temperature=0.9`,
-`top_p=1.0`) across the four domains required to raise `prose` and `<think>` acceptance
-without regressing `structured` (`7.86 tok/step`) or `code` (`4.61 tok/step`):
+Supports three rollout backends at `Hy4.1-flash`'s production sampling point (`temperature=0.9`,
+`top_p=1.0`):
 
-  1. `ko_prose`           (default 35%): Korean free-form essays, analysis, storytelling, dialogue
-  2. `en_prose`           (default 25%): English essays, creative prose, architectural critiques
-  3. `reasoning_math_swe` (default 25%): High-entropy `<think>` SWE, CUDA/systems, math proofs
-  4. `code_structured`    (default 15%): JSON schemas, SQL, Python/C++/CUDA code replay guard
+  1. Local `scripts/tp2.sh` vLLM server (`--base-url http://192.168.0.107:8100`, default)
+  2. Direct OpenRouter API (`--openrouter`, `OPENROUTER_API_KEY` or `--api-key`, pinned strictly
+     to `provider={"only": ["Tencent"], "allow_fallbacks": False}` at $0.035/1M in, $0.1405/1M out)
+  3. Sealed local LiteLLM proxy (`--via-litellm [http://192.168.0.122:4000]`), registering an
+     ephemeral `discoverable=False` OpenRouter deployment backed by LiteLLM's encrypted DB
+     credential (`litellm_credential_name="openrouter"`) and deleting it automatically in `finally:`
 
-Follows Tencent AngelSpec Table 6 (`arXiv:2607.25852v1`) & `pierrelouisdelx`'s `hb12_angelspec`
-recipe by mixing `High-think` (`enable_thinking=True, reasoning_effort="high"`, default 65%)
-and `no_think` (`enable_thinking=False, reasoning_effort="no_think"`, default 35%), while
-preserving `<think>...</think>` reasoning spans and exact prompt/response token IDs.
+Stratifies prompts across 4 domains to boost `prose` and `<think>` acceptance without regressing
+`structured` (`7.86 tok/step`) or `code` (`4.61 tok/step`), mixing `High-think` (`reasoning_effort="high"`,
+default 65%) and `no_think` (`reasoning_effort="no_think"`, default 35%) per AngelSpec Table 6
+(`arXiv:2607.25852v1`) & `pierrelouisdelx`'s `hb12_angelspec` recipe.
 
 Examples:
-  # 1) Offline zero-server conversion from repo's 80-rollout own-answer corpus (smoke test):
+  # A) Fast 32-way OpenRouter harvest via sealed local LiteLLM (~20 min & ~$0.45 for 2,400 rollouts):
   python3 tools/rollout_dfly21_corpus.py \\
-      --from-own-corpus docs/hy41_own_answers_corpus.json \\
-      --tokenizer /models/hy41 \\
-      --output /tmp/dfly21_smoke_rollouts.jsonl
+      --via-litellm http://192.168.0.122:4000 \\
+      --tokenizer ~/models/Xylolabs-Hy4.1-flash-NVFP4 \\
+      --num-prompts 2400 --concurrency 32 \\
+      --output ~/runs/dfly21-cpt/rollouts_t09_highthink.jsonl
 
-  # 2) Live 2,400-rollout collection against running 2x DGX Spark TP=2 server:
+  # B) Direct OpenRouter API key harvest (pinned to official Tencent upstream):
+  OPENROUTER_API_KEY=sk-or-... python3 tools/rollout_dfly21_corpus.py \\
+      --openrouter --tokenizer ~/models/Xylolabs-Hy4.1-flash-NVFP4 \\
+      --num-prompts 2400 --concurrency 32 \\
+      --output ~/runs/dfly21-cpt/rollouts_t09_highthink.jsonl
+
+  # C) Local 2x DGX Spark TP=2 vLLM server harvest:
   python3 tools/rollout_dfly21_corpus.py \\
-      --base-url http://192.168.0.107:8100 \\
-      --model Hy4.1-flash \\
-      --num-prompts 2400 \\
-      --high-think-ratio 0.65 \\
-      --temperature 0.9 --top-p 1.0 \\
-      --max-tokens 2048 --concurrency 8 \\
-      --output ~/datasets/hy41_dfly21_rollouts.jsonl
+      --base-url http://192.168.0.107:8100 --model Hy4.1-flash \\
+      --num-prompts 2400 --concurrency 8 \\
+      --output ~/runs/dfly21-cpt/rollouts_t09_highthink.jsonl
 """
 
 from __future__ import annotations
 
 import argparse
 from collections import Counter
+from contextlib import nullcontext
 import concurrent.futures
 import hashlib
 import json
 import os
 from pathlib import Path
 import random
+import subprocess
 import sys
 import threading
 import time
@@ -56,6 +61,16 @@ USER_AGENT = (
     "Mozilla/5.0 (compatible; Google-Agent; "
     "+https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)"
 )
+
+OPENROUTER_BASE = "https://openrouter.ai/api/v1"
+DEFAULT_LITELLM_URL = "http://192.168.0.122:4000"
+DEFAULT_OR_MODEL = "tencent/hy4.1-flash"
+DEFAULT_LOCAL_MODEL = "Hy4.1-flash"
+HY41_EOS_TOKEN = "<|hy_place▁holder▁no▁2|>"
+
+# Official OpenRouter `Tencent` upstream pricing ($/1M tokens) for live spend reporting
+TENCENT_INPUT_USD_PER_M = 0.0350
+TENCENT_OUTPUT_USD_PER_M = 0.1405
 
 DEFAULT_DOMAIN_WEIGHTS: dict[str, float] = {
     "ko_prose": 0.35,
@@ -175,7 +190,6 @@ def build_stratified_prompts(
     records: list[dict[str, Any]] = []
     for idx in range(num_prompts):
         domain = rng.choices(domains, weights=weights, k=1)[0]
-        # Reasoning prompts default strongly toward High-think; structured/code mixes both.
         if domain == "reasoning_math_swe":
             p_high = max(high_think_ratio, 0.85)
         elif domain == "code_structured":
@@ -262,7 +276,6 @@ def load_external_prompts(
                 content = str(m.get("content") or m.get("value") or "")
                 if role in ("system", "user") or (role == "assistant" and norm_msgs and norm_msgs[-1]["role"] == "user"):
                     norm_msgs.append({"role": role, "content": content})
-            # Keep up through the last user turn as prompt context
             while norm_msgs and norm_msgs[-1]["role"] == "assistant":
                 norm_msgs.pop()
             if not norm_msgs:
@@ -290,178 +303,574 @@ def load_external_prompts(
     return out
 
 
-class LocalOrRemoteTokenizer:
-    """Reconstructs exact prompt + `<think>...</think>` response token IDs when server omits them."""
+# -----------------------------------------------------------------------------
+# OpenRouter & Sealed LiteLLM Proxy Support (`provider.only=["Tencent"]`)
+# -----------------------------------------------------------------------------
 
-    def __init__(self, tokenizer_path: str | None, base_url: str | None, model: str | None) -> None:
-        self.base_url = base_url.rstrip("/") if base_url else None
-        self.model = model
-        self._hf_tok = None
+
+def resolve_openrouter_api_key(explicit_key: str | None) -> str:
+    for cand in (
+        explicit_key,
+        os.environ.get("OPENROUTER_API_KEY"),
+        os.environ.get("OR_API_KEY"),
+    ):
+        if cand and cand.strip():
+            return cand.strip()
+    raise RuntimeError(
+        "Missing OpenRouter API key: pass `--api-key` or set `OPENROUTER_API_KEY` "
+        "(or use `--via-litellm` to use LiteLLM's sealed `openrouter` credential)."
+    )
+
+
+def resolve_litellm_master_key(explicit_key: str | None = None) -> str:
+    for cand in (
+        explicit_key,
+        os.environ.get("LITELLM_API_KEY"),
+        os.environ.get("LITELLM_MASTER_KEY"),
+    ):
+        if cand and cand.strip():
+            return cand.strip()
+    candidates = [
+        Path.home() / "repos" / "silver-brick" / ".venv" / "bin" / "python",
+    ]
+    for py in candidates:
+        if py.is_file():
+            out = subprocess.check_output(
+                [
+                    str(py),
+                    "-c",
+                    "import keyring, sys; k = keyring.get_password('local_llm', 'api_key'); "
+                    "assert k, 'missing local_llm/api_key'; sys.stdout.write(k)",
+                ],
+                text=True,
+            ).strip()
+            if out:
+                return out
+    try:
+        import keyring  # type: ignore
+
+        k = keyring.get_password("local_llm", "api_key")
+        if k:
+            return k
+    except Exception:
+        pass
+    raise RuntimeError(
+        "Could not resolve LiteLLM master key: pass `--litellm-api-key`, set `LITELLM_API_KEY`, "
+        "or configure `keyring` (`local_llm` / `api_key`)."
+    )
+
+
+class EphemeralLiteLLMOpenRouterModel:
+    """Registers an unexposed (`discoverable=False`) OpenRouter deployment in LiteLLM
+    using LiteLLM's encrypted DB credential (`openrouter`) and deletes it on exit."""
+
+    def __init__(
+        self,
+        litellm_url: str,
+        master_key: str,
+        or_model: str = DEFAULT_OR_MODEL,
+        provider_pin: str | None = "Tencent",
+        allow_fallbacks: bool = False,
+        credential_name: str = "openrouter",
+    ) -> None:
+        self.litellm_url = litellm_url.rstrip("/")
+        self.master_key = master_key
+        self.or_model = or_model
+        self.provider_pin = provider_pin
+        self.allow_fallbacks = bool(allow_fallbacks)
+        self.credential_name = credential_name
+        ts_ms = int(time.time() * 1000)
+        self.model_alias = f"openrouter-hy41-dfly21-cpt-{ts_ms}"
+        self.model_db_id = f"or-hy41-dfly21-cpt-{ts_ms}"
+
+    def _admin_post(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
+        req = urllib.request.Request(
+            f"{self.litellm_url}{path}",
+            data=json.dumps(body).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {self.master_key}",
+                "User-Agent": USER_AGENT,
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    def __enter__(self) -> str:
+        litellm_params: dict[str, Any] = {
+            "model": (
+                self.or_model
+                if self.or_model.startswith("openrouter/")
+                else f"openrouter/{self.or_model}"
+            ),
+            "litellm_credential_name": self.credential_name,
+        }
+        if self.provider_pin:
+            litellm_params["extra_body"] = {
+                "provider": {
+                    "only": [self.provider_pin],
+                    "allow_fallbacks": self.allow_fallbacks,
+                }
+            }
+        body = {
+            "model_name": self.model_alias,
+            "litellm_params": litellm_params,
+            "model_info": {
+                "id": self.model_db_id,
+                "supports_reasoning": True,
+                "discoverable": False,
+                "max_input_tokens": 1048576,
+            },
+        }
+        self._admin_post("/model/new", body)
+        return self.model_alias
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        try:
+            self._admin_post("/model/delete", {"id": self.model_db_id})
+        except Exception as cleanup_err:
+            print(
+                f"[warn] ephemeral LiteLLM model cleanup ({self.model_db_id}): {cleanup_err}",
+                file=sys.stderr,
+            )
+
+
+def build_chat_completion_payload(
+    *,
+    backend: str,
+    model: str,
+    messages: list[dict[str, str]],
+    thinking_mode: str,
+    temperature: float,
+    top_p: float,
+    max_tokens: int,
+    provider_pin: str | None = "Tencent",
+    allow_fallbacks: bool = False,
+) -> dict[str, Any]:
+    """Build backend-exact request body preserving `reasoning_effort='high'` / `'no_think'`."""
+    is_high = thinking_mode == "high"
+    payload: dict[str, Any] = {
+        "model": model,
+        "messages": messages,
+        "temperature": float(temperature),
+        "top_p": float(top_p),
+        "max_tokens": int(max_tokens),
+        "stream": False,
+    }
+    if backend == "openrouter":
+        payload["include_reasoning"] = True
+        payload["reasoning"] = (
+            {"enabled": True, "effort": "high"} if is_high else {"enabled": False}
+        )
+        if provider_pin:
+            payload["provider"] = {
+                "only": [provider_pin],
+                "allow_fallbacks": bool(allow_fallbacks),
+            }
+    elif backend == "litellm":
+        extra_body: dict[str, Any] = {
+            "include_reasoning": True,
+            "reasoning": (
+                {"enabled": True, "effort": "high"} if is_high else {"enabled": False}
+            ),
+        }
+        if provider_pin:
+            extra_body["provider"] = {
+                "only": [provider_pin],
+                "allow_fallbacks": bool(allow_fallbacks),
+            }
+        payload["extra_body"] = extra_body
+        payload["reasoning_effort"] = "high" if is_high else "none"
+    else:
+        payload["return_token_ids"] = True
+        payload["chat_template_kwargs"] = hy41_thinking_kwargs(thinking_mode)
+    return payload
+
+
+def format_hy41_chat_segments(
+    messages: list[dict[str, str]],
+    content: str,
+    reasoning: str,
+    thinking_mode: str,
+    finish_reason: str | None = "stop",
+) -> tuple[str, str, str]:
+    """Render exact `Hy4.1-flash` `(prompt_prefix, assistant_suffix, full_transcript)`.
+
+    Follows `tools/openrouter_reference.py:_format_hy41_chat_turn`:
+      - Never appends EOS (`<|hy_place▁holder▁no▁2|>`) when `finish_reason == 'length'`.
+      - Never closes `</think>` when truncated inside `<think>` (`content == ''`).
+      - Handles inline `<think>...</think>` if the upstream did not split `reasoning`.
+    """
+    if not reasoning and content.startswith("<think>"):
+        end_tag = "</think>"
+        pos = content.find(end_tag)
+        if pos != -1:
+            reasoning = content[len("<think>") : pos].strip("\n")
+            content = content[pos + len(end_tag) :].lstrip("\n")
+        else:
+            reasoning = content[len("<think>") :].lstrip("\n")
+            content = ""
+
+    parts: list[str] = ["<|startoftext|>"]
+    for m in messages:
+        role = m.get("role", "user")
+        txt = m.get("content", "")
+        if role == "system":
+            parts.append(f"<|hy_System|>{txt}")
+        elif role == "user":
+            parts.append(f"<|hy_User|>{txt}")
+        elif role == "assistant":
+            parts.append(f"<|hy_Assistant|>{txt}{HY41_EOS_TOKEN}")
+    parts.append("<|hy_Assistant|>")
+    prompt_prefix = "".join(parts)
+
+    is_truncated = finish_reason == "length"
+    eos = "" if is_truncated else HY41_EOS_TOKEN
+    if thinking_mode == "high":
+        if content or not is_truncated:
+            assistant_suffix = f"<think>\n{reasoning}\n</think>\n{content}{eos}"
+        else:
+            assistant_suffix = f"<think>\n{reasoning}"
+    else:
+        assistant_suffix = f"<think>\n\n</think>\n{content}{eos}"
+    return prompt_prefix, assistant_suffix, prompt_prefix + assistant_suffix
+
+
+def reconstruct_assistant_text(message: dict[str, Any]) -> tuple[str, str, str]:
+    content = str(message.get("content") or "")
+    reasoning = str(message.get("reasoning") or message.get("reasoning_content") or "")
+    if reasoning and "<think>" not in content:
+        full_text = f"<think>\n{reasoning}\n</think>\n{content}" if content else f"<think>\n{reasoning}"
+    else:
+        full_text = content
+    return full_text, reasoning, content
+
+
+class LocalOrRemoteTokenizer:
+    """Exact chat-template tokenizer with zero-double-`<think>` deduplication & deferred fallback."""
+
+    def __init__(
+        self,
+        tokenizer_path: str | None,
+        local_vllm_url: str | None = None,
+        local_vllm_model: str | None = None,
+        allow_deferred: bool = False,
+    ) -> None:
+        self.local_vllm_url = local_vllm_url.rstrip("/") if local_vllm_url else None
+        self.local_vllm_model = local_vllm_model
+        self.allow_deferred = bool(allow_deferred)
+        self._hf_tok: Any = None
         self._lock = threading.Lock()
         if tokenizer_path:
-            from transformers import AutoTokenizer
+            try:
+                from transformers import AutoTokenizer
 
-            self._hf_tok = AutoTokenizer.from_pretrained(tokenizer_path, trust_remote_code=True)
+                self._hf_tok = AutoTokenizer.from_pretrained(tokenizer_path, trust_remote_code=True)
+            except ImportError:
+                if not self.allow_deferred:
+                    raise
 
-    def encode_chat_turn(
+    @property
+    def can_tokenize_now(self) -> bool:
+        return self._hf_tok is not None or bool(self.local_vllm_url and self.local_vllm_model)
+
+    def encode_hy41_turn(
         self,
         messages: list[dict[str, str]],
-        assistant_full_text: str,
+        content: str,
+        reasoning: str,
         thinking_mode: str,
-    ) -> tuple[list[int], list[int]]:
+        finish_reason: str | None,
+    ) -> tuple[list[int] | None, list[int] | None, str, str]:
+        prompt_str, asst_suffix, full_transcript = format_hy41_chat_segments(
+            messages, content, reasoning, thinking_mode, finish_reason
+        )
         tkwargs = hy41_thinking_kwargs(thinking_mode)
+
         if self._hf_tok is not None:
             with self._lock:
+                rendered_prompt: str | None = None
                 try:
-                    prompt_ids = list(
+                    rendered_prompt = str(
                         self._hf_tok.apply_chat_template(
                             messages,
-                            tokenize=True,
+                            tokenize=False,
                             add_generation_prompt=True,
                             **tkwargs,
                         )
                     )
-                except TypeError:
-                    prompt_ids = list(
-                        self._hf_tok.apply_chat_template(
-                            messages,
-                            tokenize=True,
-                            add_generation_prompt=True,
-                        )
-                    )
-                resp_ids = list(self._hf_tok.encode(assistant_full_text, add_special_tokens=False))
-                eos_id = getattr(self._hf_tok, "eos_token_id", None)
-                if isinstance(eos_id, int) and (not resp_ids or resp_ids[-1] != eos_id):
-                    resp_ids.append(eos_id)
-                return [int(x) for x in prompt_ids], [int(x) for x in resp_ids]
+                except Exception:
+                    rendered_prompt = None
 
-        if self.base_url and self.model:
-            p_payload = {
-                "model": self.model,
-                "messages": messages,
-                "add_generation_prompt": True,
-                "chat_template_kwargs": tkwargs,
-            }
-            p_resp = _http_post_json(f"{self.base_url}/tokenize", p_payload, timeout=60.0)
-            prompt_ids = [int(x) for x in p_resp["tokens"]]
-            r_payload = {
-                "model": self.model,
-                "prompt": assistant_full_text,
-                "add_special_tokens": False,
-            }
-            r_resp = _http_post_json(f"{self.base_url}/tokenize", r_payload, timeout=60.0)
-            resp_ids = [int(x) for x in r_resp["tokens"]]
-            return prompt_ids, resp_ids
+                if rendered_prompt:
+                    # Deduplicate any `<think>` prefix already emitted by `apply_chat_template`
+                    rem = asst_suffix
+                    for pfx in ("<think>\n\n</think>\n", "<think>\n", "<think>"):
+                        if rendered_prompt.endswith(pfx) and rem.startswith(pfx):
+                            rem = rem[len(pfx) :]
+                            break
+                    p_ids = [int(x) for x in self._hf_tok.encode(rendered_prompt, add_special_tokens=False)]
+                    r_ids = [int(x) for x in self._hf_tok.encode(rem, add_special_tokens=False)]
+                    return p_ids, r_ids, rendered_prompt, rem
+
+                p_ids = [int(x) for x in self._hf_tok.encode(prompt_str, add_special_tokens=False)]
+                r_ids = [int(x) for x in self._hf_tok.encode(asst_suffix, add_special_tokens=False)]
+                return p_ids, r_ids, prompt_str, asst_suffix
+
+        if self.local_vllm_url and self.local_vllm_model:
+            p_resp = _http_post_json(
+                f"{self.local_vllm_url}/tokenize",
+                {"model": self.local_vllm_model, "prompt": prompt_str, "add_special_tokens": False},
+                timeout=60.0,
+            )
+            r_resp = _http_post_json(
+                f"{self.local_vllm_url}/tokenize",
+                {"model": self.local_vllm_model, "prompt": asst_suffix, "add_special_tokens": False},
+                timeout=60.0,
+            )
+            return (
+                [int(x) for x in p_resp["tokens"]],
+                [int(x) for x in r_resp["tokens"]],
+                prompt_str,
+                asst_suffix,
+            )
+
+        if self.allow_deferred:
+            return None, None, prompt_str, asst_suffix
 
         raise RuntimeError(
-            "Neither server `return_token_ids`, `--tokenizer`, nor `/tokenize` endpoint available."
+            "Remote OpenRouter/LiteLLM mode requires `--tokenizer /path/to/Hy4.1-flash` "
+            "(or `--allow-deferred-tokenize` to tokenize inside the Spark container during training)."
         )
 
     def encode_plain_text(self, text: str) -> list[int]:
         if self._hf_tok is not None:
             with self._lock:
                 return [int(x) for x in self._hf_tok.encode(text, add_special_tokens=False)]
-        if self.base_url and self.model:
+        if self.local_vllm_url and self.local_vllm_model:
             resp = _http_post_json(
-                f"{self.base_url}/tokenize",
-                {"model": self.model, "prompt": text, "add_special_tokens": False},
+                f"{self.local_vllm_url}/tokenize",
+                {"model": self.local_vllm_model, "prompt": text, "add_special_tokens": False},
                 timeout=60.0,
             )
             return [int(x) for x in resp["tokens"]]
-        # Deterministic byte-level fallback ONLY for offline unit-test smoke without HF weights
         return [int(b) + 256 for b in text.encode("utf-8")]
 
 
-def _http_post_json(url: str, payload: dict[str, Any], timeout: float = 300.0) -> dict[str, Any]:
+def _http_post_json(
+    url: str,
+    payload: dict[str, Any],
+    *,
+    api_key: str | None = None,
+    extra_headers: dict[str, str] | None = None,
+    timeout: float = 300.0,
+) -> dict[str, Any]:
+    headers = {
+        "Content-Type": "application/json",
+        "User-Agent": USER_AGENT,
+    }
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    if extra_headers:
+        headers.update(extra_headers)
     req = urllib.request.Request(
         url,
         data=json.dumps(payload).encode("utf-8"),
-        headers={
-            "Content-Type": "application/json",
-            "User-Agent": USER_AGENT,
-        },
+        headers=headers,
         method="POST",
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 
-def reconstruct_assistant_text(message: dict[str, Any]) -> tuple[str, str, str]:
-    content = str(message.get("content") or "")
-    reasoning = str(message.get("reasoning_content") or message.get("reasoning") or "")
-    if reasoning and "<think>" not in content:
-        full_text = f"<think>{reasoning}</think>{content}"
-    else:
-        full_text = content
-    return full_text, reasoning, content
+def _chat_completions_url(base_url: str) -> str:
+    b = base_url.rstrip("/")
+    if b.endswith("/v1"):
+        return f"{b}/chat/completions"
+    return f"{b}/v1/chat/completions"
 
 
 def collect_one_rollout(
     item: dict[str, Any],
     *,
+    backend: str,
     base_url: str,
+    api_key: str | None,
     model: str,
+    provider_pin: str | None,
+    allow_fallbacks: bool,
     temperature: float,
     top_p: float,
     max_tokens: int,
     request_timeout: float,
+    retries: int,
     tok_helper: LocalOrRemoteTokenizer,
 ) -> dict[str, Any]:
+    payload = build_chat_completion_payload(
+        backend=backend,
+        model=model,
+        messages=item["messages"],
+        thinking_mode=item["thinking_mode"],
+        temperature=temperature,
+        top_p=top_p,
+        max_tokens=max_tokens,
+        provider_pin=provider_pin,
+        allow_fallbacks=allow_fallbacks,
+    )
+    url = _chat_completions_url(base_url)
+
+    resp: dict[str, Any] | None = None
+    last_err: Exception | None = None
     t0 = time.monotonic()
-    tkwargs = hy41_thinking_kwargs(item["thinking_mode"])
-    payload: dict[str, Any] = {
-        "model": model,
-        "messages": item["messages"],
-        "temperature": float(temperature),
-        "top_p": float(top_p),
-        "max_tokens": int(max_tokens),
-        "stream": False,
-        "return_token_ids": True,
-        "chat_template_kwargs": tkwargs,
-    }
-    url = f"{base_url.rstrip('/')}/v1/chat/completions"
-    try:
-        resp = _http_post_json(url, payload, timeout=request_timeout)
-    except urllib.error.HTTPError as exc:
-        # Retry once without `return_token_ids` if an older proxy rejects the extra field
-        if exc.code == 400:
-            payload.pop("return_token_ids", None)
-            resp = _http_post_json(url, payload, timeout=request_timeout)
-        else:
+
+    for attempt in range(max(1, retries)):
+        try:
+            resp = _http_post_json(url, payload, api_key=api_key, timeout=request_timeout)
+            break
+        except urllib.error.HTTPError as exc:
+            err_body = ""
+            try:
+                err_body = exc.read().decode("utf-8", errors="ignore")[:300]
+            except Exception:
+                pass
+            last_err = RuntimeError(f"HTTP {exc.code}: {err_body}")
+            if exc.code in (429, 500, 502, 503, 504) and attempt + 1 < retries:
+                time.sleep(min(20.0, 1.5 * (2 ** attempt)))
+                continue
+            if exc.code == 400:
+                if "return_token_ids" in payload:
+                    payload.pop("return_token_ids", None)
+                    continue
+                if backend == "litellm" and "reasoning_effort" in payload:
+                    payload.pop("reasoning_effort", None)
+                    continue
+                if (
+                    backend in ("openrouter", "litellm")
+                    and isinstance(payload.get("reasoning"), dict)
+                    and "effort" in payload["reasoning"]
+                ):
+                    payload["reasoning"] = {"enabled": item["thinking_mode"] == "high"}
+                    continue
+            raise last_err from exc
+        except Exception as exc:
+            last_err = exc
+            if attempt + 1 < retries:
+                time.sleep(min(15.0, 1.5 * (attempt + 1)))
+                continue
             raise
 
+    if resp is None:
+        assert last_err is not None
+        raise last_err
+
+    elapsed = time.monotonic() - t0
     choice = (resp.get("choices") or [{}])[0]
     msg = choice.get("message") or {}
+    finish_reason = choice.get("finish_reason")
     full_text, reasoning_text, answer_text = reconstruct_assistant_text(msg)
+    usage = resp.get("usage") or {}
+    usage_in = int(usage.get("prompt_tokens") or 0)
+    usage_out = int(usage.get("completion_tokens") or 0)
 
     prompt_ids = resp.get("prompt_token_ids") or choice.get("prompt_token_ids")
     resp_ids = choice.get("token_ids")
     if isinstance(prompt_ids, list) and isinstance(resp_ids, list) and prompt_ids and resp_ids:
-        p_ids = [int(x) for x in prompt_ids]
-        r_ids = [int(x) for x in resp_ids]
+        p_ids: list[int] | None = [int(x) for x in prompt_ids]
+        r_ids: list[int] | None = [int(x) for x in resp_ids]
+        prompt_str, asst_suffix, _ = format_hy41_chat_segments(
+            item["messages"], answer_text, reasoning_text, item["thinking_mode"], finish_reason
+        )
     else:
-        p_ids, r_ids = tok_helper.encode_chat_turn(
-            item["messages"], full_text, item["thinking_mode"]
+        p_ids, r_ids, prompt_str, asst_suffix = tok_helper.encode_hy41_turn(
+            item["messages"],
+            answer_text,
+            reasoning_text,
+            item["thinking_mode"],
+            finish_reason,
         )
 
-    elapsed = time.monotonic() - t0
+    eff_p_len = len(p_ids) if p_ids is not None else usage_in
+    eff_r_len = len(r_ids) if r_ids is not None else usage_out
+    est_cost_usd = 0.0
+    if backend in ("openrouter", "litellm"):
+        in_tok_m = (usage_in or eff_p_len) / 1.0e6
+        out_tok_m = (usage_out or eff_r_len) / 1.0e6
+        est_cost_usd = in_tok_m * TENCENT_INPUT_USD_PER_M + out_tok_m * TENCENT_OUTPUT_USD_PER_M
+
     return {
         "schema": "hy41_dfly21_rollout_v1",
+        "source_backend": backend,
+        "provider_pin": provider_pin if backend in ("openrouter", "litellm") else "local_vllm",
         "prompt_id": item["prompt_id"],
         "domain": item["domain"],
         "thinking_mode": item["thinking_mode"],
         "temperature": float(temperature),
         "top_p": float(top_p),
-        "finish_reason": choice.get("finish_reason"),
-        "prompt_len": len(p_ids),
-        "response_len": len(r_ids),
-        "total_len": len(p_ids) + len(r_ids),
+        "finish_reason": finish_reason,
+        "prompt_len": int(eff_p_len),
+        "response_len": int(eff_r_len),
+        "total_len": int(eff_p_len + eff_r_len),
+        "usage_prompt_tokens": usage_in,
+        "usage_completion_tokens": usage_out,
+        "est_cost_usd": round(est_cost_usd, 7),
         "has_think_span": bool(reasoning_text or "<think>" in full_text),
+        "deferred_tokenize": p_ids is None or r_ids is None,
         "elapsed_s": round(elapsed, 3),
-        "token_ids": p_ids + r_ids,
+        "token_ids": (p_ids + r_ids) if (p_ids is not None and r_ids is not None) else None,
+        "prompt_text": prompt_str,
+        "assistant_suffix": asst_suffix,
+        "reasoning_text": reasoning_text,
+        "content_text": answer_text,
         "messages": item["messages"],
         "assistant_text": full_text,
     }
+
+
+def retokenize_rollouts_jsonl(
+    input_path: Path,
+    output_path: Path,
+    tok_helper: LocalOrRemoteTokenizer,
+    min_response_tokens: int,
+) -> int:
+    if not tok_helper.can_tokenize_now:
+        raise RuntimeError("--retokenize-jsonl requires a valid `--tokenizer` checkpoint path")
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = output_path.with_suffix(output_path.suffix + ".tmp")
+    kept = 0
+    with input_path.open("r", encoding="utf-8") as in_f, tmp_path.open("w", encoding="utf-8") as out_f:
+        for line in in_f:
+            line = line.strip()
+            if not line:
+                continue
+            rec = json.loads(line)
+            if isinstance(rec.get("token_ids"), list) and rec["token_ids"]:
+                if int(rec.get("response_len", 0)) >= min_response_tokens:
+                    rec["deferred_tokenize"] = False
+                    out_f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                    kept += 1
+                continue
+            p_ids, r_ids, p_str, a_suf = tok_helper.encode_hy41_turn(
+                rec["messages"],
+                str(rec.get("content_text") or ""),
+                str(rec.get("reasoning_text") or ""),
+                str(rec.get("thinking_mode") or "high"),
+                rec.get("finish_reason"),
+            )
+            assert p_ids is not None and r_ids is not None
+            if len(r_ids) < min_response_tokens:
+                continue
+            rec["token_ids"] = p_ids + r_ids
+            rec["prompt_len"] = len(p_ids)
+            rec["response_len"] = len(r_ids)
+            rec["total_len"] = len(p_ids) + len(r_ids)
+            rec["prompt_text"] = p_str
+            rec["assistant_suffix"] = a_suf
+            rec["deferred_tokenize"] = False
+            out_f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            kept += 1
+    tmp_path.replace(output_path)
+    return kept
 
 
 def convert_own_answers_corpus(
@@ -512,6 +921,7 @@ def convert_own_answers_corpus(
                         "response_len": len(t_ids) - p_len,
                         "total_len": len(t_ids),
                         "has_think_span": tmode == "high",
+                        "deferred_tokenize": False,
                         "token_ids": t_ids,
                     }
                     out_f.write(json.dumps(rec, ensure_ascii=False) + "\n")
@@ -536,6 +946,7 @@ def convert_own_answers_corpus(
                         "response_len": len(r_ids),
                         "total_len": len(p_ids) + len(r_ids),
                         "has_think_span": "<think>" in r_txt,
+                        "deferred_tokenize": False,
                         "token_ids": p_ids + r_ids,
                     }
                     out_f.write(json.dumps(rec, ensure_ascii=False) + "\n")
@@ -564,6 +975,7 @@ def convert_own_answers_corpus(
                 "response_len": len(t_ids) - eff_p_len,
                 "total_len": len(t_ids),
                 "has_think_span": "<think>" in text,
+                "deferred_tokenize": False,
                 "token_ids": t_ids,
             }
             out_f.write(json.dumps(rec, ensure_ascii=False) + "\n")
@@ -573,29 +985,108 @@ def convert_own_answers_corpus(
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--base-url", default=f"http://{os.environ.get('API_HOST', '192.168.0.107')}:{os.environ.get('API_PORT', '8100')}")
-    ap.add_argument("--model", default=os.environ.get("SERVED_MODEL_NAME", "Hy4.1-flash"))
-    ap.add_argument("--tokenizer", default=None, help="Local HF checkpoint dir (e.g. $MODEL) for exact offline chat-template tokenization")
+    ap.add_argument(
+        "--base-url",
+        default=None,
+        help="Target server URL (defaults to local tp2.sh, or https://openrouter.ai/api/v1 with --openrouter)",
+    )
+    ap.add_argument(
+        "--model",
+        default=None,
+        help="Served model name (defaults to 'Hy4.1-flash' locally or 'tencent/hy4.1-flash' on OpenRouter/LiteLLM)",
+    )
+    ap.add_argument(
+        "--openrouter",
+        action="store_true",
+        help="Harvest directly from OpenRouter (`tencent/hy4.1-flash`, `provider.only=['Tencent']`)",
+    )
+    ap.add_argument(
+        "--api-key",
+        default=None,
+        help="Explicit API key (defaults to $OPENROUTER_API_KEY in --openrouter mode)",
+    )
+    ap.add_argument(
+        "--via-litellm",
+        nargs="?",
+        const=os.environ.get("LITELLM_URL", DEFAULT_LITELLM_URL),
+        default=None,
+        metavar="LITELLM_URL",
+        help=f"Harvest via sealed local LiteLLM proxy (default {DEFAULT_LITELLM_URL}) using encrypted 'openrouter' credential",
+    )
+    ap.add_argument("--litellm-api-key", default=None, help="Optional LiteLLM master key ($LITELLM_API_KEY or keyring fallback)")
+    ap.add_argument("--litellm-credential", default="openrouter", help="LiteLLM encrypted credential name (default: 'openrouter')")
+    ap.add_argument("--provider-pin", default="Tencent", help="OpenRouter upstream provider pin (default: 'Tencent'; '' to unpin)")
+    ap.add_argument("--allow-fallbacks", action="store_true", help="Allow OpenRouter fallback hosts (disabled by default to prevent 1.6-4.3x price jump)")
+    ap.add_argument("--tokenizer", default=None, help="Local HF checkpoint dir (e.g. $MODEL) for exact chat-template tokenization")
+    ap.add_argument(
+        "--allow-deferred-tokenize",
+        action="store_true",
+        help="Allow saving exact formatted transcript without host `transformers`; `train_dfly21_cpt.py` tokenizes automatically in container",
+    )
+    ap.add_argument("--retokenize-jsonl", type=Path, default=None, help="Populate `token_ids` on an existing deferred-tokenized JSONL")
     ap.add_argument("--input-jsonl", type=Path, default=None, help="Optional external prompts JSONL (`messages`/`conversations`/`prompt`)")
     ap.add_argument("--from-own-corpus", type=Path, default=None, help="Offline converter from docs/hy41_own_answers_corpus.json")
     ap.add_argument("--output", type=Path, required=True, help="Output JSONL path for DFly2.1 CPT rollouts")
-    ap.add_argument("--num-prompts", type=int, default=1200)
+    ap.add_argument("--num-prompts", type=int, default=2400)
     ap.add_argument("--high-think-ratio", type=float, default=0.65, help="Fraction of prompts sampled with reasoning_effort='high' (default 0.65)")
     ap.add_argument("--domain-weights", default="ko_prose=0.35,en_prose=0.25,reasoning_math_swe=0.25,code_structured=0.15")
     ap.add_argument("--temperature", type=float, default=0.9)
     ap.add_argument("--top-p", type=float, default=1.0)
     ap.add_argument("--max-tokens", type=int, default=2048)
     ap.add_argument("--min-response-tokens", type=int, default=32)
-    ap.add_argument("--concurrency", type=int, default=8)
+    ap.add_argument("--concurrency", type=int, default=0, help="Concurrent workers (default: 32 for OpenRouter/LiteLLM, 8 for local tp2.sh)")
+    ap.add_argument("--retries", type=int, default=4)
     ap.add_argument("--request-timeout", type=float, default=360.0)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--dry-run-prompts", action="store_true", help="Write generated prompt manifest without querying server")
     args = ap.parse_args(argv)
 
+    if args.openrouter and args.via_litellm:
+        raise ValueError("Choose either `--openrouter` or `--via-litellm`, not both")
     if not 0.0 <= args.high_think_ratio <= 1.0:
         raise ValueError("--high-think-ratio must be in [0, 1]")
 
-    tok_helper = LocalOrRemoteTokenizer(args.tokenizer, args.base_url, args.model)
+    if args.via_litellm:
+        backend = "litellm"
+    elif args.openrouter:
+        backend = "openrouter"
+    else:
+        backend = "local"
+
+    provider_pin = args.provider_pin.strip() or None
+    concurrency = args.concurrency if args.concurrency > 0 else (32 if backend in ("openrouter", "litellm") else 8)
+
+    local_base_default = f"http://{os.environ.get('API_HOST', '192.168.0.107')}:{os.environ.get('API_PORT', '8100')}"
+    if backend == "openrouter":
+        eff_base_url = args.base_url or OPENROUTER_BASE
+        eff_or_model = args.model or DEFAULT_OR_MODEL
+    elif backend == "litellm":
+        eff_base_url = args.via_litellm
+        eff_or_model = args.model or DEFAULT_OR_MODEL
+    else:
+        eff_base_url = args.base_url or local_base_default
+        eff_or_model = args.model or os.environ.get("SERVED_MODEL_NAME", DEFAULT_LOCAL_MODEL)
+
+    # Auto-detect local $MODEL directory for tokenization when running OpenRouter/LiteLLM
+    tok_path = args.tokenizer
+    if tok_path is None and backend in ("openrouter", "litellm"):
+        env_model_dir = os.environ.get("MODEL")
+        if env_model_dir and Path(env_model_dir, "tokenizer_config.json").is_file():
+            tok_path = env_model_dir
+
+    tok_helper = LocalOrRemoteTokenizer(
+        tok_path,
+        local_vllm_url=(eff_base_url if backend == "local" else None),
+        local_vllm_model=(eff_or_model if backend == "local" else None),
+        allow_deferred=(args.allow_deferred_tokenize or backend in ("openrouter", "litellm")),
+    )
+
+    if args.retokenize_jsonl is not None:
+        n = retokenize_rollouts_jsonl(
+            args.retokenize_jsonl, args.output, tok_helper, args.min_response_tokens
+        )
+        print(f"[ok] Retokenized {n} rollouts from {args.retokenize_jsonl} -> {args.output}")
+        return 0
 
     if args.from_own_corpus is not None:
         n = convert_own_answers_corpus(
@@ -643,68 +1134,107 @@ def main(argv: list[str] | None = None) -> int:
                     pass
 
     todo = [p for p in prompts if p["prompt_id"] not in done_ids]
-    print(
-        f"[rollout] target={args.base_url} model={args.model} T={args.temperature} top_p={args.top_p} "
-        f"todo={len(todo)}/{len(prompts)} (resumed={len(done_ids)}) concurrency={args.concurrency}",
-        flush=True,
-    )
     if not todo:
+        print(f"[rollout] All {len(prompts)} prompts already completed in {args.output}")
         return 0
 
-    write_lock = threading.Lock()
-    kept = 0
-    skipped = 0
-    failed = 0
-    total_resp_toks = 0
-    domain_toks: Counter[str] = Counter()
-    think_toks: Counter[str] = Counter()
-    t_start = time.monotonic()
+    api_key: str | None = None
+    litellm_ctx: Any = nullcontext(eff_or_model)
+    if backend == "openrouter":
+        api_key = resolve_openrouter_api_key(args.api_key)
+    elif backend == "litellm":
+        api_key = resolve_litellm_master_key(args.litellm_api_key)
+        litellm_ctx = EphemeralLiteLLMOpenRouterModel(
+            litellm_url=eff_base_url,
+            master_key=api_key,
+            or_model=eff_or_model,
+            provider_pin=provider_pin,
+            allow_fallbacks=args.allow_fallbacks,
+            credential_name=args.litellm_credential,
+        )
+    elif args.api_key:
+        api_key = args.api_key
 
-    with args.output.open("a", encoding="utf-8") as out_f:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.concurrency)) as pool:
-            futs = {
-                pool.submit(
-                    collect_one_rollout,
-                    item,
-                    base_url=args.base_url,
-                    model=args.model,
-                    temperature=args.temperature,
-                    top_p=args.top_p,
-                    max_tokens=args.max_tokens,
-                    request_timeout=args.request_timeout,
-                    tok_helper=tok_helper,
-                ): item
-                for item in todo
-            }
-            for idx_done, fut in enumerate(concurrent.futures.as_completed(futs), start=1):
-                item = futs[fut]
-                try:
-                    rec = fut.result()
-                except Exception as exc:
-                    failed += 1
-                    print(f"[warn] prompt_id={item['prompt_id']} ({item['domain']}) failed: {exc}", file=sys.stderr, flush=True)
-                    continue
-                if rec["response_len"] < args.min_response_tokens:
-                    skipped += 1
-                    continue
-                with write_lock:
-                    out_f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-                    out_f.flush()
-                    kept += 1
-                    total_resp_toks += int(rec["response_len"])
-                    domain_toks[rec["domain"]] += int(rec["response_len"])
-                    think_toks[rec["thinking_mode"]] += int(rec["response_len"])
-                if idx_done % 20 == 0 or idx_done == len(todo):
-                    dt = max(time.monotonic() - t_start, 1e-6)
-                    print(
-                        f"[{idx_done}/{len(todo)}] kept={kept} skipped={skipped} failed={failed} "
-                        f"resp_toks={total_resp_toks:,} ({total_resp_toks / dt:.1f} tok/s) "
-                        f"by_domain={dict(domain_toks)} by_think={dict(think_toks)}",
-                        flush=True,
-                    )
+    tok_status = "immediate_hf_tokenizer" if tok_helper._hf_tok is not None else (
+        "local_vllm_tokenize" if backend == "local" else "deferred_container_tokenize"
+    )
 
+    with litellm_ctx as target_model_name:
+        print(
+            f"[rollout] backend={backend} url={eff_base_url} model={target_model_name} "
+            f"provider_pin={provider_pin if backend != 'local' else 'n/a'} "
+            f"T={args.temperature} top_p={args.top_p} tok={tok_status} "
+            f"todo={len(todo)}/{len(prompts)} (resumed={len(done_ids)}) concurrency={concurrency}",
+            flush=True,
+        )
+
+        write_lock = threading.Lock()
+        kept = 0
+        skipped = 0
+        failed = 0
+        total_resp_toks = 0
+        total_spend_usd = 0.0
+        domain_toks: Counter[str] = Counter()
+        think_toks: Counter[str] = Counter()
+        t_start = time.monotonic()
+
+        with args.output.open("a", encoding="utf-8") as out_f:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, concurrency)) as pool:
+                futs = {
+                    pool.submit(
+                        collect_one_rollout,
+                        item,
+                        backend=backend,
+                        base_url=eff_base_url,
+                        api_key=api_key,
+                        model=target_model_name,
+                        provider_pin=provider_pin,
+                        allow_fallbacks=args.allow_fallbacks,
+                        temperature=args.temperature,
+                        top_p=args.top_p,
+                        max_tokens=args.max_tokens,
+                        request_timeout=args.request_timeout,
+                        retries=args.retries,
+                        tok_helper=tok_helper,
+                    ): item
+                    for item in todo
+                }
+                for idx_done, fut in enumerate(concurrent.futures.as_completed(futs), start=1):
+                    item = futs[fut]
+                    try:
+                        rec = fut.result()
+                    except Exception as exc:
+                        failed += 1
+                        print(
+                            f"[warn] prompt_id={item['prompt_id']} ({item['domain']}/{item['thinking_mode']}) failed: {exc}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        continue
+                    if rec["response_len"] < args.min_response_tokens:
+                        skipped += 1
+                        continue
+                    with write_lock:
+                        out_f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                        out_f.flush()
+                        kept += 1
+                        total_resp_toks += int(rec["response_len"])
+                        total_spend_usd += float(rec.get("est_cost_usd") or 0.0)
+                        domain_toks[rec["domain"]] += int(rec["response_len"])
+                        think_toks[rec["thinking_mode"]] += int(rec["response_len"])
+                    if idx_done % 25 == 0 or idx_done == len(todo):
+                        dt = max(time.monotonic() - t_start, 1e-6)
+                        cost_str = f" spend=${total_spend_usd:.4f}" if backend != "local" else ""
+                        print(
+                            f"[{idx_done}/{len(todo)}] kept={kept} skipped={skipped} failed={failed} "
+                            f"resp_toks={total_resp_toks:,} ({total_resp_toks / dt:.1f} tok/s){cost_str} "
+                            f"by_think={dict(think_toks)}",
+                            flush=True,
+                        )
+
+    cost_tail = f", est_spend=${total_spend_usd:.4f}" if backend != "local" else ""
     print(
-        f"[done] Saved {kept} new rollouts ({total_resp_toks:,} response tokens) -> {args.output}",
+        f"[done] Saved {kept} new rollouts ({total_resp_toks:,} response tokens{cost_tail}) -> {args.output}",
         flush=True,
     )
     return 0 if kept > 0 else 1
