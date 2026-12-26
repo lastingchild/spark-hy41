@@ -200,7 +200,6 @@ RUN set -eux; \
 # -----------------------------------------------------------------------------
 FROM cuda-13-5 AS runtime
 
-ARG VLLM_REV=wave0-tuned
 ARG TILELANG_VERSION
 ARG TILE_KERNELS_VERSION
 ARG SPARKNET_VERSION
@@ -211,7 +210,6 @@ ENV VLLM_NO_USAGE_STATS=1 \
     SPARKNET_ROCE_CACHE_DIR=/opt/sparknet/roce
 
 LABEL org.opencontainers.image.source="https://github.com/lastingchild/spark-hy41" \
-      local.hy41.revision="${VLLM_REV}" \
       local.hy41.cuda.version="13.5.37" \
       local.hy41.tilelang.version="${TILELANG_VERSION}" \
       local.hy41.tile_kernels.version="${TILE_KERNELS_VERSION}" \
@@ -328,14 +326,36 @@ torch.ops.load_library(str(sm121_so))
 for op_name in (
     "ihc_fold_mean_f32",
     "clamped_swiglu_bf16",
+    "clamped_swiglu_bf16_out",
     "roce_stage_v4",
     "roce_add_sys_bf16_v4",
     "sink_mla_extend_bf16",
     "roce_oneshot_allreduce_rmsnorm_bf16",
+    "roce_split_allreduce_rmsnorm_bf16",
     "topk16_sigmoid_bias_512",
     "fused_sigmoid_gate_mul_bf16",
     "engram_lookup_norm_bf16",
     "engram_gated_update_bf16",
+    "ihc_boundary_h3072_hc4_bf16",
+    "dfly_local_add_top2_bf16",
+    "dfly_combine_top2_pack",
+    "mla_uk_cat_w8a16_bf16",
+    "mla_uv_w8a16_bf16",
+    "linear_w8a16_ue8m0_bf16",
+    "dequant_fp8_rowscale_bf16",
+    "local_argmax_bf16",
+    "copy_match_hy41",
+    "copy_alloc_hy41",
+    "copy_apply_hy41",
+    "fused_mrope_norm_hy41_bf16",
+    "rope_into_hy41_bf16",
+    "moe_mul_sum_top16_k1536_bf16",
+    "per_token_fp8_quant_bf16",
+    "fused_sigmoid_gate_mul_fp8_quant_bf16",
+    "unpack_swa_prefix_fp8_ds_mla_bf16",
+    "swa_sink_mha_prefill_bf16",
+    "roce_split_allgather_bf16",
+    "roce_split_reducescatter_rmsnorm_bf16",
 ):
     assert hasattr(torch.ops.hy41_sm121, op_name), f"missing op {op_name}"
 
@@ -345,9 +365,14 @@ import vllm.models.hy_v4_flash.glp as hy_glp
 import vllm.models.hy_v4_flash.tilelang_glp as hy_tl_glp
 import vllm.models.hy_v4_flash.nvidia.l2_discard as hy_l2
 import vllm.models.hy_v4_flash.nvidia.sm121_ops as hy_sm121
+import vllm.models.hy_v4_flash.nvidia.ytree_hy41 as hy_ytree
+import vllm.models.hy_v4_flash.nvidia.copy_hy41 as hy_copy
 from vllm.models.deepseek_v41.nvidia.model_state import DeepseekV41ModelState
 from vllm.models.hy_v4_flash.nvidia.model_state import HYV4FlashModelState
 assert issubclass(HYV4FlashModelState, DeepseekV41ModelState)
 assert hy_tl_glp._pick_threads(3072, 8) == 384
 print("spark-hy41 standalone build checks passed")
 PY
+
+ARG VLLM_REV=wave0-tuned
+LABEL local.hy41.revision="${VLLM_REV}"

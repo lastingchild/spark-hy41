@@ -63,13 +63,15 @@ if [ "$NODE" = "local" ]; then
     --build-arg "VLLM_REV=$REV" \
     "$ROOT"
 else
-  tar -C "$ROOT" -cf - \
-    Dockerfile \
-    requirements \
-    patches \
-    csrc \
-    overlay \
-    | ssh "$NODE" "DOCKER_BUILDKIT=1 docker build -t $IMAGE --build-arg VLLM_REV=$REV -"
+  ssh "$NODE" "mkdir -p ~/.cache/spark-hy41-buildctx"
+  rsync -az --checksum --delete \
+    "$ROOT/Dockerfile" \
+    "$ROOT/requirements" \
+    "$ROOT/patches" \
+    "$ROOT/csrc" \
+    "$ROOT/overlay" \
+    "${NODE}:.cache/spark-hy41-buildctx/"
+  ssh "$NODE" "DOCKER_BUILDKIT=1 docker build -t $IMAGE --build-arg VLLM_REV=$REV ~/.cache/spark-hy41-buildctx"
 fi
 
 echo "Built $IMAGE on $NODE"

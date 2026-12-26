@@ -1,31 +1,31 @@
 {
   "model": "tencent/Hy4.1-flash (Xylolabs/Hy4.1-flash-NVFP4)",
   "protocol": "sparkmodelbench fidelity (v2, docs/hy41_own_answers_corpus.json, /v1/completions echo=true logprobs=1)",
-  "corpus_sha256": null,
-  "recorded_at": null,
+  "corpus_sha256": "4a9ca3fc1bc09a028d91991ba2f2bdc1a80dbc963b95546b9f9854e7ddfa0c98",
+  "recorded_at": "2026-12-25",
   "references": {
     "xylolabs_nvfp4_w4a16_eager": {
       "description": "Tier-3 Day-1 frozen Xylolabs/Hy4.1-flash-NVFP4 baseline on official Tier-2 own-answer corpus (PROFILE=lossless, W4A16_NVFP4 Marlin MoE, FP32 router, fp8_ds_mla KV, --enforce-eager NO_SPEC=1)",
       "kv_cache_dtype": "fp8_ds_mla",
       "short": {
-        "chunks": 0,
-        "scored_tokens": 0,
-        "mean_nll": null,
-        "ppl": null,
+        "chunks": 72,
+        "scored_tokens": 141073,
+        "mean_nll": 0.411783,
+        "ppl": 1.5095,
         "non_finite": 0
       },
       "long_32k": {
-        "chunks": 0,
-        "scored_tokens": 0,
-        "mean_nll": null,
-        "ppl": null,
+        "chunks": 8,
+        "scored_tokens": 26897,
+        "mean_nll": 4.719289,
+        "ppl": 112.0886,
         "non_finite": 0
       },
       "overall": {
-        "chunks": 0,
-        "scored_tokens": 0,
-        "mean_nll": null,
-        "ppl": null,
+        "chunks": 80,
+        "scored_tokens": 167970,
+        "mean_nll": 1.101543,
+        "ppl": 3.0088,
         "non_finite": 0
       }
     }
