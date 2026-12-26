@@ -16,11 +16,9 @@ MoE weight duplication via:
      0-SM SparkNet DirectMesh ReduceScatter overlap (`0.00 ms` exposed MoE RS wire).
 """
 
-from __future__ import annotations
-
 import os
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Optional, Tuple
 
 import torch
 
@@ -45,7 +43,7 @@ _ENABLE_PREFILL_TILELANG_FP4_MOE: bool = _parse_flag(
 _PREFILL_FP4_MOE_MIN_M: int = max(
     65, _parse_int("SPARK_HY41_PREFILL_FP4_MOE_MIN_M", 129)
 )
-_MOE_L2_WIN_M: int = max(256, _parse_int("SPARK_HY41_MOE_L2_WIN_M", 2048))
+_MOE_L2_WIN_M: int = max(256, _parse_int("SPARK_HY41_MOE_L2_WIN_M", 16896))
 
 
 @dataclass
@@ -61,10 +59,10 @@ class BijectiveHummingFp4Map:
 
 
 _BIJECTIVE_MAP_CACHE: dict[
-    tuple[int, int, int], BijectiveHummingFp4Map | None
+    Tuple[int, int, int], Optional[BijectiveHummingFp4Map]
 ] = {}
 _WIN_SCRATCH_CACHE: dict[int, dict[str, Any]] = {}
-_TL_KERNEL_CACHE: dict[tuple[int, int, int, int], Any] = {}
+_TL_KERNEL_CACHE: dict[Tuple[int, int, int, int], Any] = {}
 
 
 def prefill_packed_fp4_moe_enabled() -> bool:
@@ -538,15 +536,19 @@ def _get_tl_nvfp4_grouped_kernels(
                                 A_sh[i, k] = T.if_then_else(
                                     tok >= 0, A[tok, ko * 128 + k], T.cast(0, T.float4_e2m1fn)
                                 )
-                            for j, k in T.Parallel(128, 128):
-                                B_sh[j, k] = B[exp_id, bn * 128 + j, ko * 128 + k]
+                            T.copy(
+                                B[exp_id, bn * 128 : (bn + 1) * 128, ko * 128 : (ko + 1) * 128],
+                                B_sh,
+                            )
                             for i, w in T.Parallel(block_m, 2):
                                 tok = SortedTok[m_off + i]
                                 SFA_sh[i, w] = T.if_then_else(
                                     tok >= 0, SFA[tok, ko * 2 + w], T.uint32(0)
                                 )
-                            for j, w in T.Parallel(128, 2):
-                                SFB_sh[j, w] = SFB[exp_id, bn * 128 + j, ko * 2 + w]
+                            T.copy(
+                                SFB[exp_id, bn * 128 : (bn + 1) * 128, ko * 2 : (ko + 1) * 2],
+                                SFB_sh,
+                            )
                             T.mma_gemm_blockscaled(
                                 A_sh,
                                 B_sh,
@@ -594,14 +596,22 @@ def _get_tl_nvfp4_grouped_kernels(
                         C_loc = T.alloc_fragment((block_m, 128), T.float32)
                         T.clear(C_loc)
                         for ko in T.Pipelined(6, num_stages=2):
-                            for i, k in T.Parallel(block_m, 128):
-                                A_sh[i, k] = A2[m_off + i, ko * 128 + k]
-                            for j, k in T.Parallel(128, 128):
-                                B_sh[j, k] = B2[exp_id, bn * 128 + j, ko * 128 + k]
-                            for i, w in T.Parallel(block_m, 2):
-                                SFA_sh[i, w] = SFA2[m_off + i, ko * 2 + w]
-                            for j, w in T.Parallel(128, 2):
-                                SFB_sh[j, w] = SFB2[exp_id, bn * 128 + j, ko * 2 + w]
+                            T.copy(
+                                A2[m_off : m_off + block_m, ko * 128 : (ko + 1) * 128],
+                                A_sh,
+                            )
+                            T.copy(
+                                B2[exp_id, bn * 128 : (bn + 1) * 128, ko * 128 : (ko + 1) * 128],
+                                B_sh,
+                            )
+                            T.copy(
+                                SFA2[m_off : m_off + block_m, ko * 2 : (ko + 1) * 2],
+                                SFA_sh,
+                            )
+                            T.copy(
+                                SFB2[exp_id, bn * 128 : (bn + 1) * 128, ko * 2 : (ko + 1) * 2],
+                                SFB_sh,
+                            )
                             T.mma_gemm_blockscaled(
                                 A_sh,
                                 B_sh,
@@ -665,6 +675,7 @@ def _get_win_scratch(device: torch.device, win_m: int) -> dict[str, Any]:
         "s13_u8": torch.empty((512, 1536, 96), dtype=torch.uint8, device=device),
         "b2_u8": torch.empty((512, 1536, 384), dtype=torch.int8, device=device),
         "s2_u8": torch.empty((512, 1536, 48), dtype=torch.uint8, device=device),
+        "all_ones_512": torch.ones((512,), dtype=torch.int32, device=device),
         "staged_layer_id": -1,
     }
     _WIN_SCRATCH_CACHE[dev_idx] = sc
@@ -734,16 +745,18 @@ def _try_run_tilelang_packed_fp4_window(
         64,
     )
 
-    # 2. Unswizzle ONLY active touched experts (counts[e] > 0) for this layer if not cached
+    # 2. Unswizzle experts once per layer (all 512 when rows >= 1024 so multi-window reuse is 0-cost)
     if sc["staged_layer_id"] != id(routed_exp):
         m13: BijectiveHummingFp4Map = bmaps["w13"]
         m2: BijectiveHummingFp4Map = bmaps["w2"]
+        full_layer_stage = rows >= 1024
+        active_mask = sc["all_ones_512"] if full_layer_stage else sc["counts"]
         torch.ops.hy41_sm121.unswizzle_humming_active_experts_fp4_hy41(
             routed_exp.w13_weight.view(torch.uint8).view(512, -1),
             routed_exp.w13_weight_scale.view(torch.uint8).view(512, -1),
             m13.w_byte_idx,
             m13.sf_byte_idx,
-            sc["counts"],
+            active_mask,
             sc["b13_u8"].view(torch.uint8).view(512, -1),
             sc["s13_u8"].view(512, -1),
             m13.w_nib_swap,
@@ -753,12 +766,12 @@ def _try_run_tilelang_packed_fp4_window(
             routed_exp.w2_weight_scale.view(torch.uint8).view(512, -1),
             m2.w_byte_idx,
             m2.sf_byte_idx,
-            sc["counts"],
+            active_mask,
             sc["b2_u8"].view(torch.uint8).view(512, -1),
             sc["s2_u8"].view(512, -1),
             m2.w_nib_swap,
         )
-        sc["staged_layer_id"] = -1  # Only active experts were populated for this window
+        sc["staged_layer_id"] = id(routed_exp) if full_layer_stage else -1
 
     # 3. Quantize unique window tokens [rows, 1536] ONCE (16x less work than [rows*16, 1536])
     torch.ops.hy41_sm121.nvfp4_quant_bf16_hy41(
@@ -850,13 +863,7 @@ def run_routed_experts_window_hy41(
         and rows >= _PREFILL_FP4_MOE_MIN_M
         and not torch.cuda.is_current_stream_capturing()
     ):
-        target_out = (
-            out_win
-            if (out_win is not None and out_win.is_contiguous())
-            else torch.empty_like(x_win)
-        )
-        pf_hum_mk.apply(
-            output=target_out,
+        res = pf_hum_mk.apply(
             hidden_states=x_win,
             w1=routed_exp.w13_weight,
             w2=routed_exp.w2_weight,
@@ -865,14 +872,12 @@ def run_routed_experts_window_hy41(
             activation=routed_exp.activation,
             global_num_experts=routed_exp.global_num_experts,
             expert_map=routed_exp.expert_map,
-            a1q_scale=getattr(routed_exp, "w13_input_scale", None),
-            a2_scale=getattr(routed_exp, "w2_input_scale", None),
             apply_router_weight_on_input=routed_exp.apply_router_weight_on_input,
         )
-        if out_win is not None and target_out.data_ptr() != out_win.data_ptr():
-            out_win.copy_(target_out)
+        if out_win is not None:
+            out_win.copy_(res)
             return out_win
-        return target_out
+        return res
 
     # Tier 2: TileLang 0.1.16 SM121 Packed-FP4 + 12 MiB L2-windowed FP32 combine
     if (

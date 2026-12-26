@@ -2744,8 +2744,12 @@ def run_moe_sp_local_latent_bf16(
     )
     del pack_full
 
-    # 3. Peer-First 2,048-row (12 MiB L2) windowed Routed Experts + Mid-W2 0-SM DirectMesh RS
+    # 3. Single-pass Routed Experts (avoiding 2x-8x 1.0 GB weight re-reads) + 0-SM DirectMesh RS
+    #    overlapped behind local M/2 shared_experts (or Peer-First windowed split if > moe_l2_window_m)
     from vllm.models.hy_v4_flash.nvidia.prefill_moe_fp4 import (
+        moe_l2_window_m,
+        prefill_packed_fp4_moe_enabled,
+        run_routed_experts_window_hy41,
         run_routed_experts_windowed_range_hy41,
     )
 
@@ -2756,39 +2760,48 @@ def run_moe_sp_local_latent_bf16(
     if full_num_tokens < full_even:
         routed_lat_even[full_num_tokens:].zero_()
 
-    peer_rank = 1 - rank
-    peer_start = peer_rank * m_half
-    peer_end = min(peer_start + m_half, full_num_tokens)
-    own_start = rank * m_half
-    own_end = min(own_start + m_half, full_num_tokens)
-
     routed_exp._hy41_in_window_dispatch = True
     rs_state = None
     try:
-        # 3a. Execute Peer-Half windows FIRST so peer's [M/2, 1536] is ready at the 50% mark!
-        run_routed_experts_windowed_range_hy41(
-            routed_exp,
-            latent_full,
-            topk_w_full,
-            topk_id_full,
-            routed_lat_even,
-            peer_start,
-            peer_end,
-        )
-        # 3b. Ring 0-SM SparkNet DirectMesh ReduceScatter doorbell on completed Peer-Half!
-        rs_state = sp_reducescatter_plain_begin_bf16(routed_lat_even)
+        if not prefill_packed_fp4_moe_enabled() and full_num_tokens <= moe_l2_window_m():
+            # Single 1x weight-read pass across all full_num_tokens (36.95 ms vs 40.52 ms 2-half / 57.36 ms 2K-win),
+            # then ring 0-SM DirectMesh RS immediately so wire (~0.70 ms) hides behind shared_experts!
+            run_routed_experts_window_hy41(
+                routed_exp,
+                latent_full,
+                topk_w_full,
+                topk_id_full,
+                out_win=routed_lat_even[:full_num_tokens],
+            )
+            del latent_full, topk_w_full, topk_id_full
+            rs_state = sp_reducescatter_plain_begin_bf16(routed_lat_even)
+        else:
+            peer_rank = 1 - rank
+            peer_start = peer_rank * m_half
+            peer_end = min(peer_start + m_half, full_num_tokens)
+            own_start = rank * m_half
+            own_end = min(own_start + m_half, full_num_tokens)
 
-        # 3c. Overlap BOTH Own-Half Routed MoE windows AND local M/2 shared_experts behind wire!
-        run_routed_experts_windowed_range_hy41(
-            routed_exp,
-            latent_full,
-            topk_w_full,
-            topk_id_full,
-            routed_lat_even,
-            own_start,
-            own_end,
-        )
-        del latent_full, topk_w_full, topk_id_full
+            run_routed_experts_windowed_range_hy41(
+                routed_exp,
+                latent_full,
+                topk_w_full,
+                topk_id_full,
+                routed_lat_even,
+                peer_start,
+                peer_end,
+            )
+            rs_state = sp_reducescatter_plain_begin_bf16(routed_lat_even)
+            run_routed_experts_windowed_range_hy41(
+                routed_exp,
+                latent_full,
+                topk_w_full,
+                topk_id_full,
+                routed_lat_even,
+                own_start,
+                own_end,
+            )
+            del latent_full, topk_w_full, topk_id_full
 
         peer_gup_out = _run_rowwise_w8a8_gemm_bf16(
             xq_half, xs_half, sh._hy41_sp_peer_gup_w_col, sh._hy41_sp_peer_gup_ws_row
