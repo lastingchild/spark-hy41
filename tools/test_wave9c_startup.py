@@ -18,12 +18,16 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "overlay"))
 
 from vllm.models.hy_v4_flash.nvidia.startup_accel import (  # noqa: E402
+    _GB10_TP2_AV_PRESET_DRAFT_CURVE,
+    _GB10_TP2_AV_PRESET_VERIFY_CURVE,
     _compute_av_cache_file,
     _load_av_curve_json,
     _save_av_curve_json,
     build_av_profile_batches_hy41,
     iter_safetensors_shards_rolling_hy41,
     maybe_skip_fixed_kv_profile_run_hy41,
+    resolve_av_preset_curves_hy41,
+    scale_av_curves_hy41,
 )
 
 
@@ -158,10 +162,67 @@ def test_skip_fixed_kv_profile_run_guard() -> None:
     assert maybe_skip_fixed_kv_profile_run_hy41(worker_dynamic_kv) is False
 
 
+def test_av_preset_curve_loader() -> None:
+    # Baked GB10 TP=2 preset curves must be strictly increasing across all capture sizes
+    for curve in (_GB10_TP2_AV_PRESET_DRAFT_CURVE, _GB10_TP2_AV_PRESET_VERIFY_CURVE):
+        keys = [k for k, _ in curve]
+        vals = [v for _, v in curve]
+        assert keys == sorted(keys) and len(keys) == len(set(keys))
+        assert all(vals[i] < vals[i + 1] for i in range(len(vals) - 1)), f"Non-monotonic preset: {curve}"
+
+    @dataclass
+    class _ReqStates:
+        max_num_reqs: int = 8
+        max_num_batched_tokens: int = 16896
+
+    av_dummy = SimpleNamespace(req_states=_ReqStates(), num_speculative_steps=31)
+    mr = SimpleNamespace(adaptive_verification=av_dummy, device=torch.device("cpu"))
+    capture_sizes = [1, 2, 4, 8, 16, 32, 64]
+
+    prev = os.environ.get("SPARK_HY41_AV_PRESET_CURVE")
+    try:
+        os.environ["SPARK_HY41_AV_PRESET_CURVE"] = "off"
+        assert resolve_av_preset_curves_hy41(mr, capture_sizes, 2) is None
+
+        os.environ["SPARK_HY41_AV_PRESET_CURVE"] = "gb10_tp2"
+        got = resolve_av_preset_curves_hy41(mr, capture_sizes, 2)
+        assert got is not None and got[0] == "gb10_tp2"
+        assert got[1] == list(_GB10_TP2_AV_PRESET_DRAFT_CURVE)
+        assert got[2] == list(_GB10_TP2_AV_PRESET_VERIFY_CURVE)
+
+        # Proportional clock scaling (e.g. unlocked 2.4 GHz => scale ~ 0.82)
+        sd, sv = scale_av_curves_hy41(got[1], got[2], 0.82)
+        assert abs(sd[0][1] - round(_GB10_TP2_AV_PRESET_DRAFT_CURVE[0][1] * 0.82, 4)) < 1e-6
+        assert abs(sv[0][1] - round(_GB10_TP2_AV_PRESET_VERIFY_CURVE[0][1] * 0.82, 4)) < 1e-6
+        # Verify no artificial M=8->16 slope cliff relative to M=1..4
+        vmap = dict(_GB10_TP2_AV_PRESET_VERIFY_CURVE)
+        slope_1_4 = (vmap[4] - vmap[1]) / 3.0
+        slope_8_16 = (vmap[16] - vmap[8]) / 8.0
+        assert slope_8_16 <= slope_1_4, f"M=8->16 slope cliff detected: {slope_8_16:.3f} > {slope_1_4:.3f}"
+        # Out-of-bounds scale must be ignored safely
+        sd_oob, sv_oob = scale_av_curves_hy41(got[1], got[2], 5.0)
+        assert sd_oob == got[1] and sv_oob == got[2]
+
+        # Custom JSON preset path
+        with tempfile.TemporaryDirectory() as td:
+            custom = Path(td) / "custom_av.json"
+            _save_av_curve_json(custom, [(1, 5.0), (8, 8.0)], [(1, 25.0), (64, 44.0)])
+            os.environ["SPARK_HY41_AV_PRESET_CURVE"] = str(custom)
+            loaded = resolve_av_preset_curves_hy41(mr, capture_sizes, 2)
+            assert loaded is not None and loaded[0] == "custom_av.json"
+            assert loaded[1] == [(1, 5.0), (8, 8.0)] and loaded[2] == [(1, 25.0), (64, 44.0)]
+    finally:
+        if prev is None:
+            os.environ.pop("SPARK_HY41_AV_PRESET_CURVE", None)
+        else:
+            os.environ["SPARK_HY41_AV_PRESET_CURVE"] = prev
+
+
 def main() -> None:
     test_rolling_safetensors_prefetch_parity()
     test_av_fast_profile_schedule_and_cache_io()
     test_skip_fixed_kv_profile_run_guard()
+    test_av_preset_curve_loader()
     print("All Wave 9c startup acceleration tests PASSED.")
 
 

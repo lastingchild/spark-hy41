@@ -93,7 +93,7 @@ def spark_hy41_sparkspec_dcs_decay() -> float:
 
 
 def spark_hy41_sparkspec_t5_enabled() -> bool:
-    return _env_flag("SPARK_HY41_SPARKSPEC_T5", "1")
+    return _env_flag("SPARK_HY41_SPARKSPEC_T5", "0")
 
 
 def spark_hy41_sparkspec_t5_max_reqs() -> int:
@@ -118,7 +118,7 @@ class SparkSpecConfig:
     enable_dcs: bool = True
     enable_phase_gate: bool = True
     enable_prob_tree: bool = True
-    enable_t5: bool = True
+    enable_t5: bool = False
     t5_max_reqs: int = SPARKSPEC_DEFAULT_T5_MAX_REQS
     t5_max_alpha: float = SPARKSPEC_DEFAULT_T5_MAX_ALPHA
     dcs_decay: float = SPARKSPEC_DEFAULT_EMA_DECAY

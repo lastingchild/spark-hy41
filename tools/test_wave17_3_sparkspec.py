@@ -140,7 +140,7 @@ def test_gate1_cpp_alt1_top2_and_triton_ssa_purity() -> None:
         for key in ("swa", "iprep", "iops", "eops"):
             _audit_triton_float_literal_reassignments(patched[key])
     finally:
-        shutil.rmtree(patched["swa"].parents[4], ignore_errors=True)
+        shutil.rmtree(patched["swa"].parents[3], ignore_errors=True)
 
     print(
         "[PASS] Gate 1: 68 SM121 ops, 0 C++ local arrays, 4/5-arg dfly_extract_alt1_top2_pack "
@@ -196,7 +196,7 @@ def test_gate2_generalized_parent_pack_ancestor_walk() -> None:
                 assert sscore.SparkSpecStepStateSchema.ancestor_at_depth(row, u, rel_d) == exp_slot
 
     patched = w17.test_gate1_ast_pycompile_and_synthetic_hooks()
-    tmp_vllm = patched["swa"].parents[4]
+    tmp_vllm = patched["swa"].parents[3]
     try:
         swa_mod = w17._load_module_from_path("_w173_swa", patched["swa"])
         iprep_mod = w17._load_module_from_path("_w173_iprep", patched["iprep"])
@@ -873,7 +873,7 @@ def test_gate5_exact_2depth_plackett_luce_filtration_kl_zero() -> None:
         s1_ids = [0, 2, 3, 5, 8, 10, 11, 13]
 
         for regime_name, z0_draft in (
-            ("borderline_T0_vs_T5", [2.60, 1.12, -0.90, -1.5, -2.0, -2.5, -3.0, -3.5]),
+            ("borderline_T0_vs_T5", [2.60, 0.98, -0.90, -1.5, -2.0, -2.5, -3.0, -3.5]),
             ("active_T1_T2_T3_T5_T6_T7", [1.35, 1.05, 0.92, 0.45, 0.15, -0.2, -0.5, -0.9]),
         ):
             z0_arr = np.array(z0_draft, dtype=np.float64)
@@ -1019,7 +1019,12 @@ def test_gate6_t5_multihop_compaction_and_disjoint_moves() -> None:
                 chain = _reference_ancestors(row[4], row[5], q_len, leaf_u)
                 moves = [(slot, d) for d, slot in enumerate(chain) if slot != d]
                 assert len(moves) <= 3
-                assert {s for s, _ in moves}.isdisjoint({d for _, d in moves})
+                assert all(s > d for s, d in moves)
+                # Strictly sequential ascending-depth execution: no move j > i reads a slot overwritten by dst_i
+                for i in range(len(moves)):
+                    assert moves[i][1] not in {moves[j][0] for j in range(i + 1, len(moves))}
+                if topo in (sscore.TOPO_FORK_D0_D1, sscore.TOPO_BUSH_ASYM_D2, sscore.TOPO_BUSH_BIN2_FULL):
+                    assert {s for s, _ in moves}.isdisjoint({d for _, d in moves})
 
     st = ytree.get_ytree_step_state(torch.device("cpu"))
     st.zero_()
@@ -1052,20 +1057,22 @@ def test_gate6_t5_multihop_compaction_and_disjoint_moves() -> None:
     mla_kv = torch.randint(0, 255, (8, 8, 656), dtype=torch.uint8)
     mla_before = mla_kv.clone()
     slot_map = torch.tensor([8, 9, 10, 11, 12, 13, 14, 15, 25, 26, 27, 28, 29, 30, 31, 32], dtype=torch.int64)
-    mla_ptrs = torch.tensor([w17._register_raw_tensor(mla_kv)], dtype=torch.uint64)
+    w17.register_raw_tensor_storage(mla_kv, slot_map)
+    mla_ptrs = torch.tensor([mla_kv.data_ptr()], dtype=torch.uint64)
     mla_bsizes = torch.tensor([8], dtype=torch.int32)
-    mla_bstrides = torch.tensor([mla_kv.stride(0)], dtype=torch.int64)
-    mla_rstrides = torch.tensor([mla_kv.stride(1)], dtype=torch.int64)
-    mla_slot_ptrs = torch.tensor([w17._register_raw_tensor(slot_map)], dtype=torch.uint64)
+    mla_bstrides = torch.tensor([mla_kv.stride(0) * mla_kv.element_size()], dtype=torch.int64)
+    mla_rstrides = torch.tensor([mla_kv.stride(1) * mla_kv.element_size()], dtype=torch.int64)
+    mla_slot_ptrs = torch.tensor([slot_map.data_ptr()], dtype=torch.uint64)
 
     tail_kv = torch.randn((4, 36, 131), dtype=torch.float32)
     tail_before = tail_kv.clone()
     tail_tbl = torch.tensor([[1, 0], [3, 0]], dtype=torch.int32)
-    tail_ptrs = torch.tensor([w17._register_raw_tensor(tail_kv)], dtype=torch.uint64)
+    w17.register_raw_tensor_storage(tail_kv, tail_tbl)
+    tail_ptrs = torch.tensor([tail_kv.data_ptr()], dtype=torch.uint64)
     tail_bstrides = torch.tensor([tail_kv.stride(0)], dtype=torch.int64)
     tail_rstrides = torch.tensor([tail_kv.stride(1)], dtype=torch.int64)
     tail_rings = torch.tensor([36], dtype=torch.int32)
-    tail_tbl_ptrs = torch.tensor([w17._register_raw_tensor(tail_tbl)], dtype=torch.uint64)
+    tail_tbl_ptrs = torch.tensor([tail_tbl.data_ptr()], dtype=torch.uint64)
 
     snaps = torch.arange(2 * 16 * 16, dtype=torch.int32).reshape(2, 16, 16)
     snaps[:, 6, 0] = 16 + 6
