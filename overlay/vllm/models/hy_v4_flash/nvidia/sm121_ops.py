@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import torch
 
 _LIB_LOADED: bool | None = None
@@ -214,7 +215,7 @@ _SWA_PREFIX_KPE_BUF_CACHE: dict[int, torch.Tensor] = {}
 _SP_FINAL_GATHER_OFFS_CACHE: dict[int, torch.Tensor] = {}
 _SPARSE_SP_TOPK_ARANGE_CACHE: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
 _SP_FINAL_GATHER_PLAN: (
-    tuple[tuple[int, int], int, torch.Tensor, torch.Tensor] | None
+    tuple[tuple[int, int], int, torch.Tensor, torch.Tensor, bool] | None
 ) = None
 _IN_DFLY_QUANT_CTX: bool = False
 
@@ -2787,7 +2788,7 @@ def quantize_per_token_fp8_bf16(
 def _get_w8a8_res_scratch(device: torch.device, numel: int) -> torch.Tensor:
     dev_idx = -1 if device.index is None else int(device.index)
     buf = _W8A8_RES_BUF_CACHE.get(dev_idx)
-    if buf is None or buf.numel() < numel:
+    if buf is None or buf.numel() < numel or buf.device != device:
         cap = max(numel, _PREFILL_W8A8_SUBCHUNK_M * 3072)
         buf = torch.empty(cap, dtype=torch.bfloat16, device=device)
         _W8A8_RES_BUF_CACHE[dev_idx] = buf
@@ -2797,7 +2798,7 @@ def _get_w8a8_res_scratch(device: torch.device, numel: int) -> torch.Tensor:
 def _get_w8a8_wpack_scratch(device: torch.device, numel: int) -> torch.Tensor:
     dev_idx = -1 if device.index is None else int(device.index)
     buf = _W8A8_WPACK_BUF_CACHE.get(dev_idx)
-    if buf is None or buf.numel() < numel:
+    if buf is None or buf.numel() < numel or buf.device != device:
         buf = torch.empty(numel, dtype=torch.float8_e4m3fn, device=device)
         _W8A8_WPACK_BUF_CACHE[dev_idx] = buf
     return buf[:numel]
@@ -2814,7 +2815,11 @@ def _run_rowwise_w8a8_gemm_bf16(
     rows = int(xq.shape[0])
     k_dim = int(xq.shape[1])
     n_dim = int(w_col.shape[1])
-    if rows > 0 and int(w_col.stride(1)) != k_dim:
+    if rows > 0 and (
+        int(w_col.stride(0)) != 1
+        or int(w_col.stride(1)) != k_dim
+        or (int(w_col.data_ptr()) & 15) != 0
+    ):
         w_pack_nk = _get_w8a8_wpack_scratch(w_col.device, n_dim * k_dim).view(
             n_dim, k_dim
         )
@@ -2943,12 +2948,6 @@ def try_linear_prefill_w8a8_bf16(
             return None
         xq, xs = pq
 
-    if int(w_col.stride(1)) != k_dim:
-        w_pack_nk = _get_w8a8_wpack_scratch(w_col.device, n_dim * k_dim).view(
-            n_dim, k_dim
-        )
-        w_pack_nk.copy_(w_col.t())
-        w_col = w_pack_nk.t()
     out = _run_rowwise_w8a8_gemm_bf16(
         xq, xs, w_col, ws_row, bias=bias, residual=residual
     )
@@ -3009,7 +3008,7 @@ def _get_swa_prefix_scratch(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     dev_idx = -1 if device.index is None else int(device.index)
     entry = _SWA_PREFIX_BUF_CACHE.get(dev_idx)
-    if entry is None or entry[0].shape[0] < max_rows:
+    if entry is None or entry[0].shape[0] < max_rows or entry[0].device != device:
         cap = max(max_rows, 8 * 512)
         buf_c = torch.empty((cap, 512), dtype=torch.bfloat16, device=device)
         buf_pe = torch.empty((cap, 64), dtype=torch.bfloat16, device=device)
@@ -4083,7 +4082,7 @@ def sp_p2p_swap_async_begin_bf16(
     if int(tx.numel()) > 0 and (int(tx.data_ptr()) & 15) != 0:
         tx = tx.clone()
     rows = int(tx.shape[0])
-    if rows <= 0:
+    if rows <= 0 or int(tx.numel()) == 0:
         return ("empty_p2p", tx)
     if not _ENABLE_ASYNC_SP_P2P or torch.cuda.is_current_stream_capturing():
         return ("sync_p2p", tx)
@@ -4094,7 +4093,7 @@ def sp_p2p_swap_async_begin_bf16(
         if int(tx.nbytes) <= int(rt._slot_bytes):
             ag_state = sp_allgather_async_begin_bf16(tx)
             rank = int(get_tensor_model_parallel_rank())
-            return ("ag_p2p", ag_state, rows, rank)
+            return ("ag_p2p", ag_state, rows, rank, tx)
         dm = getattr(roce_comm, "direct_mesh", None)
         if (
             dm is not None
@@ -4118,7 +4117,12 @@ def sp_p2p_swap_async_finish_bf16(
     *,
     discard: bool = False,
 ) -> torch.Tensor | None:
-    """Finish symmetric TP=2 P2P exchange started by `sp_p2p_swap_async_begin_bf16`."""
+    """Finish symmetric TP=2 P2P exchange started by `sp_p2p_swap_async_begin_bf16`.
+
+    Lifetime note: on the `> 4 MiB` `direct_mesh_p2p` path, the returned `rx_view` aliases
+    DirectMesh's 2-half cyclic UMA arena (`_ex_parity ^= 1`). Callers must consume/copy out
+    of `rx_view` on the current stream before starting subsequent DirectMesh exchanges.
+    """
     mode = p2p_state[0]
     if mode == "empty_p2p":
         if discard:
@@ -4131,7 +4135,7 @@ def sp_p2p_swap_async_finish_bf16(
         _, tx = p2p_state
         return sp_p2p_swap_bf16(tx)
     if mode == "ag_p2p":
-        _, ag_state, rows, rank = p2p_state
+        ag_state, rows, rank = p2p_state[1], p2p_state[2], p2p_state[3]
         gathered = sp_allgather_async_finish_bf16(ag_state, discard=discard)
         if discard or gathered is None:
             return None
@@ -4300,6 +4304,10 @@ def arm_sp_final_gather_plan(
     model_state: Any = None,
     *,
     prompt_logprob_worker: Any = None,
+    is_pooling_model: bool = False,
+    has_aux_output: bool = False,
+    has_pcp: bool = False,
+    sampler: Any = None,
     dummy_run: bool = False,
 ) -> None:
     """Arm Layer-41 selective tail (`<=64` rows/req) + `logits_indices` gather when prompt_logprobs is off."""
@@ -4309,7 +4317,13 @@ def arm_sp_final_gather_plan(
         not _ENABLE_SP_FINAL_TAIL_GATHER
         or dummy_run
         or input_batch is None
+        or is_pooling_model
+        or has_aux_output
+        or has_pcp
+        or getattr(input_batch, "pcp", None) is not None
         or bool(getattr(model_state, "is_pooling_model", False))
+        or getattr(getattr(model_state, "model_config", None), "runner_type", None)
+        == "pooling"
         or torch.cuda.is_current_stream_capturing()
     ):
         return
@@ -4321,6 +4335,7 @@ def arm_sp_final_gather_plan(
     if num_reqs <= 0 or num_reqs > 64:
         return
     req_ids = getattr(input_batch, "req_ids", None)
+    idx_map_np = getattr(input_batch, "idx_mapping_np", None)
     prompt_lp_ids = getattr(model_state, "_prompt_lp_req_ids", None)
     if req_ids is not None and prompt_lp_ids:
         if any(rid in prompt_lp_ids for rid in req_ids[:num_reqs]):
@@ -4328,7 +4343,26 @@ def arm_sp_final_gather_plan(
     if bool(getattr(input_batch, "has_prompt_logprobs", False)):
         return
     if prompt_logprob_worker is not None:
+        # Upstream vLLM V1 PromptLogprobsWorker uses NumPy arrays (`uses_prompt_logprobs`,
+        # `num_prompt_logprobs`) and per-req_id dicts (`in_progress_prompt_logprobs`,
+        # `token_id_scores`). Never evaluate `bool(ndarray)` directly (raises ValueError).
+        uses_arr = getattr(prompt_logprob_worker, "uses_prompt_logprobs", None)
+        if isinstance(uses_arr, np.ndarray):
+            if idx_map_np is not None and len(idx_map_np) >= num_reqs:
+                if bool(np.any(uses_arr[idx_map_np[:num_reqs]])):
+                    return
+            elif bool(np.any(uses_arr)):
+                return
+        num_lp_arr = getattr(prompt_logprob_worker, "num_prompt_logprobs", None)
+        if isinstance(num_lp_arr, np.ndarray):
+            if idx_map_np is not None and len(idx_map_np) >= num_reqs:
+                if bool(np.any(num_lp_arr[idx_map_np[:num_reqs]] > 0)):
+                    return
+            elif bool(np.any(num_lp_arr > 0)):
+                return
         for attr in (
+            "in_progress_prompt_logprobs",
+            "token_id_scores",
             "requests",
             "in_progress",
             "req_ids",
@@ -4336,6 +4370,12 @@ def arm_sp_final_gather_plan(
             "num_prompt_logprobs",
         ):
             active_lps = getattr(prompt_logprob_worker, attr, None)
+            if active_lps is None or isinstance(active_lps, np.ndarray):
+                continue
+            if isinstance(active_lps, torch.Tensor):
+                if int(active_lps.numel()) > 0:
+                    return
+                continue
             if active_lps:
                 if (
                     req_ids is None
@@ -4355,16 +4395,62 @@ def arm_sp_final_gather_plan(
         or int(logits_idx.numel()) > num_reqs * 64
     ):
         return
+
+    # True vLLM V1 pure-intermediate prefill chunk detection (0 GPU syncs):
+    # In vLLM V1 GPUModelRunner, generative models always populate logits_indices (numel >= num_reqs)
+    # and suppress intermediate-chunk sampling inside _get_num_sampled_and_rejected_kernel when
+    # seq_len < prefill_len. Detect that on CPU via (num_computed_prefill_tokens_np + num_scheduled_tokens
+    # < prefill_len_np) for all active requests when num_draft_tokens == 0 and no sampler observer
+    # (compute_nans, trace_replay_state, return_sampling_mask, structured_outputs) needs real logits.
+    sampler_allows_skip = sampler is None or (
+        not bool(getattr(sampler, "compute_nans", False))
+        and getattr(sampler, "trace_replay_state", None) is None
+        and not bool(getattr(sampler, "return_sampling_mask", False))
+    )
+    is_intermediate_chunk = False
+    if (
+        _ENABLE_SP_SKIP_INTERMEDIATE_GATHER
+        and sampler_allows_skip
+        and int(getattr(input_batch, "num_draft_tokens", 0)) == 0
+        and not bool(getattr(input_batch, "has_structured_output_reqs", False))
+    ):
+        if int(logits_idx.numel()) == 0:
+            is_intermediate_chunk = True
+        else:
+            is_pref = getattr(input_batch, "is_prefilling_np", None)
+            comp_pref = getattr(input_batch, "num_computed_prefill_tokens_np", None)
+            sched_toks = getattr(input_batch, "num_scheduled_tokens", None)
+            pref_len = getattr(input_batch, "prefill_len_np", None)
+            if (
+                isinstance(is_pref, np.ndarray)
+                and isinstance(comp_pref, np.ndarray)
+                and isinstance(sched_toks, np.ndarray)
+                and isinstance(pref_len, np.ndarray)
+                and len(is_pref) >= num_reqs
+                and len(comp_pref) >= num_reqs
+                and len(sched_toks) >= num_reqs
+                and len(pref_len) >= num_reqs
+            ):
+                if bool(np.all(is_pref[:num_reqs])) and bool(
+                    np.all(
+                        comp_pref[:num_reqs].astype(np.int64)
+                        + sched_toks[:num_reqs].astype(np.int64)
+                        < pref_len[:num_reqs].astype(np.int64)
+                    )
+                ):
+                    is_intermediate_chunk = True
+
     _SP_FINAL_GATHER_PLAN = (
         (num_toks, num_toks_pad),
         num_reqs,
         qsl[: num_reqs + 1],
         logits_idx,
+        is_intermediate_chunk,
     )
 
 
 def sp_can_skip_intermediate_chunk_sync(full_num_tokens: int) -> bool:
-    """Return True when an armed SP prefill chunk samples zero logits (`logits_indices.numel() == 0`)."""
+    """Return True when an armed SP prefill chunk produces zero sampled tokens (pure intermediate chunk)."""
     plan = _SP_FINAL_GATHER_PLAN
     if (
         not _ENABLE_SP_SKIP_INTERMEDIATE_GATHER
@@ -4374,8 +4460,8 @@ def sp_can_skip_intermediate_chunk_sync(full_num_tokens: int) -> bool:
         or torch.cuda.is_current_stream_capturing()
     ):
         return False
-    valid_counts, _num_reqs, _qsl, logits_idx = plan
-    return full_num_tokens in valid_counts and int(logits_idx.numel()) == 0
+    valid_counts, _num_reqs, _qsl, _logits_idx, is_intermediate_chunk = plan
+    return full_num_tokens in valid_counts and bool(is_intermediate_chunk)
 
 
 def sp_final_gather_bf16(out_half: torch.Tensor, num_toks: int) -> torch.Tensor:
@@ -4393,7 +4479,7 @@ def sp_final_gather_bf16(out_half: torch.Tensor, num_toks: int) -> torch.Tensor:
     ):
         return sp_allgather_bf16(out_half)[:num_toks]
 
-    valid_counts, num_reqs, qsl, logits_idx = plan
+    valid_counts, num_reqs, qsl, logits_idx, is_intermediate_chunk = plan
     m_half, cols = int(out_half.shape[0]), int(out_half.shape[1])
     if (
         num_toks not in valid_counts
@@ -4405,11 +4491,12 @@ def sp_final_gather_bf16(out_half: torch.Tensor, num_toks: int) -> torch.Tensor:
         return sp_allgather_bf16(out_half)[:num_toks]
 
     num_logits = int(logits_idx.numel())
-    if _ENABLE_SP_SKIP_INTERMEDIATE_GATHER and num_logits == 0:
-        # Intermediate prefill chunk (`logits_indices` empty): zero logits are sampled, while DFly
-        # `speculator.propose()` may still execute an inactive pass (`active = False`) reading
-        # `source_row == 0` (padded slots) and up to 64 tail rows per request (`390 KiB` for C=1).
-        # Zeroing only those rows prevents random heap NaN/Inf divergence at 0 RoCE wire cost!
+    if _ENABLE_SP_SKIP_INTERMEDIATE_GATHER and is_intermediate_chunk:
+        # Pure intermediate prefill chunk: all requests satisfy seq_len < prefill_len so
+        # _get_num_sampled_and_rejected_kernel discards sampled tokens (num_sampled = 0),
+        # while GPUModelRunner.sample() and DFly speculator.propose() (active = False) may still
+        # read row 0, up to 64 tail rows/req (including query_end - 1), and logits_indices.
+        # Zeroing only those rows prevents heap NaN/Inf divergence at 0 RoCE wire cost!
         out = out_half.new_empty((num_toks, cols))
         out[0].zero_()
         qs = qsl[:num_reqs].unsqueeze(1)
@@ -4419,6 +4506,9 @@ def sp_final_gather_bf16(out_half: torch.Tensor, num_toks: int) -> torch.Tensor:
             torch.maximum(qe - 1 - offs, qs).clamp(0, num_toks - 1).reshape(-1).long()
         )
         out.index_fill_(0, tail_rows, 0.0)
+        if num_logits > 0:
+            l_rows = logits_idx.clamp(0, num_toks - 1).long()
+            out.index_fill_(0, l_rows, 0.0)
         return out
     r_count = num_reqs * 64 + num_logits
     if r_count <= 0 or r_count >= m_half:
@@ -4903,7 +4993,7 @@ def run_swa_sp_full_heads_bf16(
         own_w_col = o_proj._hy41_w_col
         own_ws_row = o_proj._hy41_ws_row
         peer_w_col = o_proj._hy41_sp_o_peer_w_col
-        peer_ws_row = o_proj._hy41_sp_peer_ws_row
+        peer_ws_row = o_proj._hy41_sp_o_peer_ws_row
         if rank == 0:
             w0_col, ws0_row = own_w_col, own_ws_row
             w1_col, ws1_row = peer_w_col, peer_ws_row
@@ -5787,7 +5877,7 @@ def run_sparse_sp_full_heads_bf16(
             nonlocal hoisted_w_uk, hoisted_w_uv, hoisted_ready
             if not hoisted_ready and my_valid_rows > 0:
                 hoisted_w_uk, hoisted_w_uv = hoist_mla_uk_uv_dequant_bf16(
-                    my_valid_rows,
+                    m_half,
                     mla_attn._hy41_sp_w_uk_fp8,
                     mla_attn._hy41_sp_w_uk_scale,
                     mla_attn._hy41_sp_w_uv_fp8,
@@ -6591,19 +6681,40 @@ def run_moe_sp_local_latent_bf16(
         if ag_state is not None:
             sp_allgather_async_finish_bf16(ag_state, discard=True)
 
+    from vllm.models.hy_v4_flash.nvidia.prefill_moe_fp4 import (
+        moe_l2_window_m,
+        prefill_direct_moe_enabled,
+        prefill_fp4_moe_min_m,
+        run_routed_experts_window_hy41,
+        run_routed_experts_windowed_range_hy41,
+    )
+
     topk_w_full = torch.empty(
         (full_num_tokens, 16), dtype=torch.float32, device=x_half.device
     )
     topk_id_full = torch.empty(
         (full_num_tokens, 16), dtype=torch.int32, device=x_half.device
     )
-    if (
+    has_legacy_unpack = has_sm121_op("unpack_moe_sp_latent_route_hy41")
+    use_zero_unpack = (
         _ENABLE_MOE_ZERO_UNPACK
         and has_sm121_op("unpack_moe_sp_route_hy41")
-        and pack_full.stride(1) == 1
-        and (pack_full.stride(0) & 7) == 0
-        and (int(pack_full.data_ptr()) & 15) == 0
-    ):
+        and (
+            (
+                prefill_direct_moe_enabled()
+                and full_num_tokens >= prefill_fp4_moe_min_m()
+            )
+            or not has_legacy_unpack
+        )
+    )
+    if use_zero_unpack:
+        if (
+            pack_full.stride(1) != 1
+            or pack_full.stride(0) < 1600
+            or (pack_full.stride(0) & 7) != 0
+            or (int(pack_full.data_ptr()) & 15) != 0
+        ):
+            pack_full = pack_full.clone()
         # Z1: Zero-unpack strided view `pack_full[:, :1536]` (`stride=1600`, 16B-aligned on every row)
         # directly into `moe_prefill_w4a4/w4a8_hy41`, unpacking only 128 B/row route metadata (`-96%` traffic)!
         torch.ops.hy41_sm121.unpack_moe_sp_route_hy41(
@@ -6624,11 +6735,6 @@ def run_moe_sp_local_latent_bf16(
 
     # 3. Single-pass Routed Experts (avoiding 2x-8x 1.0 GB weight re-reads) + 0-SM DirectMesh RS
     #    overlapped behind local M/2 shared_experts (or Peer-First windowed split if > moe_l2_window_m)
-    from vllm.models.hy_v4_flash.nvidia.prefill_moe_fp4 import (
-        moe_l2_window_m,
-        run_routed_experts_window_hy41,
-        run_routed_experts_windowed_range_hy41,
-    )
 
     full_even = 2 * m_half
     routed_lat_even = torch.empty(

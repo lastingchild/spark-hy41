@@ -220,8 +220,8 @@ def test_z2b_swa_prefix_direct_fp8_zero_ulp() -> None:
     kv_u8[:, 512:528].view(torch.float32).copy_(
         torch.rand((total_phys_rows, 4), dtype=torch.float32) * 0.05 + 1e-4
     )
-    # Zero row to test exact 1e-12f clamp parity
-    kv_u8[2 * block_stride_rows + 3, :512].zero_()
+    # Zero an active prefix row (block 6 belongs to active req 2, ctx=150) to test live 1e-12f clamp parity
+    kv_u8[6 * block_stride_rows + 3, :512].zero_()
 
     bt = torch.tensor(
         [
@@ -403,6 +403,102 @@ def test_w18_p3_intermediate_chunk_collective_skip() -> None:
         assert sm121_ops.sp_can_skip_intermediate_chunk_sync(1024) is False
         _ = sm121_ops.sp_final_gather_bf16(out_half, 1024)
         assert ag_calls["count"] == 1
+
+        # 4. Real vLLM V1 intermediate chunk: logits_indices is NON-EMPTY ([1023]), detected via CPU prefill progress!
+        import numpy as np
+
+        class _V1Batch(_FakeBatch):
+            def __init__(
+                self,
+                num_tokens: int,
+                logits_idx: torch.Tensor,
+                *,
+                comp_pref: list[int],
+                sched: list[int],
+                pref_len: list[int],
+                num_draft: int = 0,
+                has_so: bool = False,
+                pcp: Any = None,
+            ) -> None:
+                super().__init__(num_tokens, logits_idx, has_lp=False)
+                self.idx_mapping_np = np.arange(len(comp_pref), dtype=np.int32)
+                self.num_draft_tokens = num_draft
+                self.num_computed_prefill_tokens_np = np.array(comp_pref, dtype=np.int32)
+                self.num_scheduled_tokens = np.array(sched, dtype=np.int32)
+                self.prefill_len_np = np.array(pref_len, dtype=np.int32)
+                self.is_prefilling_np = self.num_computed_prefill_tokens_np < self.prefill_len_np
+                self.has_structured_output_reqs = has_so
+                self.pcp = pcp
+
+        ag_calls["count"] = 0
+        b_v1_mid = _V1Batch(
+            1024,
+            torch.tensor([1023], dtype=torch.int32),
+            comp_pref=[0],
+            sched=[1024],
+            pref_len=[4096],
+        )
+        sm121_ops.arm_sp_final_gather_plan(b_v1_mid, None, prompt_logprob_worker=None, dummy_run=False)
+        assert sm121_ops.sp_can_skip_intermediate_chunk_sync(1024) is True
+        out_v1_mid = sm121_ops.sp_final_gather_bf16(out_half, 1024)
+        assert ag_calls["count"] == 0
+        assert (out_v1_mid[0] == 0.0).all().item() and (out_v1_mid[1023] == 0.0).all().item()
+
+        # Final vLLM V1 chunk (comp_pref + sched == pref_len): must NOT skip!
+        b_v1_fin = _V1Batch(
+            1024,
+            torch.tensor([1023], dtype=torch.int32),
+            comp_pref=[3072],
+            sched=[1024],
+            pref_len=[4096],
+        )
+        sm121_ops.arm_sp_final_gather_plan(b_v1_fin, None, prompt_logprob_worker=None, dummy_run=False)
+        assert sm121_ops.sp_can_skip_intermediate_chunk_sync(1024) is False
+
+        # Real PromptLogprobsWorker NumPy arrays (no ValueError on multi-element ndarray!) + token_id_scores
+        plw_idle = types.SimpleNamespace(
+            uses_prompt_logprobs=np.zeros(8, dtype=bool),
+            num_prompt_logprobs=np.zeros(8, dtype=np.int32),
+            in_progress_prompt_logprobs={},
+            token_id_scores={},
+        )
+        sm121_ops.arm_sp_final_gather_plan(b_v1_mid, None, prompt_logprob_worker=plw_idle, dummy_run=False)
+        assert sm121_ops.sp_can_skip_intermediate_chunk_sync(1024) is True
+
+        plw_active = types.SimpleNamespace(
+            uses_prompt_logprobs=np.array([True, False, False, False], dtype=bool),
+            num_prompt_logprobs=np.array([1, 0, 0, 0], dtype=np.int32),
+            in_progress_prompt_logprobs={},
+            token_id_scores={},
+        )
+        sm121_ops.arm_sp_final_gather_plan(b_v1_mid, None, prompt_logprob_worker=plw_active, dummy_run=False)
+        assert sm121_ops._SP_FINAL_GATHER_PLAN is None
+
+        plw_tokid = types.SimpleNamespace(
+            uses_prompt_logprobs=np.zeros(4, dtype=bool),
+            num_prompt_logprobs=np.zeros(4, dtype=np.int32),
+            in_progress_prompt_logprobs={},
+            token_id_scores={"req-0": object()},
+        )
+        sm121_ops.arm_sp_final_gather_plan(b_v1_mid, None, prompt_logprob_worker=plw_tokid, dummy_run=False)
+        assert sm121_ops._SP_FINAL_GATHER_PLAN is None
+
+        # Fail-closed on runner-level is_pooling_model, has_aux_output, has_pcp, and sampler.compute_nans
+        for kw in (
+            {"is_pooling_model": True},
+            {"has_aux_output": True},
+            {"has_pcp": True},
+        ):
+            sm121_ops.arm_sp_final_gather_plan(b_v1_mid, None, **kw)
+            assert sm121_ops._SP_FINAL_GATHER_PLAN is None
+        sm121_ops.arm_sp_final_gather_plan(
+            b_v1_mid, None, sampler=types.SimpleNamespace(compute_nans=True, trace_replay_state=None, return_sampling_mask=False)
+        )
+        assert sm121_ops.sp_can_skip_intermediate_chunk_sync(1024) is False
+
+        # sp_p2p_swap_async_begin_bf16 with rows > 0 and cols == 0 must return empty_p2p
+        empty_st = sm121_ops.sp_p2p_swap_async_begin_bf16(torch.empty((4, 0), dtype=torch.bfloat16))
+        assert empty_st[0] == "empty_p2p"
     finally:
         torch.Tensor.is_cuda = orig_is_cuda  # type: ignore[assignment]
         sm121_ops.sp_allgather_bf16 = orig_ag
@@ -693,8 +789,17 @@ def test_z1_and_o3_moe_sp_zero_unpack_and_overlap_tp2() -> None:
                     return outs[0], outs[1], run_log
             raise AssertionError("unreachable")
 
+        orig_pf_moe_mode = prefill_moe_fp4._PREFILL_MOE_MODE
+        prefill_moe_fp4._PREFILL_MOE_MODE = "w4a4"
         ref_r0, ref_r1, ref_log = _run_tp2_pair(zero_unpack=False, ag_overlap=False)
         got_r0, got_r1, got_log = _run_tp2_pair(zero_unpack=True, ag_overlap=True)
+        # Under w4a16, Z1 must NOT keep [M, 1600] pack_full pinned when legacy unpack exists
+        prefill_moe_fp4._PREFILL_MOE_MODE = "w4a16"
+        w4a16_r0, w4a16_r1, w4a16_log = _run_tp2_pair(zero_unpack=True, ag_overlap=True)
+        prefill_moe_fp4._PREFILL_MOE_MODE = orig_pf_moe_mode
+        assert "unpack_full" in w4a16_log and "routed_x_stride_1536" in w4a16_log
+        assert torch.equal(w4a16_r0.view(torch.int16), ref_r0.view(torch.int16))
+        assert torch.equal(w4a16_r1.view(torch.int16), ref_r1.view(torch.int16))
 
         assert torch.equal(got_r0.view(torch.int16), ref_r0.view(torch.int16)), "Rank-0 MoE 0-ULP mismatch"
         assert torch.equal(got_r1.view(torch.int16), ref_r1.view(torch.int16)), "Rank-1 MoE 0-ULP mismatch"

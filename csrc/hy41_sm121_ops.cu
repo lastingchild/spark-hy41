@@ -8642,11 +8642,13 @@ void unpack_quant_swa_prefix_fp8_ds_mla_hy41(
                   out_kv_c_scale.is_cuda() && out_k_pe.is_cuda(),
               "unpack_quant_swa_prefix_fp8_ds_mla_hy41 requires CUDA tensors");
   TORCH_CHECK(kv_rows.dim() == 2 && kv_rows.size(1) == 656 && kv_rows.stride(1) == 1 &&
+                  kv_rows.stride(0) >= 656 &&
                   kv_rows.scalar_type() == at::kByte &&
                   (reinterpret_cast<uintptr_t>(kv_rows.data_ptr()) & 15u) == 0u &&
                   (kv_rows.stride(0) & 15) == 0,
               "unpack_quant_swa_prefix_fp8_ds_mla_hy41 expects 16B-aligned uint8 kv_rows [rows, 656]");
   TORCH_CHECK(block_table.dim() == 2 && block_table.size(0) >= num_reqs &&
+                  block_table.size(1) <= INT32_MAX &&
                   block_table.stride(1) == 1 && block_table.scalar_type() == at::kInt,
               "unpack_quant_swa_prefix_fp8_ds_mla_hy41 expects int32 block_table");
   TORCH_CHECK(query_start_loc.is_contiguous() && query_start_loc.scalar_type() == at::kInt &&
@@ -9424,7 +9426,7 @@ void unpack_moe_sp_route_hy41(
   if (M <= 0) {
     return;
   }
-  TORCH_CHECK(((M + 31) >> 5) <= INT32_MAX,
+  TORCH_CHECK((((M - 1) >> 5) + 1) <= INT32_MAX,
               "unpack_moe_sp_route_hy41 M exceeds 1D CUDA grid limit");
   TORCH_CHECK(pack_in_bf16.is_cuda() && topk_weights_out_f32.is_cuda() &&
                   topk_ids_out_i32.is_cuda(),
@@ -16091,10 +16093,11 @@ void moe_prefill_w4a4_hy41(
   if (M <= 0) return;
   TORCH_CHECK(x.is_cuda() && out.is_cuda() && w13_hum.is_cuda() && w2_hum.is_cuda(),
               "moe_prefill_w4a4_hy41 requires CUDA tensors");
-  TORCH_CHECK(x.dim() == 2 && x.size(1) == 1536 && x.stride(1) == 1 && (x.stride(0) & 7) == 0 &&
+  TORCH_CHECK(x.dim() == 2 && x.size(1) == 1536 && x.stride(1) == 1 &&
+                  x.stride(0) >= 1536 && (x.stride(0) & 7) == 0 &&
                   x.scalar_type() == at::kBFloat16 &&
                   out.dim() == 2 && out.size(0) == M && out.size(1) == 1536 &&
-                  out.stride(1) == 1 && (out.stride(0) & 7) == 0 &&
+                  out.stride(1) == 1 && out.stride(0) >= 1536 && (out.stride(0) & 7) == 0 &&
                   out.scalar_type() == at::kBFloat16,
               "moe_prefill_w4a4_hy41 requires 16B-row-aligned [M, 1536] BF16 x & out");
   TORCH_CHECK(w13_hum.is_contiguous() && s13_hum.is_contiguous() && gs13.is_contiguous() &&
@@ -16225,10 +16228,11 @@ void moe_prefill_w4a8_hy41(
   if (M <= 0) return;
   TORCH_CHECK(x.is_cuda() && out.is_cuda() && w13_hum.is_cuda() && w2_hum.is_cuda(),
               "moe_prefill_w4a8_hy41 requires CUDA tensors");
-  TORCH_CHECK(x.dim() == 2 && x.size(1) == 1536 && x.stride(1) == 1 && (x.stride(0) & 7) == 0 &&
+  TORCH_CHECK(x.dim() == 2 && x.size(1) == 1536 && x.stride(1) == 1 &&
+                  x.stride(0) >= 1536 && (x.stride(0) & 7) == 0 &&
                   x.scalar_type() == at::kBFloat16 &&
                   out.dim() == 2 && out.size(0) == M && out.size(1) == 1536 &&
-                  out.stride(1) == 1 && (out.stride(0) & 7) == 0 &&
+                  out.stride(1) == 1 && out.stride(0) >= 1536 && (out.stride(0) & 7) == 0 &&
                   out.scalar_type() == at::kBFloat16,
               "moe_prefill_w4a8_hy41 requires 16B-row-aligned [M, 1536] BF16 x & out");
   TORCH_CHECK(w13_hum.is_contiguous() && s13_hum.is_contiguous() && gs13.is_contiguous() &&

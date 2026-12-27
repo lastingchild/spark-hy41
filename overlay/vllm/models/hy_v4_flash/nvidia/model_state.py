@@ -53,7 +53,9 @@ class HYV4FlashModelState(DeepseekV41ModelState):
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
         super().add_request(req_index, new_req_data)
         sp = getattr(new_req_data, "sampling_params", None)
-        if getattr(sp, "prompt_logprobs", None) is not None:
+        if getattr(sp, "prompt_logprobs", None) is not None or bool(
+            getattr(sp, "prompt_logprob_token_ids", None)
+        ):
             self._prompt_lp_req_ids.add(new_req_data.req_id)
         else:
             self._prompt_lp_req_ids.discard(new_req_data.req_id)

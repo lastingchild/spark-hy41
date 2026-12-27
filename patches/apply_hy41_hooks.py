@@ -5262,7 +5262,11 @@ def patch_ytree_and_copy_drafter(vllm_root: Path) -> None:
         "        arm_sp_final_gather_plan(\n"
         "            input_batch,\n"
         "            self.model_state,\n"
-        "            prompt_logprob_worker=getattr(self, \"prompt_logprob_worker\", None),\n"
+        "            prompt_logprob_worker=getattr(self, \"prompt_logprobs_worker\", None),\n"
+        "            is_pooling_model=bool(getattr(self, \"is_pooling_model\", False)),\n"
+        "            has_aux_output=getattr(self, \"aux_output_connector\", None) is not None,\n"
+        "            has_pcp=getattr(self, \"pcp_manager\", None) is not None,\n"
+        "            sampler=getattr(self, \"sampler\", None),\n"
         "            dummy_run=dummy_run,\n"
         "        )\n\n"
         "        input_ids = input_batch.input_ids",

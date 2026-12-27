@@ -2773,8 +2773,8 @@ def test_wave18_phase1_zero_unpack_ops(device: torch.device) -> None:
     fp8_raw = kv_rows[:, :512]
     nan_mask = (fp8_raw & 0x7F) == 0x7F
     fp8_raw.masked_fill_(nan_mask, 0x7E)
-    # Zero out one physical row completely to test exact 1e-12f zero-row scale clamping
-    kv_rows[block_stride_rows * 3 + 5, :512].zero_()
+    # Zero out an active physical prefix row (block 4 belongs to active req 2, ctx=195) to test live 1e-12f clamp
+    kv_rows[block_stride_rows * 4 + 5, :512].zero_()
 
     bt_full = torch.tensor(
         [
