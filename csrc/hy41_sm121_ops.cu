@@ -17847,25 +17847,41 @@ __global__ void __launch_bounds__(256, 2) linear_w8a8_ptpc_res_bf16_hy41_kernel(
   }
 }
 
+__device__ __forceinline__ bool all_finite8_f32_hy41(
+    float v0, float v1, float v2, float v3,
+    float v4, float v5, float v6, float v7) {
+  return isfinite(v0) && isfinite(v1) && isfinite(v2) && isfinite(v3) &&
+         isfinite(v4) && isfinite(v5) && isfinite(v6) && isfinite(v7);
+}
+
+static inline bool ranges_disjoint_hy41(
+    uintptr_t a_beg, uintptr_t a_end, uintptr_t b_beg, uintptr_t b_end) {
+  return a_end <= b_beg || b_end <= a_beg;
+}
+
 void linear_w8a8_ptpc_res_bf16_hy41(
     const at::Tensor& x_fp8,
     const at::Tensor& x_scale,
     const at::Tensor& weight_fp8,
     const at::Tensor& weight_scale,
     const c10::optional<at::Tensor>& bias,
-    const at::Tensor& residual,
+    const c10::optional<at::Tensor>& residual,
     at::Tensor& out) {
   const int64_t M = x_fp8.size(0);
   if (M <= 0) return;
   TORCH_CHECK(x_fp8.is_cuda() && x_scale.is_cuda() && weight_fp8.is_cuda() &&
-                  weight_scale.is_cuda() && residual.is_cuda() && out.is_cuda(),
+                  weight_scale.is_cuda() && out.is_cuda(),
               "linear_w8a8_ptpc_res_bf16_hy41 requires CUDA tensors");
+  const auto dev = x_fp8.device();
+  TORCH_CHECK(x_scale.device() == dev && weight_fp8.device() == dev &&
+                  weight_scale.device() == dev && out.device() == dev,
+              "linear_w8a8_ptpc_res_bf16_hy41 requires all tensors on the same CUDA device");
   const int64_t K = x_fp8.size(1);
   const int64_t N = weight_fp8.size(0);
   TORCH_CHECK(K >= 64 && (K & 63) == 0 && N >= 16 && (N & 15) == 0 &&
                   M <= INT32_MAX && N <= INT32_MAX && K <= INT32_MAX,
               "linear_w8a8_ptpc_res_bf16_hy41 requires K % 64 == 0 and N % 16 == 0");
-  TORCH_CHECK(x_fp8.dim() == 2 && x_fp8.stride(1) == 1 &&
+  TORCH_CHECK(x_fp8.dim() == 2 && x_fp8.stride(1) == 1 && x_fp8.stride(0) >= 0 &&
                   (M == 1 || x_fp8.stride(0) >= K) && (x_fp8.stride(0) & 15) == 0 &&
                   x_fp8.scalar_type() == at::kFloat8_e4m3fn &&
                   (reinterpret_cast<uintptr_t>(x_fp8.data_ptr()) & 15u) == 0u,
@@ -17883,37 +17899,69 @@ void linear_w8a8_ptpc_res_bf16_hy41(
                   weight_scale.scalar_type() == at::kFloat &&
                   (reinterpret_cast<uintptr_t>(weight_scale.data_ptr()) & 3u) == 0u,
               "linear_w8a8_ptpc_res_bf16_hy41 expects 4B-aligned contiguous float32 weight_scale [N]");
-  TORCH_CHECK(residual.dim() == 2 && residual.size(0) == M && residual.size(1) == N &&
-                  residual.stride(1) == 1 && (M == 1 || residual.stride(0) >= N) &&
-                  (residual.stride(0) & 7) == 0 && residual.scalar_type() == at::kBFloat16 &&
-                  (reinterpret_cast<uintptr_t>(residual.data_ptr()) & 15u) == 0u,
-              "linear_w8a8_ptpc_res_bf16_hy41 expects 16B-aligned BF16 residual [M, N]");
   TORCH_CHECK(out.dim() == 2 && out.size(0) == M && out.size(1) == N &&
-                  out.stride(1) == 1 && (M == 1 || out.stride(0) >= N) &&
+                  out.stride(1) == 1 && out.stride(0) >= 0 &&
+                  (M == 1 || out.stride(0) >= N) &&
                   (out.stride(0) & 7) == 0 && out.scalar_type() == at::kBFloat16 &&
                   (reinterpret_cast<uintptr_t>(out.data_ptr()) & 15u) == 0u,
               "linear_w8a8_ptpc_res_bf16_hy41 expects 16B-aligned non-overlapping BF16 out [M, N]");
-  const uintptr_t res_beg = reinterpret_cast<uintptr_t>(residual.data_ptr());
-  const uintptr_t res_end =
-      res_beg + (static_cast<size_t>(M - 1) * static_cast<size_t>(residual.stride(0)) +
-                 static_cast<size_t>(N)) *
-                    sizeof(__nv_bfloat16);
+
+  const at::Tensor& res_t =
+      (residual.has_value() && residual->defined()) ? *residual : out;
+  if (&res_t != &out) {
+    TORCH_CHECK(res_t.is_cuda() && res_t.device() == dev &&
+                    res_t.dim() == 2 && res_t.size(0) == M && res_t.size(1) == N &&
+                    res_t.stride(1) == 1 && res_t.stride(0) >= 0 &&
+                    (M == 1 || res_t.stride(0) >= N) &&
+                    (res_t.stride(0) & 7) == 0 && res_t.scalar_type() == at::kBFloat16 &&
+                    (reinterpret_cast<uintptr_t>(res_t.data_ptr()) & 15u) == 0u,
+                "linear_w8a8_ptpc_res_bf16_hy41 expects 16B-aligned BF16 residual [M, N]");
+  }
+
   const uintptr_t out_beg = reinterpret_cast<uintptr_t>(out.data_ptr());
   const uintptr_t out_end =
-      out_beg + (static_cast<size_t>(M - 1) * static_cast<size_t>(out.stride(0)) +
+      out_beg + ((M > 1 ? static_cast<size_t>(M - 1) * static_cast<size_t>(out.stride(0)) : 0u) +
+                 static_cast<size_t>(N)) *
+                    sizeof(__nv_bfloat16);
+  const uintptr_t res_beg = reinterpret_cast<uintptr_t>(res_t.data_ptr());
+  const uintptr_t res_end =
+      res_beg + ((M > 1 ? static_cast<size_t>(M - 1) * static_cast<size_t>(res_t.stride(0)) : 0u) +
                  static_cast<size_t>(N)) *
                     sizeof(__nv_bfloat16);
   const bool exact_inplace =
-      (res_beg == out_beg) && (M == 1 || residual.stride(0) == out.stride(0));
-  TORCH_CHECK(exact_inplace || res_end <= out_beg || out_end <= res_beg,
+      (res_beg == out_beg) && (M == 1 || res_t.stride(0) == out.stride(0));
+  TORCH_CHECK(exact_inplace || ranges_disjoint_hy41(res_beg, res_end, out_beg, out_end),
               "linear_w8a8_ptpc_res_bf16_hy41 residual and out must match identically or be disjoint");
+
+  const uintptr_t x_beg = reinterpret_cast<uintptr_t>(x_fp8.data_ptr());
+  const uintptr_t x_end =
+      x_beg + ((M > 1 ? static_cast<size_t>(M - 1) * static_cast<size_t>(x_fp8.stride(0)) : 0u) +
+               static_cast<size_t>(K));
+  const uintptr_t xs_beg = reinterpret_cast<uintptr_t>(x_scale.data_ptr());
+  const uintptr_t xs_end = xs_beg + static_cast<size_t>(M) * sizeof(float);
+  const uintptr_t w_beg = reinterpret_cast<uintptr_t>(weight_fp8.data_ptr());
+  const uintptr_t w_end =
+      w_beg + ((N > 1 ? static_cast<size_t>(N - 1) * static_cast<size_t>(weight_fp8.stride(0)) : 0u) +
+               static_cast<size_t>(K));
+  const uintptr_t ws_beg = reinterpret_cast<uintptr_t>(weight_scale.data_ptr());
+  const uintptr_t ws_end = ws_beg + static_cast<size_t>(N) * sizeof(float);
+  TORCH_CHECK(ranges_disjoint_hy41(out_beg, out_end, x_beg, x_end) &&
+                  ranges_disjoint_hy41(out_beg, out_end, xs_beg, xs_end) &&
+                  ranges_disjoint_hy41(out_beg, out_end, w_beg, w_end) &&
+                  ranges_disjoint_hy41(out_beg, out_end, ws_beg, ws_end),
+              "linear_w8a8_ptpc_res_bf16_hy41 out must not alias read-only inputs or weights");
 
   const __nv_bfloat16* bias_ptr = nullptr;
   if (bias.has_value() && bias->defined()) {
-    TORCH_CHECK(bias->is_cuda() && bias->is_contiguous() && bias->numel() == N &&
+    TORCH_CHECK(bias->is_cuda() && bias->device() == dev &&
+                    bias->is_contiguous() && bias->numel() == N &&
                     bias->scalar_type() == at::kBFloat16 &&
                     (reinterpret_cast<uintptr_t>(bias->data_ptr()) & 1u) == 0u,
                 "linear_w8a8_ptpc_res_bf16_hy41 expects contiguous BF16 bias [N]");
+    const uintptr_t b_beg = reinterpret_cast<uintptr_t>(bias->data_ptr());
+    const uintptr_t b_end = b_beg + static_cast<size_t>(N) * sizeof(__nv_bfloat16);
+    TORCH_CHECK(ranges_disjoint_hy41(out_beg, out_end, b_beg, b_end),
+                "linear_w8a8_ptpc_res_bf16_hy41 out must not alias bias");
     bias_ptr = reinterpret_cast<const __nv_bfloat16*>(bias->data_ptr());
   }
 
@@ -17922,7 +17970,7 @@ void linear_w8a8_ptpc_res_bf16_hy41(
   TORCH_CHECK(m_tiles * n_tiles <= INT32_MAX,
               "linear_w8a8_ptpc_res_bf16_hy41 1D grid exceeds INT32_MAX");
 
-  const c10::cuda::CUDAGuard guard(x_fp8.device());
+  const c10::cuda::CUDAGuard guard(dev);
   cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
   linear_w8a8_ptpc_res_bf16_hy41_kernel<<<
       static_cast<unsigned int>(m_tiles * n_tiles), 256, 0, stream>>>(
@@ -17931,7 +17979,7 @@ void linear_w8a8_ptpc_res_bf16_hy41(
       static_cast<const uint8_t*>(weight_fp8.data_ptr()),
       weight_scale.data_ptr<float>(),
       bias_ptr,
-      reinterpret_cast<const __nv_bfloat16*>(residual.data_ptr()),
+      reinterpret_cast<const __nv_bfloat16*>(res_t.data_ptr()),
       reinterpret_cast<__nv_bfloat16*>(out.data_ptr()),
       static_cast<int32_t>(M),
       static_cast<int32_t>(N),
@@ -17939,7 +17987,7 @@ void linear_w8a8_ptpc_res_bf16_hy41(
       static_cast<uint32_t>(n_tiles),
       x_fp8.stride(0),
       weight_fp8.stride(0),
-      residual.stride(0),
+      res_t.stride(0),
       out.stride(0));
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
@@ -17965,19 +18013,22 @@ __global__ void __launch_bounds__(128, 8) mla_q_nope_fp8_cat_pe_hy41_kernel(
 
   float v0 = 0.f, v1 = 0.f, v2 = 0.f, v3 = 0.f, v4 = 0.f, v5 = 0.f, v6 = 0.f, v7 = 0.f;
   float amax = 0.0f;
+  bool lane_finite = true;
   if (lane < 24) {
     load_bf16x8_f32(src, v0, v1, v2, v3, v4, v5, v6, v7);
+    lane_finite = all_finite8_f32_hy41(v0, v1, v2, v3, v4, v5, v6, v7);
     amax = max_abs8_f32(v0, v1, v2, v3, v4, v5, v6, v7);
   } else {
     *reinterpret_cast<uint4*>(out_q_cat + mh * 576 + 512 + (lane - 24) * 8) =
         *reinterpret_cast<const uint4*>(src);
   }
 
+  const bool row_finite = __all_sync(0xffffffffu, lane_finite);
 #pragma unroll
   for (int mask = 16; mask >= 1; mask >>= 1) {
     amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, mask));
   }
-  const float scale = isfinite(amax) ? fmaxf(amax * (1.0f / 448.0f), 1e-12f) : 1.0f;
+  const float scale = (row_finite && isfinite(amax)) ? fmaxf(amax * (1.0f / 448.0f), 1e-12f) : 1.0f;
   if (lane == 0) {
     q_scale_out[mh] = scale;
   }
@@ -18056,8 +18107,9 @@ __global__ void __launch_bounds__(256, 2) mla_uk_w8a8_bm64_bn128_hy41_kernel(
   issue_stage(0, 0);
   issue_stage(1, 1);
 
-#pragma unroll
+#pragma unroll 1
   for (int ko = 0; ko < 3; ++ko) {
+    const int cur = ko;
     if (ko + 1 < 3) moe_pf_cp_async_wait<1>();
     else moe_pf_cp_async_wait<0>();
     __syncthreads();
@@ -18072,18 +18124,18 @@ __global__ void __launch_bounds__(256, 2) mla_uk_w8a8_bm64_bn128_hy41_kernel(
       for (int mi = 0; mi < 2; ++mi) {
         const int r0 = 32 * wm + 16 * mi + gid;
         const int r1 = r0 + 8;
-        a_frag[mi][0] = reinterpret_cast<const uint32_t*>(&smA[ko][r0][q0 ^ ((r0 >> 1) & 3)])[tid];
-        a_frag[mi][1] = reinterpret_cast<const uint32_t*>(&smA[ko][r1][q0 ^ ((r1 >> 1) & 3)])[tid];
-        a_frag[mi][2] = reinterpret_cast<const uint32_t*>(&smA[ko][r0][q1 ^ ((r0 >> 1) & 3)])[tid];
-        a_frag[mi][3] = reinterpret_cast<const uint32_t*>(&smA[ko][r1][q1 ^ ((r1 >> 1) & 3)])[tid];
+        a_frag[mi][0] = reinterpret_cast<const uint32_t*>(&smA[cur][r0][q0 ^ ((r0 >> 1) & 3)])[tid];
+        a_frag[mi][1] = reinterpret_cast<const uint32_t*>(&smA[cur][r1][q0 ^ ((r1 >> 1) & 3)])[tid];
+        a_frag[mi][2] = reinterpret_cast<const uint32_t*>(&smA[cur][r0][q1 ^ ((r0 >> 1) & 3)])[tid];
+        a_frag[mi][3] = reinterpret_cast<const uint32_t*>(&smA[cur][r1][q1 ^ ((r1 >> 1) & 3)])[tid];
       }
 #pragma unroll
       for (int ni = 0; ni < 4; ++ni) {
         const int wr = 32 * wn + 8 * ni + gid;
         const uint32_t b0 =
-            reinterpret_cast<const uint32_t*>(&smW[ko][wr][q0 ^ ((wr >> 1) & 3)])[tid];
+            reinterpret_cast<const uint32_t*>(&smW[cur][wr][q0 ^ ((wr >> 1) & 3)])[tid];
         const uint32_t b1 =
-            reinterpret_cast<const uint32_t*>(&smW[ko][wr][q1 ^ ((wr >> 1) & 3)])[tid];
+            reinterpret_cast<const uint32_t*>(&smW[cur][wr][q1 ^ ((wr >> 1) & 3)])[tid];
 #pragma unroll
         for (int mi = 0; mi < 2; ++mi) {
           mma_m16n8k32_e4m3_f32_hy41(
@@ -18127,18 +18179,22 @@ void mla_uk_cat_w8a8_bf16_hy41(
     const at::Tensor& q,
     const at::Tensor& w_uk_fp8,
     const at::Tensor& w_uk_scale,
-    at::Tensor& q_nope_fp8_scratch,
-    at::Tensor& q_scale_scratch,
+    at::Tensor& scratch_u8,
     at::Tensor& out_q_cat) {
   const int64_t M = q.size(0);
   if (M <= 0) return;
   const int64_t H = q.size(1);
   TORCH_CHECK(q.is_cuda() && w_uk_fp8.is_cuda() && w_uk_scale.is_cuda() &&
-                  q_nope_fp8_scratch.is_cuda() && q_scale_scratch.is_cuda() && out_q_cat.is_cuda(),
+                  scratch_u8.is_cuda() && out_q_cat.is_cuda(),
               "mla_uk_cat_w8a8_bf16_hy41 requires CUDA tensors");
+  const auto dev = q.device();
+  TORCH_CHECK(w_uk_fp8.device() == dev && w_uk_scale.device() == dev &&
+                  scratch_u8.device() == dev && out_q_cat.device() == dev,
+              "mla_uk_cat_w8a8_bf16_hy41 requires all tensors on the same CUDA device");
   TORCH_CHECK(M <= INT32_MAX && H > 0 && H <= 65535,
               "mla_uk_cat_w8a8_bf16_hy41 M/H out of bounds");
   TORCH_CHECK(q.dim() == 3 && q.size(2) == 256 && q.stride(2) == 1 &&
+                  q.stride(0) >= 0 && q.stride(1) >= 0 &&
                   q.scalar_type() == at::kBFloat16 &&
                   (q.stride(0) & 7) == 0 && (q.stride(1) & 7) == 0,
               "mla_uk_cat_w8a8_bf16_hy41 expects 16B-aligned BF16 q [M, H, 256]");
@@ -18150,40 +18206,41 @@ void mla_uk_cat_w8a8_bf16_hy41(
                   w_uk_scale.size(0) == H && w_uk_scale.size(1) == 512 &&
                   w_uk_scale.scalar_type() == at::kFloat,
               "mla_uk_cat_w8a8_bf16_hy41 expects contiguous FP32 w_uk_scale [H, 512]");
-  TORCH_CHECK(q_nope_fp8_scratch.is_contiguous() &&
-                  q_nope_fp8_scratch.nbytes() >= static_cast<size_t>(M * H * 192) &&
-                  q_scale_scratch.is_contiguous() &&
-                  q_scale_scratch.scalar_type() == at::kFloat &&
-                  q_scale_scratch.numel() >= M * H,
-              "mla_uk_cat_w8a8_bf16_hy41 scratch capacity mismatch");
+  const size_t mh_sz = static_cast<size_t>(M) * static_cast<size_t>(H);
+  const size_t fp8_bytes = mh_sz * 192u;
+  const size_t fp8_off = (fp8_bytes + 15u) & ~size_t{15u};
+  const size_t sc_bytes = mh_sz * sizeof(float);
+  const size_t need_scr_bytes = fp8_off + sc_bytes;
+  TORCH_CHECK(scratch_u8.is_contiguous() && scratch_u8.nbytes() >= need_scr_bytes,
+              "mla_uk_cat_w8a8_bf16_hy41 scratch_u8 capacity mismatch");
   TORCH_CHECK(out_q_cat.is_contiguous() && out_q_cat.dim() == 3 &&
                   out_q_cat.size(0) == M && out_q_cat.size(1) == H && out_q_cat.size(2) == 576 &&
                   out_q_cat.scalar_type() == at::kBFloat16,
               "mla_uk_cat_w8a8_bf16_hy41 expects contiguous BF16 out_q_cat [M, H, 576]");
-  TORCH_CHECK(q.stride(0) >= 0 && q.stride(1) >= 0,
-              "mla_uk_cat_w8a8_bf16_hy41 requires non-negative q strides");
+
   const uintptr_t q_beg = reinterpret_cast<uintptr_t>(q.data_ptr());
   const uintptr_t q_end =
-      q_beg + (static_cast<size_t>(M - 1) * static_cast<size_t>(q.stride(0)) +
-               static_cast<size_t>(H - 1) * static_cast<size_t>(q.stride(1)) + 256u) *
+      q_beg + ((M > 1 ? static_cast<size_t>(M - 1) * static_cast<size_t>(q.stride(0)) : 0u) +
+               (H > 1 ? static_cast<size_t>(H - 1) * static_cast<size_t>(q.stride(1)) : 0u) + 256u) *
                   sizeof(__nv_bfloat16);
-  const uintptr_t uk_fp8_beg = reinterpret_cast<uintptr_t>(q_nope_fp8_scratch.data_ptr());
-  const uintptr_t uk_fp8_end = uk_fp8_beg + static_cast<size_t>(M) * static_cast<size_t>(H) * 192u;
-  const uintptr_t uk_sc_beg = reinterpret_cast<uintptr_t>(q_scale_scratch.data_ptr());
-  const uintptr_t uk_sc_end = uk_sc_beg + static_cast<size_t>(M) * static_cast<size_t>(H) * sizeof(float);
+  const uintptr_t w_beg = reinterpret_cast<uintptr_t>(w_uk_fp8.data_ptr());
+  const uintptr_t w_end = w_beg + static_cast<size_t>(H) * 512u * 192u;
+  const uintptr_t ws_beg = reinterpret_cast<uintptr_t>(w_uk_scale.data_ptr());
+  const uintptr_t ws_end = ws_beg + static_cast<size_t>(H) * 512u * sizeof(float);
+  const uintptr_t scr_beg = reinterpret_cast<uintptr_t>(scratch_u8.data_ptr());
+  const uintptr_t scr_end = scr_beg + need_scr_bytes;
   const uintptr_t uk_out_beg = reinterpret_cast<uintptr_t>(out_q_cat.data_ptr());
-  const uintptr_t uk_out_end = uk_out_beg + static_cast<size_t>(M) * static_cast<size_t>(H) * 1152u;
-  TORCH_CHECK((uk_fp8_end <= uk_sc_beg || uk_sc_end <= uk_fp8_beg) &&
-                  (uk_fp8_end <= uk_out_beg || uk_out_end <= uk_fp8_beg) &&
-                  (uk_sc_end <= uk_out_beg || uk_out_end <= uk_sc_beg) &&
-                  (q_end <= uk_fp8_beg || uk_fp8_end <= q_beg) &&
-                  (q_end <= uk_sc_beg || uk_sc_end <= q_beg) &&
-                  (q_end <= uk_out_beg || uk_out_end <= q_beg),
-              "mla_uk_cat_w8a8_bf16_hy41 scratch buffers must be disjoint from q and out_q_cat");
-  TORCH_CHECK((((reinterpret_cast<uintptr_t>(q.data_ptr()) |
-                 reinterpret_cast<uintptr_t>(w_uk_fp8.data_ptr()) |
-                 uk_fp8_beg | uk_out_beg) & 15u) == 0u) &&
-                  ((uk_sc_beg & 3u) == 0u),
+  const uintptr_t uk_out_end = uk_out_beg + mh_sz * 1152u;
+  TORCH_CHECK(ranges_disjoint_hy41(scr_beg, scr_end, uk_out_beg, uk_out_end) &&
+                  ranges_disjoint_hy41(scr_beg, scr_end, q_beg, q_end) &&
+                  ranges_disjoint_hy41(scr_beg, scr_end, w_beg, w_end) &&
+                  ranges_disjoint_hy41(scr_beg, scr_end, ws_beg, ws_end) &&
+                  ranges_disjoint_hy41(uk_out_beg, uk_out_end, q_beg, q_end) &&
+                  ranges_disjoint_hy41(uk_out_beg, uk_out_end, w_beg, w_end) &&
+                  ranges_disjoint_hy41(uk_out_beg, uk_out_end, ws_beg, ws_end),
+              "mla_uk_cat_w8a8_bf16_hy41 scratch_u8 and out_q_cat must be disjoint from all inputs");
+  TORCH_CHECK((((q_beg | w_beg | scr_beg | uk_out_beg) & 15u) == 0u) &&
+                  ((ws_beg & 3u) == 0u),
               "mla_uk_cat_w8a8_bf16_hy41 requires 16B-aligned tensor pointers and 4B-aligned scale");
 
   const int64_t total_mh = M * H;
@@ -18192,12 +18249,16 @@ void mla_uk_cat_w8a8_bf16_hy41(
   TORCH_CHECK(q_grid <= INT32_MAX && m_tiles * 4 <= INT32_MAX,
               "mla_uk_cat_w8a8_bf16_hy41 grid exceeds INT32_MAX");
 
-  const c10::cuda::CUDAGuard guard(q.device());
+  uint8_t* scr_base = static_cast<uint8_t*>(scratch_u8.data_ptr());
+  uint8_t* q_fp8_ptr = scr_base;
+  float* q_sc_ptr = reinterpret_cast<float*>(scr_base + fp8_off);
+
+  const c10::cuda::CUDAGuard guard(dev);
   cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
   mla_q_nope_fp8_cat_pe_hy41_kernel<<<static_cast<unsigned int>(q_grid), 128, 0, stream>>>(
       reinterpret_cast<const __nv_bfloat16*>(q.data_ptr()),
-      reinterpret_cast<uint2*>(q_nope_fp8_scratch.data_ptr()),
-      q_scale_scratch.data_ptr<float>(),
+      reinterpret_cast<uint2*>(q_fp8_ptr),
+      q_sc_ptr,
       reinterpret_cast<__nv_bfloat16*>(out_q_cat.data_ptr()),
       total_mh,
       static_cast<int32_t>(H),
@@ -18206,8 +18267,8 @@ void mla_uk_cat_w8a8_bf16_hy41(
 
   const dim3 gemm_grid(static_cast<unsigned int>(m_tiles * 4), static_cast<unsigned int>(H));
   mla_uk_w8a8_bm64_bn128_hy41_kernel<<<gemm_grid, 256, 0, stream>>>(
-      static_cast<const uint8_t*>(q_nope_fp8_scratch.data_ptr()),
-      q_scale_scratch.data_ptr<float>(),
+      q_fp8_ptr,
+      q_sc_ptr,
       static_cast<const uint8_t*>(w_uk_fp8.data_ptr()),
       w_uk_scale.data_ptr<float>(),
       reinterpret_cast<__nv_bfloat16*>(out_q_cat.data_ptr()),
@@ -18225,6 +18286,7 @@ __global__ void __launch_bounds__(128, 8) mla_uv_act_fp8_quant_k512_hy41_kernel(
     int64_t x_s_m,
     int64_t x_s_h) {
   __shared__ float smWarpMax[2][2];
+  __shared__ uint32_t smWarpFinite[2][2];
   __shared__ float smInvScale[2];
 
   const int tx = static_cast<int>(threadIdx.x);
@@ -18236,26 +18298,32 @@ __global__ void __launch_bounds__(128, 8) mla_uv_act_fp8_quant_k512_hy41_kernel(
 
   float v0 = 0.f, v1 = 0.f, v2 = 0.f, v3 = 0.f, v4 = 0.f, v5 = 0.f, v6 = 0.f, v7 = 0.f;
   float amax = 0.0f;
+  bool lane_finite = true;
   if (mh < total_mh) {
     const int64_t m = mh / H;
     const int64_t h = mh - m * H;
     load_bf16x8_f32(x_ptr + m * x_s_m + h * x_s_h + tid_in_row * 8,
                     v0, v1, v2, v3, v4, v5, v6, v7);
+    lane_finite = all_finite8_f32_hy41(v0, v1, v2, v3, v4, v5, v6, v7);
     amax = max_abs8_f32(v0, v1, v2, v3, v4, v5, v6, v7);
   }
 
+  const bool warp_finite = __all_sync(0xffffffffu, lane_finite);
 #pragma unroll
   for (int mask = 16; mask >= 1; mask >>= 1) {
     amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, mask));
   }
   if (lane == 0) {
     smWarpMax[row_in_cta][warp_in_row] = amax;
+    smWarpFinite[row_in_cta][warp_in_row] = warp_finite ? 1u : 0u;
   }
   __syncthreads();
 
   if (tid_in_row == 0 && mh < total_mh) {
+    const bool row_finite =
+        ((smWarpFinite[row_in_cta][0] & smWarpFinite[row_in_cta][1]) != 0u);
     const float rmax = fmaxf(smWarpMax[row_in_cta][0], smWarpMax[row_in_cta][1]);
-    const float scale = isfinite(rmax) ? fmaxf(rmax * (1.0f / 448.0f), 1e-12f) : 1.0f;
+    const float scale = (row_finite && isfinite(rmax)) ? fmaxf(rmax * (1.0f / 448.0f), 1e-12f) : 1.0f;
     x_scale_out[mh] = scale;
     smInvScale[row_in_cta] = 1.0f / scale;
   }
@@ -18411,18 +18479,22 @@ void mla_uv_w8a8_bf16_hy41(
     const at::Tensor& x,
     const at::Tensor& w_uv_fp8,
     const at::Tensor& w_uv_scale,
-    at::Tensor& x_fp8_scratch,
-    at::Tensor& x_scale_scratch,
+    at::Tensor& scratch_u8,
     at::Tensor& out) {
   const int64_t M = x.size(0);
   if (M <= 0) return;
   const int64_t H = x.size(1);
   TORCH_CHECK(x.is_cuda() && w_uv_fp8.is_cuda() && w_uv_scale.is_cuda() &&
-                  x_fp8_scratch.is_cuda() && x_scale_scratch.is_cuda() && out.is_cuda(),
+                  scratch_u8.is_cuda() && out.is_cuda(),
               "mla_uv_w8a8_bf16_hy41 requires CUDA tensors");
+  const auto dev = x.device();
+  TORCH_CHECK(w_uv_fp8.device() == dev && w_uv_scale.device() == dev &&
+                  scratch_u8.device() == dev && out.device() == dev,
+              "mla_uv_w8a8_bf16_hy41 requires all tensors on the same CUDA device");
   TORCH_CHECK(M <= INT32_MAX && H > 0 && H <= 65535,
               "mla_uv_w8a8_bf16_hy41 M/H out of bounds");
   TORCH_CHECK(x.dim() == 3 && x.size(2) == 512 && x.stride(2) == 1 &&
+                  x.stride(0) >= 0 && x.stride(1) >= 0 &&
                   x.scalar_type() == at::kBFloat16 &&
                   (x.stride(0) & 7) == 0 && (x.stride(1) & 7) == 0,
               "mla_uv_w8a8_bf16_hy41 expects 16B-aligned BF16 x [M, H, 512]");
@@ -18434,46 +18506,48 @@ void mla_uv_w8a8_bf16_hy41(
                   w_uv_scale.size(0) == H && w_uv_scale.size(1) == 256 &&
                   w_uv_scale.scalar_type() == at::kFloat,
               "mla_uv_w8a8_bf16_hy41 expects contiguous FP32 w_uv_scale [H, 256]");
-  TORCH_CHECK(x_fp8_scratch.is_contiguous() &&
-                  x_fp8_scratch.nbytes() >= static_cast<size_t>(M * H * 512) &&
-                  x_scale_scratch.is_contiguous() &&
-                  x_scale_scratch.scalar_type() == at::kFloat &&
-                  x_scale_scratch.numel() >= M * H,
-              "mla_uv_w8a8_bf16_hy41 scratch capacity mismatch");
+  const size_t mh_sz = static_cast<size_t>(M) * static_cast<size_t>(H);
+  const size_t fp8_bytes = mh_sz * 512u;
+  const size_t fp8_off = (fp8_bytes + 15u) & ~size_t{15u};
+  const size_t sc_bytes = mh_sz * sizeof(float);
+  const size_t need_scr_bytes = fp8_off + sc_bytes;
+  TORCH_CHECK(scratch_u8.is_contiguous() && scratch_u8.nbytes() >= need_scr_bytes,
+              "mla_uv_w8a8_bf16_hy41 scratch_u8 capacity mismatch");
+  const int64_t min_out_s0 = (H == 1) ? int64_t{256} : (H * out.stride(1));
   TORCH_CHECK(out.dim() == 3 && out.size(0) == M && out.size(1) == H && out.size(2) == 256 &&
-                  out.stride(2) == 1 && out.scalar_type() == at::kBFloat16 &&
+                  out.stride(2) == 1 && out.stride(0) >= 0 && out.stride(1) >= 0 &&
+                  out.scalar_type() == at::kBFloat16 &&
                   (H == 1 || out.stride(1) >= 256) &&
-                  (M == 1 || out.stride(0) >= H * out.stride(1)) &&
+                  (M == 1 || out.stride(0) >= min_out_s0) &&
                   (out.stride(0) & 7) == 0 && (out.stride(1) & 7) == 0,
               "mla_uv_w8a8_bf16_hy41 expects non-overlapping 16B-aligned BF16 out [M, H, 256]");
-  TORCH_CHECK(x.stride(0) >= 0 && x.stride(1) >= 0,
-              "mla_uv_w8a8_bf16_hy41 requires non-negative x strides");
+
   const uintptr_t x_beg = reinterpret_cast<uintptr_t>(x.data_ptr());
   const uintptr_t x_end =
-      x_beg + (static_cast<size_t>(M - 1) * static_cast<size_t>(x.stride(0)) +
-               static_cast<size_t>(H - 1) * static_cast<size_t>(x.stride(1)) + 512u) *
+      x_beg + ((M > 1 ? static_cast<size_t>(M - 1) * static_cast<size_t>(x.stride(0)) : 0u) +
+               (H > 1 ? static_cast<size_t>(H - 1) * static_cast<size_t>(x.stride(1)) : 0u) + 512u) *
                   sizeof(__nv_bfloat16);
+  const uintptr_t w_beg = reinterpret_cast<uintptr_t>(w_uv_fp8.data_ptr());
+  const uintptr_t w_end = w_beg + static_cast<size_t>(H) * 256u * 512u;
+  const uintptr_t ws_beg = reinterpret_cast<uintptr_t>(w_uv_scale.data_ptr());
+  const uintptr_t ws_end = ws_beg + static_cast<size_t>(H) * 256u * sizeof(float);
+  const uintptr_t scr_beg = reinterpret_cast<uintptr_t>(scratch_u8.data_ptr());
+  const uintptr_t scr_end = scr_beg + need_scr_bytes;
   const uintptr_t uv_out_beg = reinterpret_cast<uintptr_t>(out.data_ptr());
   const uintptr_t uv_out_end =
-      uv_out_beg + (static_cast<size_t>(M - 1) * static_cast<size_t>(out.stride(0)) +
-                    static_cast<size_t>(H - 1) * static_cast<size_t>(out.stride(1)) + 256u) *
+      uv_out_beg + ((M > 1 ? static_cast<size_t>(M - 1) * static_cast<size_t>(out.stride(0)) : 0u) +
+                    (H > 1 ? static_cast<size_t>(H - 1) * static_cast<size_t>(out.stride(1)) : 0u) + 256u) *
                        sizeof(__nv_bfloat16);
-  const uintptr_t uv_fp8_beg = reinterpret_cast<uintptr_t>(x_fp8_scratch.data_ptr());
-  const uintptr_t uv_fp8_end = uv_fp8_beg + static_cast<size_t>(M) * static_cast<size_t>(H) * 512u;
-  const uintptr_t uv_sc_beg = reinterpret_cast<uintptr_t>(x_scale_scratch.data_ptr());
-  const uintptr_t uv_sc_end = uv_sc_beg + static_cast<size_t>(M) * static_cast<size_t>(H) * sizeof(float);
-  TORCH_CHECK((uv_fp8_end <= uv_sc_beg || uv_sc_end <= uv_fp8_beg) &&
-                  (uv_fp8_end <= uv_out_beg || uv_out_end <= uv_fp8_beg) &&
-                  (uv_sc_end <= uv_out_beg || uv_out_end <= uv_sc_beg) &&
-                  (x_end <= uv_fp8_beg || uv_fp8_end <= x_beg) &&
-                  (x_end <= uv_sc_beg || uv_sc_end <= x_beg) &&
-                  (x_end <= uv_out_beg || uv_out_end <= x_beg),
-              "mla_uv_w8a8_bf16_hy41 scratch buffers must be disjoint from x and out");
-  TORCH_CHECK((((reinterpret_cast<uintptr_t>(x.data_ptr()) |
-                 reinterpret_cast<uintptr_t>(w_uv_fp8.data_ptr()) |
-                 uv_fp8_beg |
-                 reinterpret_cast<uintptr_t>(out.data_ptr())) & 15u) == 0u) &&
-                  ((uv_sc_beg & 3u) == 0u),
+  TORCH_CHECK(ranges_disjoint_hy41(scr_beg, scr_end, uv_out_beg, uv_out_end) &&
+                  ranges_disjoint_hy41(scr_beg, scr_end, x_beg, x_end) &&
+                  ranges_disjoint_hy41(scr_beg, scr_end, w_beg, w_end) &&
+                  ranges_disjoint_hy41(scr_beg, scr_end, ws_beg, ws_end) &&
+                  ranges_disjoint_hy41(uv_out_beg, uv_out_end, x_beg, x_end) &&
+                  ranges_disjoint_hy41(uv_out_beg, uv_out_end, w_beg, w_end) &&
+                  ranges_disjoint_hy41(uv_out_beg, uv_out_end, ws_beg, ws_end),
+              "mla_uv_w8a8_bf16_hy41 scratch_u8 and out must be disjoint from all inputs");
+  TORCH_CHECK((((x_beg | w_beg | scr_beg | uv_out_beg) & 15u) == 0u) &&
+                  ((ws_beg & 3u) == 0u),
               "mla_uv_w8a8_bf16_hy41 requires 16B-aligned tensor pointers and 4B-aligned scale");
 
   const int64_t total_mh = M * H;
@@ -18482,12 +18556,16 @@ void mla_uv_w8a8_bf16_hy41(
   TORCH_CHECK(q_grid <= INT32_MAX && m_tiles * 2 <= INT32_MAX,
               "mla_uv_w8a8_bf16_hy41 grid exceeds INT32_MAX");
 
-  const c10::cuda::CUDAGuard guard(x.device());
+  uint8_t* scr_base = static_cast<uint8_t*>(scratch_u8.data_ptr());
+  uint8_t* x_fp8_ptr = scr_base;
+  float* x_sc_ptr = reinterpret_cast<float*>(scr_base + fp8_off);
+
+  const c10::cuda::CUDAGuard guard(dev);
   cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
   mla_uv_act_fp8_quant_k512_hy41_kernel<<<static_cast<unsigned int>(q_grid), 128, 0, stream>>>(
       reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()),
-      reinterpret_cast<uint2*>(x_fp8_scratch.data_ptr()),
-      x_scale_scratch.data_ptr<float>(),
+      reinterpret_cast<uint2*>(x_fp8_ptr),
+      x_sc_ptr,
       total_mh,
       static_cast<int32_t>(H),
       x.stride(0),
@@ -18495,8 +18573,8 @@ void mla_uv_w8a8_bf16_hy41(
 
   const dim3 gemm_grid(static_cast<unsigned int>(m_tiles * 2), static_cast<unsigned int>(H));
   mla_uv_w8a8_bm64_bn128_hy41_kernel<<<gemm_grid, 256, 0, stream>>>(
-      static_cast<const uint8_t*>(x_fp8_scratch.data_ptr()),
-      x_scale_scratch.data_ptr<float>(),
+      x_fp8_ptr,
+      x_sc_ptr,
       static_cast<const uint8_t*>(w_uv_fp8.data_ptr()),
       w_uv_scale.data_ptr<float>(),
       reinterpret_cast<__nv_bfloat16*>(out.data_ptr()),
@@ -18581,9 +18659,9 @@ TORCH_LIBRARY(hy41_sm121, m) {
   m.def("linear_w8a16_bf16round_res_hy41(Tensor x, Tensor weight_fp8, Tensor weight_scale, Tensor? bias, Tensor? residual, Tensor(a!) out) -> ()");
   m.def("moe_prefill_w4a4_fp8buf_hy41(Tensor x, Tensor topk_ids, Tensor topk_weights, Tensor w13_hum, Tensor s13_hum, Tensor gs13, Tensor w2_hum, Tensor s2_hum, Tensor gs2, Tensor(a!) counts, Tensor(b!) pad_starts, Tensor(c!) pair_slots, Tensor(d!) sorted_tok, Tensor(e!) sorted_w, Tensor(f!) tile_exp, Tensor(g!) tile_moff, Tensor(h!) meta, Tensor(i!) a1_fp4, Tensor(j!) a1_sf, Tensor(k!) a1_gs, Tensor(l!) a2_fp4, Tensor(m!) a2_sf, Tensor(n!) a2_gs, Tensor(o!) buf_fp8, Tensor(p!) buf_scale, Tensor(q!) out, float swiglu_limit) -> ()");
   m.def("moe_prefill_w4a8_fp8buf_hy41(Tensor x, Tensor topk_ids, Tensor topk_weights, Tensor w13_hum, Tensor s13_hum, Tensor gs13, Tensor w2_hum, Tensor s2_hum, Tensor gs2, Tensor(a!) counts, Tensor(b!) pad_starts, Tensor(c!) pair_slots, Tensor(d!) sorted_tok, Tensor(e!) sorted_w, Tensor(f!) tile_exp, Tensor(g!) tile_moff, Tensor(h!) meta, Tensor(i!) a1_fp8, Tensor(j!) a1_sfa32, Tensor(k!) a2_fp8, Tensor(l!) a2_sfa32, Tensor(m!) buf_fp8, Tensor(n!) buf_scale, Tensor(o!) out, float swiglu_limit) -> ()");
-  m.def("linear_w8a8_ptpc_res_bf16_hy41(Tensor x_fp8, Tensor x_scale, Tensor weight_fp8, Tensor weight_scale, Tensor? bias, Tensor residual, Tensor(a!) out) -> ()");
-  m.def("mla_uk_cat_w8a8_bf16_hy41(Tensor q, Tensor w_uk_fp8, Tensor w_uk_scale, Tensor(a!) q_nope_fp8_scratch, Tensor(b!) q_scale_scratch, Tensor(c!) out_q_cat) -> ()");
-  m.def("mla_uv_w8a8_bf16_hy41(Tensor x, Tensor w_uv_fp8, Tensor w_uv_scale, Tensor(a!) x_fp8_scratch, Tensor(b!) x_scale_scratch, Tensor(c!) out) -> ()");
+  m.def("linear_w8a8_ptpc_res_bf16_hy41(Tensor x_fp8, Tensor x_scale, Tensor weight_fp8, Tensor weight_scale, Tensor? bias, Tensor? residual, Tensor(a!) out) -> ()");
+  m.def("mla_uk_cat_w8a8_bf16_hy41(Tensor q, Tensor w_uk_fp8, Tensor w_uk_scale, Tensor(a!) scratch_u8, Tensor(b!) out_q_cat) -> ()");
+  m.def("mla_uv_w8a8_bf16_hy41(Tensor x, Tensor w_uv_fp8, Tensor w_uv_scale, Tensor(a!) scratch_u8, Tensor(b!) out) -> ()");
   m.def("set_stream_l2_persisting_hy41(int base_ptr, int num_bytes) -> ()", &set_stream_l2_persisting_hy41);
 }
 

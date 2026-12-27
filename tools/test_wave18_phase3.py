@@ -825,6 +825,7 @@ inline float2 __bfloat1622float2(__nv_bfloat162) { return {0.f, 0.f}; }
 inline __nv_bfloat162 __floats2bfloat162_rn(float, float) { return {0u}; }
 inline float fmaxf(float a, float b) { return a > b ? a : b; }
 inline float __shfl_xor_sync(uint32_t, float v, int) { return v; }
+inline int __all_sync(uint32_t, int pred) { return pred; }
 inline void __syncthreads() {}
 inline void moe_pf_cp_async16_zfill(void*, const void*, bool) {}
 inline void moe_pf_cp_async_commit() {}
@@ -834,7 +835,7 @@ inline float max_abs8_f32(float, float, float, float, float, float, float, float
 inline uint2 pack_f32x8_to_fp8_u2(float, float, float, float, float, float, float, float, float) { return {0u, 0u}; }
 namespace at {
   enum ScalarType { kFloat, kBFloat16, kFloat8_e4m3fn };
-  struct Device {};
+  struct Device { bool operator==(const Device&) const { return true; } };
   struct Tensor {
     int64_t size(int) const { return 1; }
     int64_t stride(int) const { return 1; }
@@ -854,6 +855,7 @@ namespace c10 {
   template <typename T> struct optional {
     bool has_value() const { return false; }
     const T* operator->() const { static T t; return &t; }
+    const T& operator*() const { static T t; return t; }
   };
   namespace cuda {
     struct CUDAGuard { explicit CUDAGuard(at::Device) {} };
@@ -927,15 +929,16 @@ def test_2_w18_3_p1_fused_residual_and_latent_up_w8a8() -> None:
             w_fp8: torch.Tensor,
             ws: torch.Tensor,
             bias: torch.Tensor | None,
-            res: torch.Tensor,
+            res: torch.Tensor | None,
             out: torch.Tensor,
         ) -> None:
             counts["fused_w8a8_res"] += 1
-            assert res.data_ptr() == out.data_ptr(), "Expected in-place residual == out"
+            assert res is None, "Expected in-place residual passed as None for clean opcheck schema"
+            res_src = out
             acc = (xq.float() * xs.view(-1, 1)) @ (w_fp8.float() * ws.view(-1, 1)).t()
             if bias is not None:
                 acc = acc + bias.float()
-            out.copy_((acc + res.float()).to(torch.bfloat16))
+            out.copy_((acc + res_src.float()).to(torch.bfloat16))
 
         fake_ns.dequant_fp8_rowscale_bf16 = _mock_dequant
         fake_ns.linear_w8a8_ptpc_res_bf16_hy41 = _mock_fused_w8a8_res
@@ -1166,16 +1169,20 @@ def test_3_w18_3_p2_zero_byte_scratch_aliased_sparse_w8a8() -> None:
                     phys = (sl // bs) * bsr + (sl % bs)
                     kv_rows_u8[phys].copy_(u0[tok, :656] if tok < mh else u1[tok - mh, :656])
 
-        def _mock_uk_w8a8(q_in, wuk, wsuk, q_fp8_scr, q_sc_scr, out_q_cat):
+        def _mock_uk_w8a8(q_in, wuk, wsuk, scratch_u8, out_q_cat):
             m_r, h_r, _ = q_in.shape
-            assert m_r >= 65
-            # Verify scratch is strictly disjoint from q_in and out_q_cat!
-            assert q_fp8_scr.data_ptr() != out_q_cat.data_ptr()
-            assert q_fp8_scr.data_ptr() != q_in.data_ptr()
+            assert m_r >= 1
+            fp8_bytes = m_r * h_r * 192
+            fp8_off = (fp8_bytes + 15) & ~15
+            need_bytes = fp8_off + m_r * h_r * 4
+            assert scratch_u8.nbytes >= need_bytes
+            assert scratch_u8.data_ptr() != out_q_cat.data_ptr()
+            assert scratch_u8.data_ptr() != q_in.data_ptr()
             q_nope_2d = q_in[..., :192].reshape(m_r * h_r, 192)
             qq, qs = _ref_per_token_fp8_e4m3(q_nope_2d)
-            q_fp8_scr[: m_r * h_r * 192].copy_(qq.view(torch.uint8).reshape(-1))
-            q_sc_scr[: m_r * h_r].copy_(qs.reshape(-1))
+            raw_u8 = scratch_u8.view(torch.uint8).reshape(-1)
+            raw_u8[:fp8_bytes].copy_(qq.view(torch.uint8).reshape(-1))
+            raw_u8[fp8_off:need_bytes].view(torch.float32).copy_(qs.reshape(-1))
             deq_q = (qq.float() * qs).view(m_r, h_r, 192)
             deq_w = wuk.float() * wsuk.unsqueeze(-1)
             out_q_cat[..., :512].copy_(torch.einsum("mhk,hnk->mhn", deq_q, deq_w).to(torch.bfloat16))
@@ -1183,14 +1190,19 @@ def test_3_w18_3_p2_zero_byte_scratch_aliased_sparse_w8a8() -> None:
             with stats_lock:
                 stats["uk_w8a8"] += 1
 
-        def _mock_uv_w8a8(x_in, wuv, wsuv, x_fp8_scr, x_sc_scr, out_uv):
+        def _mock_uv_w8a8(x_in, wuv, wsuv, scratch_u8, out_uv):
             m_r, h_r, _ = x_in.shape
-            assert m_r >= 65
-            assert x_fp8_scr.data_ptr() != out_uv.data_ptr()
-            assert x_fp8_scr.data_ptr() != x_in.data_ptr()
+            assert m_r >= 1
+            fp8_bytes = m_r * h_r * 512
+            fp8_off = (fp8_bytes + 15) & ~15
+            need_bytes = fp8_off + m_r * h_r * 4
+            assert scratch_u8.nbytes >= need_bytes
+            assert scratch_u8.data_ptr() != out_uv.data_ptr()
+            assert scratch_u8.data_ptr() != x_in.data_ptr()
             xq, xs = _ref_per_token_fp8_e4m3(x_in.reshape(m_r * h_r, 512))
-            x_fp8_scr[: m_r * h_r * 512].copy_(xq.view(torch.uint8).reshape(-1))
-            x_sc_scr[: m_r * h_r].copy_(xs.reshape(-1))
+            raw_u8 = scratch_u8.view(torch.uint8).reshape(-1)
+            raw_u8[:fp8_bytes].copy_(xq.view(torch.uint8).reshape(-1))
+            raw_u8[fp8_off:need_bytes].view(torch.float32).copy_(xs.reshape(-1))
             deq_x = (xq.float() * xs).view(m_r, h_r, 512)
             deq_w = wuv.float() * wsuv.unsqueeze(-1)
             out_uv.copy_(torch.einsum("mhk,hnk->mhn", deq_x, deq_w).to(torch.bfloat16))
@@ -1396,6 +1408,7 @@ def test_3_w18_3_p2_zero_byte_scratch_aliased_sparse_w8a8() -> None:
                     (sm121_ops, "_sync_long_seq_topk_snapshot_sp", lambda *_a: None),
                     (sm121_ops, "sp_allgather_async_begin_bf16", _ag_begin),
                     (sm121_ops, "sp_allgather_async_finish_bf16", lambda st, *, discard=False: None if discard else st[1]),
+                    (sm121_ops, "sp_p2p_swap_bf16", lambda tx: _p2p_begin(tx)[1]),
                     (sm121_ops, "sp_p2p_swap_async_begin_bf16", _p2p_begin),
                     (sm121_ops, "sp_p2p_swap_async_finish_bf16", lambda st, *, discard=False: None if discard else st[1]),
                 ]
@@ -1410,25 +1423,24 @@ def test_3_w18_3_p2_zero_byte_scratch_aliased_sparse_w8a8() -> None:
             assert outs[0] is not None and outs[1] is not None
             return torch.cat([outs[0], outs[1]], dim=0)[:full_toks]
 
-        # A) need_prefix=True (seq_len=4096 > full_toks=639): 100% of windows (>=65 rows) run W8A8!
+        # A) need_prefix=True (seq_len=4096 > full_toks=639): 100% of windows run W8A8 with 0 W8A16 mixing!
         out_w8a8_pfx = _run_tp2(True, seq_len_val=4096)
         assert stats == {"uk_w8a8": 4, "uv_w8a8": 4, "uk_w8a16": 0, "uv_w8a16": 0}, f"stats={stats}"
         # Prove 0-ULP bit-identity of dead-buffer scratch aliasing vs standalone dedicated scratch!
-        orig_slice_fn = sm121_ops._slice_mla_w8a8_scratch
+        orig_res_fn = sm121_ops._resolve_mla_w8a8_scratch_u8
         with _patch_attrs(
             [
                 (
                     sm121_ops,
-                    "_slice_mla_w8a8_scratch",
-                    lambda dev, r, h, c, _scr: (
-                        torch.empty((r * h * c,), dtype=torch.uint8, device=dev),
-                        torch.empty((r * h,), dtype=torch.float32, device=dev),
+                    "_resolve_mla_w8a8_scratch_u8",
+                    lambda dev, r, h, c, _scr: torch.empty(
+                        (((r * h * c + 15) & ~15) + r * h * 4,), dtype=torch.uint8, device=dev
                     ),
                 )
             ]
         ):
             out_w8a8_unaliased = _run_tp2(True, seq_len_val=4096)
-        assert sm121_ops._slice_mla_w8a8_scratch is orig_slice_fn
+        assert sm121_ops._resolve_mla_w8a8_scratch_u8 is orig_res_fn
         assert torch.equal(out_w8a8_pfx.view(torch.int16), out_w8a8_unaliased.view(torch.int16))
 
         out_w8a16_pfx = _run_tp2(False, seq_len_val=4096)
@@ -1438,31 +1450,28 @@ def test_3_w18_3_p2_zero_byte_scratch_aliased_sparse_w8a8() -> None:
         ).item()
         assert cos_pfx > 0.999, f"Sparse W8A8 vs W8A16 (prefix) cosine similarity too low: {cos_pfx}"
 
-        # B) need_prefix=False (seq_len=full_toks=639): main windows (>=65) run W8A8 & 48-row (<65) balance swap falls back to W8A16!
+        # B) need_prefix=False (seq_len=full_toks=639, O1 + O2 48-row <65 subranges):
+        #    100% of tokens execute uniform W8A8 (0 W8A16 drift!) and match non-overlapped SP 0-ULP bit-for-bit!
         out_w8a8_bal = _run_tp2(True, seq_len_val=full_toks)
-        assert stats["uk_w8a8"] >= 2 and stats["uv_w8a8"] >= 2, f"stats={stats}"
-        assert stats["uk_w8a16"] >= 2 and stats["uv_w8a16"] >= 2, f"stats={stats}"
+        assert stats["uk_w8a8"] >= 4 and stats["uv_w8a8"] >= 4, f"stats={stats}"
+        assert stats["uk_w8a16"] == 0 and stats["uv_w8a16"] == 0, f"Mixed W8A16 drift detected: {stats}"
         with _patch_attrs(
             [
-                (
-                    sm121_ops,
-                    "_slice_mla_w8a8_scratch",
-                    lambda dev, r, h, c, _scr: (
-                        torch.empty((r * h * c,), dtype=torch.uint8, device=dev),
-                        torch.empty((r * h,), dtype=torch.float32, device=dev),
-                    ),
-                )
+                (sm121_ops, "_ENABLE_SPARSE_OVERLAP", False),
+                (sm121_ops, "_ENABLE_SPARSE_SP_EXTEND_BALANCE", False),
             ]
         ):
-            out_w8a8_bal_unaliased = _run_tp2(True, seq_len_val=full_toks)
-        assert torch.equal(out_w8a8_bal.view(torch.int16), out_w8a8_bal_unaliased.view(torch.int16))
+            out_w8a8_no_ov = _run_tp2(True, seq_len_val=full_toks)
+        assert torch.equal(out_w8a8_bal.view(torch.int16), out_w8a8_no_ov.view(torch.int16)), (
+            "O1/O2 subrange slicing must be 0-ULP bit-identical to full un-sliced W8A8!"
+        )
         out_w8a16_bal = _run_tp2(False, seq_len_val=full_toks)
         cos_bal = torch.nn.functional.cosine_similarity(
             out_w8a8_bal.flatten().float(), out_w8a16_bal.flatten().float(), dim=0
         ).item()
         assert cos_bal > 0.999, f"Sparse W8A8 vs W8A16 (balance) cosine similarity too low: {cos_bal}"
 
-    print("[PASS] Test 3 (W18.3-P2): 0-B dead-buffer scratch-aliased Sparse W_UK/W_UV W8A8 + <65-row decode/tail fallback")
+    print("[PASS] Test 3 (W18.3-P2): 0-B dead-buffer scratch-aliased Sparse W_UK/W_UV W8A8 + O1/O2 0-ULP subrange invariance")
 
 
 # =============================================================================
@@ -1722,13 +1731,252 @@ def test_5_readme_fd74547_wiring_english_and_wave17_merge_tree() -> None:
     print("[PASS] Test 5: README matrix, fd74547 audit fixes preserved, wiring, 100% English scan, & 0-conflict wave17 merge-tree")
 
 
+# =============================================================================
+# Test 6: 3-Round Adversarial Bug-Hunt Regression Suite (R1-1..3, R2-1..3, R3-1..2)
+# =============================================================================
+def test_6_three_pass_bug_hunt_regressions() -> None:
+    import warnings
+    from torch.library import Library, impl
+
+    cu_text = (REPO_ROOT / "csrc/hy41_sm121_ops.cu").read_text(encoding="utf-8")
+
+    # R1-1: Verify exact TORCH_LIBRARY schemas from csrc/hy41_sm121_ops.cu pass torch.library.opcheck with 0 warnings!
+    m_lin = re.search(r'm\.def\("(linear_w8a8_ptpc_res_bf16_hy41\([^"]+\) -> \(\))"\);', cu_text)
+    m_uk = re.search(r'm\.def\("(mla_uk_cat_w8a8_bf16_hy41\([^"]+\) -> \(\))"\);', cu_text)
+    m_uv = re.search(r'm\.def\("(mla_uv_w8a8_bf16_hy41\([^"]+\) -> \(\))"\);', cu_text)
+    assert m_lin and m_uk and m_uv, "Failed to extract Phase 3 TORCH_LIBRARY schemas"
+
+    with warnings.catch_warnings(record=True) as caught_warns:
+        warnings.simplefilter("always")
+        lib = Library("hy41_p3_opcheck", "DEF")
+        lib.define(m_lin.group(1))
+        lib.define(m_uk.group(1))
+        lib.define(m_uv.group(1))
+
+        @impl(lib, "linear_w8a8_ptpc_res_bf16_hy41", "CPU")
+        def _cpu_lin(xq, xs, wq, ws, bias, res, out):
+            base = out if res is None else res
+            acc = (xq.float() * xs.unsqueeze(1)) @ (wq.float() * ws.unsqueeze(1)).t()
+            if bias is not None:
+                acc = acc + bias.float()
+            out.copy_((acc + base.float()).to(torch.bfloat16))
+
+        @impl(lib, "mla_uk_cat_w8a8_bf16_hy41", "CPU")
+        def _cpu_uk(q, wuk, wsuk, scr, out):
+            scr.zero_()
+            out[..., :512].zero_()
+            out[..., 512:].copy_(q[..., 192:])
+
+        @impl(lib, "mla_uv_w8a8_bf16_hy41", "CPU")
+        def _cpu_uv(x, wuv, wsuv, scr, out):
+            scr.zero_()
+            out.zero_()
+
+        xq = torch.zeros((4, 64), dtype=torch.uint8)
+        xs = torch.ones((4,), dtype=torch.float32)
+        wq = torch.zeros((16, 64), dtype=torch.uint8)
+        ws = torch.ones((16,), dtype=torch.float32)
+        b = torch.zeros((16,), dtype=torch.bfloat16)
+        ip_buf = torch.ones((4, 16), dtype=torch.bfloat16)
+        sep_res = torch.ones((4, 16), dtype=torch.bfloat16)
+        sep_out = torch.empty((4, 16), dtype=torch.bfloat16)
+
+        torch.library.opcheck(
+            torch.ops.hy41_p3_opcheck.linear_w8a8_ptpc_res_bf16_hy41,
+            (xq, xs, wq, ws, b, None, ip_buf),
+            test_utils=("test_schema",),
+        )
+        torch.library.opcheck(
+            torch.ops.hy41_p3_opcheck.linear_w8a8_ptpc_res_bf16_hy41,
+            (xq, xs, wq, ws, None, sep_res, sep_out),
+            test_utils=("test_schema",),
+        )
+        q_t = torch.zeros((4, 2, 256), dtype=torch.bfloat16)
+        wuk_t = torch.zeros((2, 512, 192), dtype=torch.uint8)
+        wsuk_t = torch.ones((2, 512), dtype=torch.float32)
+        mqa_dead = torch.empty((4, 2, 512), dtype=torch.bfloat16)
+        qcat_out = torch.empty((4, 2, 576), dtype=torch.bfloat16)
+        torch.library.opcheck(
+            torch.ops.hy41_p3_opcheck.mla_uk_cat_w8a8_bf16_hy41,
+            (q_t, wuk_t, wsuk_t, mqa_dead.view(torch.uint8).reshape(-1), qcat_out),
+            test_utils=("test_schema",),
+        )
+        wuv_t = torch.zeros((2, 256, 512), dtype=torch.uint8)
+        wsuv_t = torch.ones((2, 256), dtype=torch.float32)
+        uv_out = torch.empty((4, 2, 256), dtype=torch.bfloat16)
+        torch.library.opcheck(
+            torch.ops.hy41_p3_opcheck.mla_uv_w8a8_bf16_hy41,
+            (mqa_dead, wuv_t, wsuv_t, qcat_out.view(torch.uint8).reshape(-1), uv_out),
+            test_utils=("test_schema",),
+        )
+        alias_warns = [w for w in caught_warns if "alias::" in str(w.message)]
+        assert not alias_warns, f"Unexpected PyTorch schema alias warnings: {alias_warns}"
+
+    # R1-2 & R1-3: Verify #pragma unroll 1 on all 3 W8A8 MMA loops & NaN/Inf ballot logic in C++
+    p3_cu = cu_text[cu_text.index("// Wave 18 Phase 3:"):]
+    assert p3_cu.count("#pragma unroll 1") == 3, "All 3 W8A8 MMA K-loops must use #pragma unroll 1 (0 spills)"
+    assert "__all_sync(0xffffffffu, lane_finite)" in p3_cu
+    assert "smWarpFinite" in p3_cu
+
+    # Verify NaN/Inf scale=1.0f fallback in C++20 even when NaN coexists with 0.0f / finite lanes (fmaxf(NaN, 0)==0 trap!)
+    nan_cpp = r"""
+#include <cassert>
+#include <cmath>
+#include <cstdint>
+static bool all_finite8(const float* v) {
+  for (int i = 0; i < 8; ++i) if (!std::isfinite(v[i])) return false;
+  return true;
+}
+int main() {
+  // Simulate mla_q_nope lane 10 having a single NaN alongside zeros while lanes 24..31 (q_pe) have amax=0.0f
+  float row192[192] = {0.0f};
+  row192[83] = NAN;
+  row192[12] = 0.25f;
+  bool all_ok = true;
+  float amax = 0.0f;
+  for (int lane = 0; lane < 32; ++lane) {
+    bool lane_ok = true;
+    float lm = 0.0f;
+    if (lane < 24) {
+      lane_ok = all_finite8(&row192[lane * 8]);
+      for (int i = 0; i < 8; ++i) lm = std::fmax(lm, std::fabs(row192[lane * 8 + i]));
+    }
+    all_ok = all_ok && lane_ok;
+    amax = std::fmax(amax, lm);  // note: std::fmax ignores NAN -> amax == 0.25f!
+  }
+  assert(std::isfinite(amax));  // Proves raw isfinite(amax) alone would have MISSED the NaN!
+  const float scale = (all_ok && std::isfinite(amax)) ? std::fmax(amax / 448.0f, 1e-12f) : 1.0f;
+  assert(scale == 1.0f);
+  return 0;
+}
+"""
+    with tempfile.TemporaryDirectory() as td_nan:
+        s_nan = Path(td_nan) / "nan_chk.cpp"
+        e_nan = Path(td_nan) / "nan_chk"
+        s_nan.write_text(nan_cpp, encoding="utf-8")
+        subprocess.check_call(["g++", "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", str(s_nan), "-o", str(e_nan)])
+        subprocess.check_call([str(e_nan)])
+
+    with _mock_vllm_env():
+        import vllm.models.hy_v4_flash.nvidia.sm121_ops as sm121_ops
+
+        # R2-1: Non-SP / DFly2.1 16,896-token call with scratch_u8=None must window at <=512 rows
+        #       and cap _MLA_W8A8_SCRATCH_CACHE at <= 4.13 MiB (16h) / <= 8.25 MiB (32h) instead of 133~266 MiB!
+        scr_cache: dict[int, torch.Tensor] = {}
+        uk_chunks: list[int] = []
+        uv_chunks: list[int] = []
+        fake_ns = types.SimpleNamespace(
+            mla_uk_cat_w8a8_bf16_hy41=lambda q_c, _w, _ws, scr, out_c: (
+                uk_chunks.append(int(q_c.shape[0])),
+                out_c.zero_(),
+            ),
+            mla_uv_w8a8_bf16_hy41=lambda x_c, _w, _ws, scr, out_c: (
+                uv_chunks.append(int(x_c.shape[0])),
+                out_c.zero_(),
+            ),
+        )
+        with _patch_attrs(
+            [
+                (torch.Tensor, "is_cuda", property(lambda self: True)),
+                (torch.ops, "hy41_sm121", fake_ns),
+                (torch.cuda, "is_current_stream_capturing", lambda: False),
+                (sm121_ops, "has_sm121_op", lambda _n: True),
+                (sm121_ops, "_MLA_W8A8_SCRATCH_CACHE", scr_cache),
+            ]
+        ):
+            # 16,896 tokens x 16 heads (DFly2.1 prefill / profile_run shape)
+            q_big = torch.zeros((2305, 16, 256), dtype=torch.bfloat16)
+            w_uk16 = torch.zeros((16, 512, 192), dtype=torch.float8_e4m3fn)
+            ws_uk16 = torch.ones((16, 512), dtype=torch.float32)
+            out_uk = sm121_ops.try_mla_uk_cat_w8a8_bf16(q_big, w_uk16, ws_uk16)
+            assert out_uk is not None and out_uk.shape == (2305, 16, 576)
+            assert uk_chunks == [512, 512, 512, 512, 257], f"Unexpected uk chunks: {uk_chunks}"
+            assert scr_cache[-1].nbytes <= 512 * 16 * 528, f"Scratch leaked: {scr_cache[-1].nbytes} B"
+
+            x_big = torch.zeros((2305, 16, 512), dtype=torch.bfloat16)
+            w_uv16 = torch.zeros((16, 256, 512), dtype=torch.float8_e4m3fn)
+            ws_uv16 = torch.ones((16, 256), dtype=torch.float32)
+            out_uv16 = torch.empty((2305, 16, 256), dtype=torch.bfloat16)
+            assert sm121_ops.try_mla_uv_w8a8_bf16(x_big, w_uv16, ws_uv16, out_uv16) is True
+            assert uv_chunks == [512, 512, 512, 512, 257]
+            assert scr_cache[-1].nbytes <= 512 * 16 * 528
+
+            # R3-1: H == 1, M > 1 overlapping row stride (stride(0)=8 < 256 with stride(1)=0) MUST be rejected!
+            x_h1 = torch.zeros((70, 1, 512), dtype=torch.bfloat16)
+            w_uv1 = torch.zeros((1, 256, 512), dtype=torch.float8_e4m3fn)
+            ws_uv1 = torch.ones((1, 256), dtype=torch.float32)
+            raw_ov = torch.empty((1024,), dtype=torch.bfloat16)
+            bad_out_h1 = raw_ov.as_strided((70, 1, 256), (8, 0, 1))
+            assert sm121_ops.try_mla_uv_w8a8_bf16(x_h1, w_uv1, ws_uv1, bad_out_h1) is False
+
+        # R2-3: maybe_quantize_indexer_onload_fp8 mid-conversion exception rollback leaves module clean!
+        class LinearBase(torch.nn.Module):
+            pass
+
+        class UnquantizedLinearMethod:
+            pass
+
+        class BrokenFp8Method:
+            activation_quant_key = "a"
+            weight_quant_key = "w"
+            input_dtype = torch.bfloat16
+            out_dtype = torch.bfloat16
+            fp8_linear = None
+
+            def process_weights_after_loading(self, _layer: torch.nn.Module) -> None:
+                raise RuntimeError("simulated kernel init failure")
+
+        lin_kern_mod = types.ModuleType("vllm.model_executor.kernels.linear")
+        lin_kern_mod.init_fp8_linear_kernel = lambda **_kw: types.SimpleNamespace(backend="humming")
+        sys.modules["vllm.model_executor.kernels.linear"] = lin_kern_mod
+        lin_lay_mod = types.ModuleType("vllm.model_executor.layers.linear")
+        lin_lay_mod.LinearBase = LinearBase
+        lin_lay_mod.UnquantizedLinearMethod = UnquantizedLinearMethod
+        sys.modules["vllm.model_executor.layers.linear"] = lin_lay_mod
+        on_fp8_mod = types.ModuleType("vllm.model_executor.layers.quantization.online.fp8")
+        on_fp8_mod.Fp8PtpcOnlineLinearMethod = BrokenFp8Method
+        sys.modules["vllm.model_executor.layers.quantization.online.fp8"] = on_fp8_mod
+
+        class FlashCompressedIndexer(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.query_projection = LinearBase()
+                self.query_projection.weight = torch.nn.Parameter(
+                    torch.zeros((128, 128), dtype=torch.bfloat16), requires_grad=False
+                )
+                self.query_projection.quant_method = UnquantizedLinearMethod()
+
+        idx_holder = torch.nn.Module()
+        idx_holder.idx = FlashCompressedIndexer()
+        orig_qm = idx_holder.idx.query_projection.quant_method
+        with _patch_attrs(
+            [
+                (torch.Tensor, "is_cuda", property(lambda self: True)),
+                (sm121_ops, "_ENABLE_INDEXER_PROJ_FP8", True),
+                (sm121_ops, "_ENABLE_UNIFIED_PTPC_FP8", True),
+            ]
+        ):
+            failed = False
+            try:
+                sm121_ops.maybe_quantize_indexer_onload_fp8(idx_holder)
+            except RuntimeError:
+                failed = True
+            assert failed
+            assert idx_holder.idx.query_projection.quant_method is orig_qm
+            assert not hasattr(idx_holder.idx.query_projection, "logical_widths")
+            assert not getattr(idx_holder, "_hy41_indexer_fp8_done", False)
+
+    print("[PASS] Test 6: 3-round adversarial bug-hunt regressions (opcheck, #pragma unroll 1, NaN ballot, 512-row scratch cap, H=1 stride, rollback)")
+
+
 def main() -> None:
     test_1_cpp20_host_kernel_harness()
     test_2_w18_3_p1_fused_residual_and_latent_up_w8a8()
     test_3_w18_3_p2_zero_byte_scratch_aliased_sparse_w8a8()
     test_4_w18_3_p3_indexer_onload_fp8_and_slab_compaction()
     test_5_readme_fd74547_wiring_english_and_wave17_merge_tree()
-    print("All 5 Wave 18 Phase 3 verification & 2-pass bug-hunt test groups PASSED.")
+    test_6_three_pass_bug_hunt_regressions()
+    print("All 6 Wave 18 Phase 3 verification & 3-pass bug-hunt test groups PASSED.")
 
 
 if __name__ == "__main__":

@@ -3068,8 +3068,13 @@ def test_wave18_phase3_fp8_alignment_ops(device: torch.device) -> None:
 
         res_ip = res0.clone()
         torch.ops.hy41_sm121.linear_w8a8_ptpc_res_bf16_hy41(
-            xq, xs.view(-1), w_fp8, w_sc, bias_l, res_ip, res_ip
+            xq, xs.view(-1), w_fp8, w_sc, bias_l, None, res_ip
         )
+        out_oop = torch.empty_like(res0)
+        torch.ops.hy41_sm121.linear_w8a8_ptpc_res_bf16_hy41(
+            xq, xs.view(-1), w_fp8, w_sc, bias_l, res0, out_oop
+        )
+        assert torch.equal(res_ip.view(torch.int16), out_oop.view(torch.int16))
         cos_l = torch.nn.functional.cosine_similarity(
             res_ip.flatten().float(), ref.flatten().float(), dim=0
         ).item()
@@ -3078,21 +3083,18 @@ def test_wave18_phase3_fp8_alignment_ops(device: torch.device) -> None:
             f"linear_w8a8_ptpc_res shape=({m_l},{k_l},{n_l}) cos={cos_l} err={max_err_l}"
         )
 
-    # 2. mla_uk_cat_w8a8_bf16_hy41 (with dead-mqa_buf scratch aliasing)
+    # 2. mla_uk_cat_w8a8_bf16_hy41 (with unified dead-mqa_buf scratch_u8 aliasing)
     m_s, h_s = 131, 32
     q_in = (torch.randn((m_s, h_s, 256), device=device) * 0.5).to(torch.bfloat16)
     w_uk = (torch.randn((h_s, 512, 192), device=device) * 12.0).clamp(-448, 448).to(torch.float8_e4m3fn)
     ws_uk = (torch.rand((h_s, 512), device=device) * 0.025 + 0.004).to(torch.float32)
     q_cat_out = torch.empty((m_s, h_s, 576), dtype=torch.bfloat16, device=device)
     mqa_dead = torch.empty((m_s, h_s, 512), dtype=torch.bfloat16, device=device)
-    mqa_u8 = mqa_dead.view(torch.uint8).reshape(-1)
-    uk_fp8_bytes = m_s * h_s * 192
     torch.ops.hy41_sm121.mla_uk_cat_w8a8_bf16_hy41(
         q_in,
         w_uk,
         ws_uk,
-        mqa_u8[:uk_fp8_bytes],
-        mqa_u8[uk_fp8_bytes : uk_fp8_bytes + m_s * h_s * 4].view(torch.float32),
+        mqa_dead.view(torch.uint8).reshape(-1),
         q_cat_out,
     )
     assert torch.equal(q_cat_out[..., 512:], q_in[..., 192:])
@@ -3107,19 +3109,16 @@ def test_wave18_phase3_fp8_alignment_ops(device: torch.device) -> None:
     ).item()
     assert cos_uk > 0.99999, f"mla_uk_cat_w8a8 cos={cos_uk}"
 
-    # 3. mla_uv_w8a8_bf16_hy41 (with dead-q_cat_out scratch aliasing)
+    # 3. mla_uv_w8a8_bf16_hy41 (with unified dead-q_cat_out scratch_u8 aliasing)
     mqa_in = (torch.randn((m_s, h_s, 512), device=device) * 0.5).to(torch.bfloat16)
     w_uv = (torch.randn((h_s, 256, 512), device=device) * 12.0).clamp(-448, 448).to(torch.float8_e4m3fn)
     ws_uv = (torch.rand((h_s, 256), device=device) * 0.025 + 0.004).to(torch.float32)
     uv_out = torch.empty((m_s, h_s, 256), dtype=torch.bfloat16, device=device)
-    qcat_u8 = q_cat_out.view(torch.uint8).reshape(-1)
-    uv_fp8_bytes = m_s * h_s * 512
     torch.ops.hy41_sm121.mla_uv_w8a8_bf16_hy41(
         mqa_in,
         w_uv,
         ws_uv,
-        qcat_u8[:uv_fp8_bytes],
-        qcat_u8[uv_fp8_bytes : uv_fp8_bytes + m_s * h_s * 4].view(torch.float32),
+        q_cat_out.view(torch.uint8).reshape(-1),
         uv_out,
     )
     xm_f = mqa_in.float()

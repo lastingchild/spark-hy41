@@ -1967,30 +1967,31 @@ def _get_mla_dequant_scratch(
     return buf[:numel]
 
 
+_MLA_W8A8_MAX_SCRATCH_ROWS: int = 512
+
+
 def _get_mla_w8a8_scratch(device: torch.device, nbytes: int) -> torch.Tensor:
     dev_idx = -1 if device.index is None else int(device.index)
     aligned = (int(nbytes) + 15) & ~15
     buf = _MLA_W8A8_SCRATCH_CACHE.get(dev_idx)
     if buf is None or buf.numel() < aligned:
-        cap = max(aligned, 512 * 32 * 528)
+        cap = max(aligned, _MLA_W8A8_MAX_SCRATCH_ROWS * 16 * 528)
         buf = torch.empty(cap, dtype=torch.uint8, device=device)
         _MLA_W8A8_SCRATCH_CACHE[dev_idx] = buf
     return buf[:aligned]
 
 
-def _slice_mla_w8a8_scratch(
+def _resolve_mla_w8a8_scratch_u8(
     device: torch.device,
     rows: int,
     heads: int,
     fp8_cols: int,
     scratch_u8: torch.Tensor | None,
-) -> tuple[torch.Tensor, torch.Tensor] | None:
+) -> torch.Tensor | None:
     mh = int(rows) * int(heads)
     fp8_bytes = mh * int(fp8_cols)
     fp8_off = (fp8_bytes + 15) & ~15
-    sc_bytes = mh * 4
-    need_bytes = fp8_off + sc_bytes
-    raw: torch.Tensor
+    need_bytes = fp8_off + mh * 4
     if scratch_u8 is not None:
         u8 = (
             scratch_u8
@@ -1999,19 +2000,17 @@ def _slice_mla_w8a8_scratch(
         )
         if (
             not u8.is_cuda
+            or u8.device != device
             or not u8.is_contiguous()
             or u8.numel() < need_bytes
             or (int(u8.data_ptr()) & 15) != 0
         ):
             return None
-        raw = u8.reshape(-1)
-    else:
-        raw = _get_mla_w8a8_scratch(device, need_bytes)
-        if (int(raw.data_ptr()) & 15) != 0:
-            return None
-    fp8_buf = raw[:fp8_bytes]
-    sc_buf = raw[fp8_off : fp8_off + sc_bytes].view(torch.float32)
-    return fp8_buf, sc_buf
+        return u8.reshape(-1)[:need_bytes]
+    raw = _get_mla_w8a8_scratch(device, need_bytes)
+    if (int(raw.data_ptr()) & 15) != 0:
+        return None
+    return raw
 
 
 def try_mla_uk_cat_w8a8_bf16(
@@ -2021,6 +2020,7 @@ def try_mla_uk_cat_w8a8_bf16(
     *,
     out: torch.Tensor | None = None,
     scratch_u8: torch.Tensor | None = None,
+    min_rows: int | None = None,
 ) -> torch.Tensor | None:
     """Zero-spill SM121 m16n8k32 W8A8 `q_nope @ W_UK^T` + fused `q_pe` concat -> `[M, H, 576]`."""
     if (
@@ -2045,14 +2045,18 @@ def try_mla_uk_cat_w8a8_bf16(
     ):
         return None
     rows, heads, _ = (int(mqa_q.shape[0]), int(mqa_q.shape[1]), int(mqa_q.shape[2]))
-    if rows < _SPARSE_MLA_BMM_W8A8_MIN_M or heads <= 0:
+    eff_min_m = _SPARSE_MLA_BMM_W8A8_MIN_M if min_rows is None else max(1, int(min_rows))
+    if rows < eff_min_m or heads <= 0 or heads > 65535:
         return None
+    dev = mqa_q.device
     if (
         not w_uk_fp8.is_cuda
+        or w_uk_fp8.device != dev
         or w_uk_fp8.dtype != torch.float8_e4m3fn
         or w_uk_fp8.shape != (heads, 512, 192)
         or not w_uk_fp8.is_contiguous()
         or not w_uk_scale.is_cuda
+        or w_uk_scale.device != dev
         or w_uk_scale.dtype != torch.float32
         or w_uk_scale.shape != (heads, 512)
         or not w_uk_scale.is_contiguous()
@@ -2061,6 +2065,7 @@ def try_mla_uk_cat_w8a8_bf16(
     if out is not None:
         if (
             not out.is_cuda
+            or out.device != dev
             or not out.is_contiguous()
             or out.dtype != torch.bfloat16
             or out.shape != (rows, heads, 576)
@@ -2070,13 +2075,15 @@ def try_mla_uk_cat_w8a8_bf16(
         out = mqa_q.new_empty((rows, heads, 576))
     if ((int(mqa_q.data_ptr()) | int(w_uk_fp8.data_ptr()) | int(out.data_ptr())) & 15) != 0:
         return None
-    sc_pair = _slice_mla_w8a8_scratch(mqa_q.device, rows, heads, 192, scratch_u8)
-    if sc_pair is None:
+    step_m = rows if scratch_u8 is not None else min(rows, _MLA_W8A8_MAX_SCRATCH_ROWS)
+    raw_scr = _resolve_mla_w8a8_scratch_u8(dev, step_m, heads, 192, scratch_u8)
+    if raw_scr is None:
         return None
-    q_fp8_buf, q_sc_buf = sc_pair
-    torch.ops.hy41_sm121.mla_uk_cat_w8a8_bf16_hy41(
-        mqa_q, w_uk_fp8, w_uk_scale, q_fp8_buf, q_sc_buf, out
-    )
+    for s in range(0, rows, step_m):
+        e = min(s + step_m, rows)
+        torch.ops.hy41_sm121.mla_uk_cat_w8a8_bf16_hy41(
+            mqa_q[s:e], w_uk_fp8, w_uk_scale, raw_scr, out[s:e]
+        )
     return out
 
 
@@ -2087,6 +2094,7 @@ def try_mla_uv_w8a8_bf16(
     out: torch.Tensor,
     *,
     scratch_u8: torch.Tensor | None = None,
+    min_rows: int | None = None,
 ) -> bool:
     """Zero-spill SM121 m16n8k32 W8A8 `attn_out @ W_UV` -> `[M, H, 256]`."""
     if (
@@ -2111,26 +2119,37 @@ def try_mla_uv_w8a8_bf16(
     ):
         return False
     rows, heads, _ = (int(x.shape[0]), int(x.shape[1]), int(x.shape[2]))
-    if rows < _SPARSE_MLA_BMM_W8A8_MIN_M or heads <= 0:
+    eff_min_m = _SPARSE_MLA_BMM_W8A8_MIN_M if min_rows is None else max(1, int(min_rows))
+    if rows < eff_min_m or heads <= 0 or heads > 65535:
         return False
-    out_3d = out.view(rows, heads, 256) if out.ndim == 2 else out
+    dev = x.device
+    out_3d = out.view(rows, heads, 256) if (out.ndim == 2 and out.is_contiguous()) else out
     if (
         not out_3d.is_cuda
+        or out_3d.device != dev
         or out_3d.dtype != torch.bfloat16
+        or out_3d.ndim != 3
         or out_3d.shape != (rows, heads, 256)
         or out_3d.stride(2) != 1
+        or out_3d.stride(0) < 0
+        or out_3d.stride(1) < 0
         or (heads > 1 and out_3d.stride(1) < 256)
-        or (rows > 1 and out_3d.stride(0) < heads * out_3d.stride(1))
+        or (
+            rows > 1
+            and out_3d.stride(0) < (256 if heads == 1 else heads * out_3d.stride(1))
+        )
         or (out_3d.stride(0) & 7) != 0
         or (out_3d.stride(1) & 7) != 0
     ):
         return False
     if (
         not w_uv_fp8.is_cuda
+        or w_uv_fp8.device != dev
         or w_uv_fp8.dtype != torch.float8_e4m3fn
         or w_uv_fp8.shape != (heads, 256, 512)
         or not w_uv_fp8.is_contiguous()
         or not w_uv_scale.is_cuda
+        or w_uv_scale.device != dev
         or w_uv_scale.dtype != torch.float32
         or w_uv_scale.shape != (heads, 256)
         or not w_uv_scale.is_contiguous()
@@ -2138,13 +2157,15 @@ def try_mla_uv_w8a8_bf16(
         return False
     if ((int(x.data_ptr()) | int(w_uv_fp8.data_ptr()) | int(out_3d.data_ptr())) & 15) != 0:
         return False
-    sc_pair = _slice_mla_w8a8_scratch(x.device, rows, heads, 512, scratch_u8)
-    if sc_pair is None:
+    step_m = rows if scratch_u8 is not None else min(rows, _MLA_W8A8_MAX_SCRATCH_ROWS)
+    raw_scr = _resolve_mla_w8a8_scratch_u8(dev, step_m, heads, 512, scratch_u8)
+    if raw_scr is None:
         return False
-    x_fp8_buf, x_sc_buf = sc_pair
-    torch.ops.hy41_sm121.mla_uv_w8a8_bf16_hy41(
-        x, w_uv_fp8, w_uv_scale, x_fp8_buf, x_sc_buf, out_3d
-    )
+    for s in range(0, rows, step_m):
+        e = min(s + step_m, rows)
+        torch.ops.hy41_sm121.mla_uv_w8a8_bf16_hy41(
+            x[s:e], w_uv_fp8, w_uv_scale, raw_scr, out_3d[s:e]
+        )
     return True
 
 
@@ -2740,15 +2761,6 @@ def maybe_quantize_indexer_onload_fp8(
                 seen_mods.add(id(mod))
                 before_bytes = int(w.numel()) * int(w.element_size())
                 method = Fp8PtpcOnlineLinearMethod()
-                mod.logical_widths = list(
-                    getattr(mod, "output_sizes", None) or [int(w.shape[0])]
-                )
-                mod.input_size_per_partition = int(w.shape[1])
-                mod.output_size_per_partition = int(w.shape[0])
-                mod.orig_dtype = w.dtype
-                mod.weight_block_size = None
-                if not hasattr(mod, "quant_config"):
-                    mod.quant_config = None
                 method.fp8_linear = init_fp8_linear_kernel(
                     activation_quant_key=method.activation_quant_key,
                     weight_quant_key=method.weight_quant_key,
@@ -2757,8 +2769,39 @@ def maybe_quantize_indexer_onload_fp8(
                     out_dtype=method.out_dtype,
                     module_name=method.__class__.__name__,
                 )
-                mod.quant_method = method
-                method.process_weights_after_loading(mod)
+                sentinel_attr = object()
+                prev_attrs = {
+                    aname: getattr(mod, aname, sentinel_attr)
+                    for aname in (
+                        "logical_widths",
+                        "input_size_per_partition",
+                        "output_size_per_partition",
+                        "orig_dtype",
+                        "weight_block_size",
+                        "quant_config",
+                        "quant_method",
+                    )
+                }
+                try:
+                    mod.logical_widths = list(
+                        getattr(mod, "output_sizes", None) or [int(w.shape[0])]
+                    )
+                    mod.input_size_per_partition = int(w.shape[1])
+                    mod.output_size_per_partition = int(w.shape[0])
+                    mod.orig_dtype = w.dtype
+                    mod.weight_block_size = None
+                    if not hasattr(mod, "quant_config"):
+                        mod.quant_config = None
+                    mod.quant_method = method
+                    method.process_weights_after_loading(mod)
+                except Exception:
+                    for aname, aval in prev_attrs.items():
+                        if aval is sentinel_attr:
+                            if hasattr(mod, aname):
+                                delattr(mod, aname)
+                        else:
+                            setattr(mod, aname, aval)
+                    raise
                 after_bytes = int(mod.weight.numel()) * int(mod.weight.element_size())
                 saved_bytes += max(0, before_bytes - after_bytes)
                 converted += 1
@@ -3427,10 +3470,16 @@ def _run_rowwise_w8a8_gemm_bf16(
     if residual is not None:
         if rows == 0:
             return residual
-        res_2d = residual.view(rows, n_dim)
+        res_2d: torch.Tensor | None = None
+        if residual.ndim == 2 and residual.shape == (rows, n_dim):
+            res_2d = residual
+        elif residual.is_contiguous() and residual.numel() == rows * n_dim:
+            res_2d = residual.view(rows, n_dim)
         w_row = w_col.t()
+        dev = xq.device
         if (
-            _ENABLE_W8A8_FUSED_RESIDUAL
+            res_2d is not None
+            and _ENABLE_W8A8_FUSED_RESIDUAL
             and k_dim >= 64
             and (k_dim & 63) == 0
             and n_dim >= 16
@@ -3438,28 +3487,34 @@ def _run_rowwise_w8a8_gemm_bf16(
             and xq.is_cuda
             and xq.dtype == torch.float8_e4m3fn
             and int(xq.stride(1)) == 1
+            and int(xq.stride(0)) >= 0
             and (rows == 1 or int(xq.stride(0)) >= k_dim)
             and (int(xq.stride(0)) & 15) == 0
             and (int(xq.data_ptr()) & 15) == 0
             and xs.is_cuda
+            and xs.device == dev
             and xs.dtype == torch.float32
             and xs.is_contiguous()
             and int(xs.numel()) == rows
             and (int(xs.data_ptr()) & 3) == 0
             and w_row.is_cuda
+            and w_row.device == dev
             and w_row.dtype == torch.float8_e4m3fn
             and int(w_row.stride(1)) == 1
             and int(w_row.stride(0)) >= k_dim
             and (int(w_row.stride(0)) & 15) == 0
             and (int(w_row.data_ptr()) & 15) == 0
             and ws_row.is_cuda
+            and ws_row.device == dev
             and ws_row.dtype == torch.float32
             and ws_row.is_contiguous()
             and int(ws_row.numel()) == n_dim
             and (int(ws_row.data_ptr()) & 3) == 0
             and res_2d.is_cuda
+            and res_2d.device == dev
             and res_2d.dtype == torch.bfloat16
             and int(res_2d.stride(1)) == 1
+            and int(res_2d.stride(0)) >= 0
             and (rows == 1 or int(res_2d.stride(0)) >= n_dim)
             and (int(res_2d.stride(0)) & 7) == 0
             and (int(res_2d.data_ptr()) & 15) == 0
@@ -3467,6 +3522,7 @@ def _run_rowwise_w8a8_gemm_bf16(
                 bias is None
                 or (
                     bias.is_cuda
+                    and bias.device == dev
                     and bias.dtype == torch.bfloat16
                     and bias.is_contiguous()
                     and int(bias.numel()) == n_dim
@@ -3490,7 +3546,7 @@ def _run_rowwise_w8a8_gemm_bf16(
                     w_row,
                     ws_1d,
                     bias,
-                    res_2d[s:e],
+                    None,
                     res_2d[s:e],
                 )
             return residual
@@ -3505,16 +3561,30 @@ def _run_rowwise_w8a8_gemm_bf16(
         w_pack_nk.copy_(w_col.t())
         w_col = w_pack_nk.t()
     if residual is not None:
-        res_2d = residual.view(rows, n_dim)
         chunk_rows = min(rows, mc)
         scratch = _get_w8a8_res_scratch(xq.device, chunk_rows * n_dim)
-        for s in range(0, rows, mc):
-            e = min(s + mc, rows)
-            tmp = scratch[: (e - s) * n_dim].view(e - s, n_dim)
-            torch.ops._C.cutlass_scaled_mm(
-                tmp, xq[s:e], w_col, xs[s:e], ws_row, bias
-            )
-            res_2d[s:e].add_(tmp)
+        if residual.ndim == 2 and residual.shape == (rows, n_dim):
+            res_fb_2d: torch.Tensor | None = residual
+        elif residual.is_contiguous() and residual.numel() == rows * n_dim:
+            res_fb_2d = residual.view(rows, n_dim)
+        else:
+            res_fb_2d = None
+        if res_fb_2d is not None:
+            for s in range(0, rows, mc):
+                e = min(s + mc, rows)
+                tmp = scratch[: (e - s) * n_dim].view(e - s, n_dim)
+                torch.ops._C.cutlass_scaled_mm(
+                    tmp, xq[s:e], w_col, xs[s:e], ws_row, bias
+                )
+                res_fb_2d[s:e].add_(tmp)
+        else:
+            full_tmp = torch.empty((rows, n_dim), dtype=torch.bfloat16, device=xq.device)
+            for s in range(0, rows, mc):
+                e = min(s + mc, rows)
+                torch.ops._C.cutlass_scaled_mm(
+                    full_tmp[s:e], xq[s:e], w_col, xs[s:e], ws_row, bias
+                )
+            residual.add_(full_tmp.view_as(residual))
         return residual
     out = torch.empty((rows, n_dim), dtype=torch.bfloat16, device=xq.device)
     if mc > 0 and rows > mc:
@@ -6277,10 +6347,10 @@ def run_swa_sp_full_heads_bf16(
             attn_2d[:, 8192:], gate_64h[:, 8192:], oq1, os1
         )
         del attn_out_64h, qg_out
-        _run_rowwise_w8a8_gemm_bf16(oq1, os1, w1_col, ws1_row, residual=out_half)
+        _run_rowwise_w8a8_gemm_bf16(
+            oq1, os1, w1_col, ws1_row, bias=o_bias, residual=out_half
+        )
         del oq1, os1
-        if o_bias is not None:
-            out_half.add_(o_bias)
 
     post_norm = getattr(attn_layer, "post_proj_norm", None)
     if post_norm is not None:
@@ -7204,7 +7274,7 @@ def run_sparse_sp_full_heads_bf16(
         use_sparse_bmm_w8a8 = (
             _ENABLE_MLA_BMM_FP8
             and _ENABLE_SPARSE_MLA_BMM_W8A8
-            and my_valid_rows >= _SPARSE_MLA_BMM_W8A8_MIN_M
+            and m_half >= _SPARSE_MLA_BMM_W8A8_MIN_M
             and _has_live_sm121_op("mla_uk_cat_w8a8_bf16_hy41")
             and _has_live_sm121_op("mla_uv_w8a8_bf16_hy41")
         )
@@ -7238,7 +7308,7 @@ def run_sparse_sp_full_heads_bf16(
                 q_cat_w = q_cat_buf[:w_rows]
                 mqa_w = mqa_buf[:w_rows]
                 q_cat_res: torch.Tensor | None = None
-                if use_sparse_bmm_w8a8 and w_rows >= _SPARSE_MLA_BMM_W8A8_MIN_M:
+                if use_sparse_bmm_w8a8:
                     # W18.3-P2: 0 B extra UMA scratch by aliasing dead `mqa_w` (1,024 B >= 196 B per (m, h))
                     q_cat_res = try_mla_uk_cat_w8a8_bf16(
                         q_32h[ws_cur:we_cur],
@@ -7246,6 +7316,7 @@ def run_sparse_sp_full_heads_bf16(
                         mla_attn._hy41_sp_w_uk_scale,
                         out=q_cat_w,
                         scratch_u8=mqa_w.view(torch.uint8),
+                        min_rows=1,
                     )
                 if q_cat_res is None:
                     q_cat_res = try_mla_uk_cat_w8a16_bf16(
@@ -7281,7 +7352,7 @@ def run_sparse_sp_full_heads_bf16(
                         sm_scale,
                     )
                 ok_uv = False
-                if use_sparse_bmm_w8a8 and w_rows >= _SPARSE_MLA_BMM_W8A8_MIN_M:
+                if use_sparse_bmm_w8a8:
                     # W18.3-P2: 0 B extra UMA scratch by aliasing dead `q_cat_w` (1,152 B >= 516 B per (m, h))
                     ok_uv = try_mla_uv_w8a8_bf16(
                         mqa_w,
@@ -7289,6 +7360,7 @@ def run_sparse_sp_full_heads_bf16(
                         mla_attn._hy41_sp_w_uv_scale,
                         attn_out_32h[ws_cur:we_cur],
                         scratch_u8=q_cat_w.view(torch.uint8),
+                        min_rows=1,
                     )
                 if not ok_uv:
                     ok_uv = try_mla_uv_w8a16_bf16(
@@ -8194,6 +8266,27 @@ def run_moe_sp_local_latent_bf16(
                 and _ENABLE_W8A8_FUSED_RESIDUAL
                 and m_half >= _PREFILL_W8A8_MIN_M
                 and not torch.cuda.is_current_stream_capturing()
+                and isinstance(up_w_col, torch.Tensor)
+                and isinstance(up_ws_row, torch.Tensor)
+                and up_w_col.is_cuda
+                and up_w_col.dtype == torch.float8_e4m3fn
+                and up_w_col.ndim == 2
+                and int(up_w_col.shape[0]) == int(routed_lat_even.shape[1])
+                and int(up_w_col.shape[1]) == int(shared_half.shape[1])
+                and int(up_w_col.shape[0]) >= 64
+                and (int(up_w_col.shape[0]) & 63) == 0
+                and int(up_w_col.shape[1]) >= 16
+                and (int(up_w_col.shape[1]) & 15) == 0
+                and int(up_w_col.stride(0)) == 1
+                and int(up_w_col.stride(1)) >= int(up_w_col.shape[0])
+                and (int(up_w_col.stride(1)) & 15) == 0
+                and (int(up_w_col.data_ptr()) & 15) == 0
+                and up_ws_row.is_cuda
+                and up_ws_row.dtype == torch.float32
+                and up_ws_row.shape == (1, int(up_w_col.shape[1]))
+                and up_ws_row.is_contiguous()
+                and (int(shared_half.data_ptr()) & 15) == 0
+                and getattr(up_proj, "bias", None) is None
                 and _has_live_sm121_op("per_token_fp8_quant_bf16")
                 and _has_live_sm121_op("linear_w8a8_ptpc_res_bf16_hy41")
             )

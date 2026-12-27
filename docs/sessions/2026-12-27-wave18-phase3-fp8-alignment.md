@@ -27,4 +27,18 @@ Every Phase 2 (`0-ULP`) and Phase 3 (`INT4 + fp8 option ON` `W8A8`) optimization
 - `SPARK_HY41_INDEXER_PROJ_FP8=1` (set `0` to keep `FlashCompressedIndexer` `query_projection` & `token_key_projection` in `BF16`).
 - `SPARK_HY41_MOE_W2_BUF_FP8=0` (opt-in `1` activates Phase 2 Track-B `32`-col block-scaled `FP8` `W2 -> gather_sum16` buffer, `-46.88%` / `-255.3 GB` DRAM @ `128K`).
 
+## 4. 3-Round Adversarial Bug-Hunt Fixes (`Test 6`)
+
+- **Round 1 (`csrc/hy41_sm121_ops.cu` — Dispatcher, Register Spills & IEEE-754 `NaN` Semantics)**:
+  - **`R1-1` (`TORCH_LIBRARY` `opcheck` Alias Schema)**: Changed `linear_w8a8_ptpc_res_bf16_hy41` `residual` to `Tensor? residual` (`None` when `out(a!)` is updated in-place) and unified `mla_uk_cat_w8a8_bf16_hy41` / `mla_uv_w8a8_bf16_hy41` scratches into a single 16B-aligned `Tensor(a!) scratch_u8` (`0` `StorageImpl` alias violations, `0` PyTorch `alias::a` warnings).
+  - **`R1-2` (`#pragma unroll 1` Zero-Spill Parity)**: Standardized `mla_uk_w8a8_bm64_bn128_hy41_kernel` `ko` loop to `#pragma unroll 1` matching `linear_w8a8_ptpc_res` and `mla_uv_w8a8` under `__launch_bounds__(256, 2)` (`STACK = 0, LOCAL = 0`).
+  - **`R1-3` (`fmaxf(NaN, 0.0f) == 0.0f` Suppression Fix)**: Added `all_finite8_f32_hy41` + `__all_sync(0xffffffffu, lane_finite)` / `smWarpFinite` across `mla_q_nope_fp8_cat_pe_hy41_kernel` and `mla_uv_act_fp8_quant_k512_hy41_kernel` so any `NaN`/`Inf` in a row sets `scale = 1.0f` instead of saturating finite neighbors by `1e12`.
+- **Round 2 (`sm121_ops.py` — UMA Scratch Footprint, `O1`/`O2` Precision Invariance & Rollback)**:
+  - **`R2-1` (`<= 512`-Row L2 Windowing on Non-Aliased `scratch_u8=None`)**: Windowed non-SP / `DFly2.1` `16,896`-token calls in `512`-row chunks, capping `_MLA_W8A8_SCRATCH_CACHE` at `<= 4.13 MiB/rank` (`16h`) / `<= 8.25 MiB/rank` (`32h`) instead of leaking `133.0 ~ 266.1 MiB/rank` permanently.
+  - **`R2-2` (`O1`/`O2` Subrange `0-ULP` Uniform `W8A8` & Rank Consensus)**: Gated `use_sparse_bmm_w8a8` symmetrically on `m_half >= _SPARSE_MLA_BMM_W8A8_MIN_M` and routed all `w_rows >= 1` subwindows of that prefill pass through `W8A8` (`min_rows=1`), preventing `<65`-row `O1`/`O2` remainder slices from mixing `W8A16` inside a `W8A8` prompt.
+  - **`R2-3` (Exception Rollback & Predicate Parity)**: Added attribute rollback on exception in `maybe_quantize_indexer_onload_fp8`, exact 1-to-1 `can_latent_up_w8a8` shape/alignment checks, fused `o_bias` in SWA split-`o_proj`, and safe 3D non-contiguous `residual` fallback handling.
+- **Round 3 (Boundary, Singleton-Head Stride, Same-Device & Byte-Range Disjointness)**:
+  - **`R3-1` (`H == 1, M > 1` Overlapping-Row Race & Non-Negative Stride Guards)**: Enforced unconditional non-negative strides (`stride >= 0` even at `M == 1` / `H == 1`) and `out.stride(0) >= max(256, H * out.stride(1))` in both C++ and Python for `mla_uv_w8a8_bf16_hy41`.
+  - **`R3-2` (Same-Device `TORCH_CHECK` & Full Input-vs-Output Byte-Interval Disjointness)**: Verified all tensors reside on the same CUDA device and all writable ranges (`out`, `scratch_u8`) are strictly disjoint from read-only activations, weights, scales, and bias using overflow-free `size_t` arithmetic.
+
 All 15 pre-silicon audit fixes from `origin/wave18.2` (`fd74547`) are preserved verbatim, zero `wave17.2` speculative-decoding files were touched, and `git merge-tree --write-tree HEAD origin/wave17` exits `0`.
