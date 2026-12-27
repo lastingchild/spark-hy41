@@ -2372,6 +2372,174 @@ def test_wave13_direct_humming_prefill_moe_w4a8_w4a4(device: torch.device) -> No
     )
 
 
+
+
+def test_wave15_prefill_overhaul_ops(device: torch.device) -> None:
+    import ctypes
+    import struct
+
+    torch.manual_seed(1515)
+
+    # 1. Split OneShot AllGather (roce_split_ag_begin_bf16 + roce_split_ag_finish_bf16) loopback
+    cudart = ctypes.CDLL("libcudart.so")
+    cudart.cudaHostGetDevicePointer.argtypes = [
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.c_void_p,
+        ctypes.c_uint,
+    ]
+    cudart.cudaHostGetDevicePointer.restype = ctypes.c_int
+
+    half_rows, cols = 24, 1600
+    half_bytes = half_rows * cols * 2
+    slot_bytes = ((half_bytes + 4095) // 4096) * 4096
+    slots, world_size, flag_stride, hca_count, neighbor_lanes, single_lane_max = 2, 2, 64, 2, 2, 2048
+    recv_off = 0
+    send_off = world_size * slots * slot_bytes
+    flag_off = send_off + slots * slot_bytes
+    ctrl_off = flag_off + world_size * slots * hca_count * flag_stride
+    region = torch.zeros((ctrl_off + 256,), dtype=torch.uint8, pin_memory=True)
+    dev_ptr = ctypes.c_void_p()
+    rc = cudart.cudaHostGetDevicePointer(
+        ctypes.byref(dev_ptr), ctypes.c_void_p(region.data_ptr()), 0
+    )
+    assert rc == 0 and dev_ptr.value
+    region_base = int(dev_ptr.value)
+    region[ctrl_off + 28 : ctrl_off + 32].copy_(
+        torch.frombuffer(bytearray(struct.pack("<I", 5_000_000)), dtype=torch.uint8)
+    )
+
+    r0_shard = torch.randn((half_rows, cols), dtype=torch.bfloat16, device=device)
+    r1_shard = torch.randn((half_rows, cols), dtype=torch.bfloat16, device=device)
+    expected_ag = torch.cat([r0_shard, r1_shard], dim=0)
+
+    for rank in (0, 1):
+        peer = 1 - rank
+        counters = torch.zeros((32,), dtype=torch.int32, device=device)
+        region[ctrl_off : ctrl_off + 28].zero_()
+        for seq in (1, 2):
+            slot = seq & 1
+            my_ag = (r0_shard if rank == 0 else r1_shard) * float(seq)
+            peer_ag = (r1_shard if rank == 0 else r0_shard) * float(seq)
+            exp_seq = expected_ag * float(seq)
+            p_recv = recv_off + (peer * slots + slot) * slot_bytes
+            region[p_recv : p_recv + half_bytes].copy_(peer_ag.cpu().view(torch.uint8).view(-1))
+            for hca in range(hca_count):
+                fp = flag_off + ((peer * slots + slot) * hca_count + hca) * flag_stride
+                region[fp : fp + 4].copy_(
+                    torch.frombuffer(bytearray(struct.pack("<I", seq)), dtype=torch.uint8)
+                )
+            ag_out = torch.empty((2 * half_rows, cols), dtype=torch.bfloat16, device=device)
+            torch.ops.hy41_sm121.roce_split_ag_begin_bf16(
+                my_ag, ag_out, counters, region_base, send_off, ctrl_off,
+                slot_bytes, 1, 15, 4, rank, single_lane_max,
+            )
+            # Exercise intervening same-stream compute between begin and finish
+            _ = torch.matmul(my_ag[:8, :64], my_ag[:8, :64].t())
+            torch.ops.hy41_sm121.roce_split_ag_finish_bf16(
+                ag_out, counters, region_base, recv_off, flag_off, ctrl_off,
+                slot_bytes, 8, 15, 16, 4, world_size, rank, slots, flag_stride,
+                hca_count, neighbor_lanes, False, single_lane_max,
+            )
+            torch.cuda.synchronize()
+            assert torch.equal(ag_out, exp_seq), f"roce_split_ag_begin/finish mismatch rank={rank} seq={seq}"
+            p_send = send_off + slot * slot_bytes
+            staged = region[p_send : p_send + half_bytes].view(torch.bfloat16).view(half_rows, cols)
+            assert torch.equal(staged, my_ag.cpu()), f"send_slot mismatch rank={rank} seq={seq}"
+            ctrl_seq = struct.unpack("<I", bytes(region[ctrl_off : ctrl_off + 4].tolist()))[0]
+            assert ctrl_seq == seq, f"doorbell ctrl[0]={ctrl_seq} != {seq}"
+            assert int(counters[0].item()) == seq, f"epoch counters[0]={int(counters[0].item())} != {seq}"
+
+    # 2. NaN-poisoned build_moe_window_tiles_hy41 tail-pad clear verification (boundary counts + invalid eid)
+    for bm in (16, 32, 64, 128):
+        boundary_counts = [
+            (0, 1),
+            (1, bm - 1),
+            (2, bm),
+            (3, bm + 1),
+            (4, 2 * bm - 1),
+            (5, 2 * bm),
+            (511, bm + 7),
+        ]
+        flat_ids: list[int] = []
+        for eid, cnt in boundary_counts:
+            flat_ids.extend([eid] * cnt)
+        flat_ids.extend([-1, 512, -7])  # invalid experts must be skipped cleanly
+        pad_tail = (16 - (len(flat_ids) % 16)) % 16
+        flat_ids.extend([7] * pad_tail)
+        rows = len(flat_ids) // 16
+        topk_ids = torch.tensor(flat_ids, dtype=torch.int32, device=device).view(rows, 16)
+        topk_w = torch.rand((rows, 16), dtype=torch.float32, device=device) + 0.1
+        max_tiles = (rows * 16 + bm - 1) // bm + 512
+        max_padded = max_tiles * bm
+        counts = torch.empty((512,), dtype=torch.int32, device=device)
+        pstarts = torch.empty((512,), dtype=torch.int32, device=device)
+        pslots = torch.empty((rows * 16,), dtype=torch.int32, device=device)
+        stok = torch.full((max_padded,), 0x7F7F7F7F, dtype=torch.int32, device=device)
+        sw = torch.full((max_padded,), float("nan"), dtype=torch.float32, device=device)
+        texp = torch.empty((max_tiles,), dtype=torch.int32, device=device)
+        tmoff = torch.empty((max_tiles,), dtype=torch.int32, device=device)
+        meta = torch.zeros((4,), dtype=torch.int32, device=device)
+        torch.ops.hy41_sm121.build_moe_window_tiles_hy41(
+            topk_ids, topk_w, counts, pstarts, pslots, stok, sw, texp, tmoff, meta, bm
+        )
+        total_padded = int(meta[0].item())
+        assert not torch.isnan(sw[:total_padded]).any(), f"NaN leaked in sorted_w (bm={bm})"
+        assert int((stok[:total_padded] == 0x7F7F7F7F).sum().item()) == 0, f"Poisoned stok survived (bm={bm})"
+        counts_cpu = counts.cpu()
+        pstarts_cpu = pstarts.cpu()
+        stok_cpu = stok[:total_padded].cpu()
+        sw_cpu = sw[:total_padded].cpu()
+        for eid, exp_cnt in boundary_counts:
+            c = int(counts_cpu[eid].item())
+            assert c == exp_cnt, f"count[{eid}]={c} != {exp_cnt} (bm={bm})"
+            p0 = int(pstarts_cpu[eid].item())
+            pad_rem = ((0 - c) & 0xFFFFFFFF) & (bm - 1)
+            assert (stok_cpu[p0 : p0 + c] >= 0).all(), f"valid slot negative for eid={eid} (bm={bm})"
+            if pad_rem > 0:
+                assert (stok_cpu[p0 + c : p0 + c + pad_rem] == -1).all(), f"pad tok != -1 (bm={bm})"
+                assert (sw_cpu[p0 + c : p0 + c + pad_rem] == 0.0).all(), f"pad w != 0.0 (bm={bm})"
+
+    # 3. 2-half cp.async sink_mla_extend_bf16 with single-chunk and multi-chunk (num_active >= 4) transitions
+    num_pages = 4
+    kv_flat = torch.zeros((num_pages, 64 * 656), dtype=torch.uint8, device=device)
+    k_fp8 = (torch.randn((num_pages * 64, 512), device=device) * 0.5).clamp(-448, 448).to(torch.float8_e4m3fn)
+    k_sc = torch.full((num_pages * 64, 4), 0.5, dtype=torch.float32, device=device)
+    k_rope = (torch.randn((num_pages * 64, 64), device=device) * 0.5).to(torch.bfloat16)
+    kv_rows = kv_flat.view(num_pages * 64, 656)
+    kv_rows[:, 0:512] = k_fp8.view(torch.uint8)
+    kv_rows[:, 512:528] = k_sc.view(torch.uint8)
+    kv_rows[:, 528:656] = k_rope.view(torch.uint8)
+    k_nope_deq = (k_fp8.float().view(-1, 4, 128) * k_sc.unsqueeze(-1)).to(torch.bfloat16).view(-1, 512)
+    k_full = torch.cat([k_nope_deq, k_rope], dim=-1).float()
+
+    sm_scale = 256**-0.5
+    for heads, cap in ((32, 160), (16, 160)):
+        q = (torch.randn((5, heads, 576), device=device) * 0.4).to(torch.bfloat16)
+        sinks = torch.randn((heads,), dtype=torch.float32, device=device)
+        indices = torch.full((5, cap), -1, dtype=torch.int32, device=device)
+        indices[0, 0:7] = torch.arange(7, dtype=torch.int32, device=device)          # single chunk, lo16-only
+        indices[1, 16:25] = torch.arange(10, 19, dtype=torch.int32, device=device)   # single chunk, hi16-only
+        indices[2, 19:21] = torch.tensor([3, 17], dtype=torch.int32, device=device)  # single upper 8-key subtile
+        # Row 3: 4 active chunks (both -> hi16-only -> lo16-only -> upper 8-key), exercising has_next 2-half ring
+        indices[3, 0:32] = torch.arange(0, 32, dtype=torch.int32, device=device)
+        indices[3, 32 + 16 : 32 + 24] = torch.arange(40, 48, dtype=torch.int32, device=device)
+        indices[3, 64 + 0 : 64 + 9] = torch.arange(60, 69, dtype=torch.int32, device=device)
+        indices[3, 128 + 24 : 128 + 27] = torch.tensor([100, 111, 122], dtype=torch.int32, device=device)
+        # Row 4: 2 active chunks (hi16-only -> lo16-only) testing stale-smK_nope overwrite isolation
+        indices[4, 20:28] = torch.arange(130, 138, dtype=torch.int32, device=device)
+        indices[4, 96:104] = torch.arange(150, 158, dtype=torch.int32, device=device)
+        out = torch.empty((5, heads, 512), dtype=torch.bfloat16, device=device)
+        torch.ops.hy41_sm121.sink_mla_extend_bf16(q, kv_flat, indices, sinks, out, sm_scale)
+        assert not torch.isnan(out).any(), f"NaN in sink_mla_extend_bf16 ({heads}h)!"
+        for r in range(5):
+            idx_v = indices[r, indices[r] >= 0].long()
+            scores = torch.matmul(q[r].float(), k_full[idx_v].t()) * sm_scale
+            probs = torch.softmax(torch.cat([scores, sinks.unsqueeze(-1)], dim=-1), dim=-1)[:, :-1]
+            ref_r = torch.matmul(probs, k_nope_deq[idx_v].float()).to(torch.bfloat16)
+            assert (out[r].float() - ref_r.float()).abs().max().item() < 3e-2, f"row={r} heads={heads}"
+    print("[PASS] Wave 15 Split-OneShot AG, NaN-safe MoE tail-pad clear, and multi-chunk 2-half cp.async MLA extend")
+
+
 def main() -> None:
     so_arg = sys.argv[1] if len(sys.argv) > 1 else None
     _load_ops(so_arg)
@@ -2400,7 +2568,8 @@ def main() -> None:
     test_wave12_decode_final_tune_ops(dev)
     test_wave13_unified_tp_local_sparse_top8_ops(dev)
     test_wave13_direct_humming_prefill_moe_w4a8_w4a4(dev)
-    print("All 27 SM121 CUDA kernel numerical parity tests PASSED.")
+    test_wave15_prefill_overhaul_ops(dev)
+    print("All 28 SM121 CUDA kernel numerical parity tests PASSED.")
 
 
 if __name__ == "__main__":

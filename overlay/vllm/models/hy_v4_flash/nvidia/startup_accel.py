@@ -351,9 +351,13 @@ _AV_KEY_ENV_VARS: tuple[str, ...] = (
     "SPARK_HY41_SWA_SP_FULL_HEADS",
     "SPARK_HY41_SPARSE_SP_FULL_HEADS",
     "SPARK_HY41_SPARSE_SP_QUARTER_MIN_M",
+    "SPARK_HY41_SPARSE_SP_IDX_SWAP_MIN_SEQ",
+    "SPARK_HY41_SPARSE_SP_EXTEND_BALANCE",
+    "SPARK_HY41_SPARSE_SP_EXTEND_MAX_SWAP_ROWS",
     "SPARK_HY41_MOE_SP_LOCAL_LATENT",
     "SPARK_HY41_MOE_SP_FULL_SHARED",
     "SPARK_HY41_ASYNC_DIRECT_MESH_RS",
+    "SPARK_HY41_ASYNC_SP_ALLGATHER",
     "SPARK_HY41_ENGRAM_SP_ALL2ALL",
     "SPARK_HY41_SP_FINAL_TAIL_GATHER",
     "SPARK_HY41_PREFILL_PACKED_FP4_MOE",
@@ -507,7 +511,7 @@ def _save_av_curve_json(
 
 
 def maybe_warmup_prefill_kernels_hy41(model_runner: Any) -> bool:
-    """Post-KV prefill kernel warmup (`M=2,560`, `context_len=2,560`) before `capture_model()`.
+    """Post-KV prefill kernel warmup (`M=2,560`, `context_len=4,096`) before `capture_model()`.
 
     Eliminates 1.3 s - 6.5 s cold first-request TTFT spikes by pre-warming `sub=1024`
     Cutlass FP8 W8A8 GEMMs, 30L SWA 64h SP, 12L Sparse 32h SP (both `seq<=2048` MHA and
@@ -563,6 +567,10 @@ def maybe_warmup_prefill_kernels_hy41(model_runner: Any) -> bool:
 
     t_w0 = time.perf_counter()
     warm_toks = min(target_toks, max_toks)
+    if max_model_len > 0:
+        warm_toks = min(warm_toks, max_model_len)
+    if warm_toks <= 0:
+        return False
     # 1) Short-sequence SP prefill (seq <= 2048 -> 32h/64h swa_sink_mha_prefill_bf16_offset)
     if warm_toks >= 512:
         model_runner._dummy_run(
@@ -571,10 +579,10 @@ def maybe_warmup_prefill_kernels_hy41(model_runner: Any) -> bool:
             skip_eplb=True,
             **extra_kw,
         )
-    # 2) Long-sequence SP prefill (num_tokens=2560 > 2*1024 subchunk, context_len=2560 > 2048
+    # 2) Long-sequence SP prefill (num_tokens=2560 > 2*1024 subchunk, context_len=4096 -> seq=6656 >= 6144
     #    -> exercises sub=1024 Cutlass W8A8, Quarter-Split IndexPool DeepGEMM/Triton, 32h extend,
-    #    and Direct-Humming W4A4/W4A8 MoE)
-    target_ctx = _env_int("SPARK_HY41_PREFILL_WARMUP_CTX", 2560)
+    #    async SP AllGather, and 1D tile-major Direct-Humming W4A4/W4A8 MoE)
+    target_ctx = _env_int("SPARK_HY41_PREFILL_WARMUP_CTX", 4096)
     eff_ctx = 0
     warm_toks_long = (warm_toks & ~1) if warm_toks >= 514 else warm_toks
     if target_ctx > 0 and max_model_len > 576:

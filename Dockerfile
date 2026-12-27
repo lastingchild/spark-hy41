@@ -365,6 +365,8 @@ for op_name in (
     "pack_moe_sp_latent_route_hy41",
     "unpack_moe_sp_latent_route_hy41",
     "roce_split_allgather_bf16",
+    "roce_split_ag_begin_bf16",
+    "roce_split_ag_finish_bf16",
     "roce_split_reducescatter_rmsnorm_bf16",
     "roce_split_rs_begin_bf16",
     "roce_split_rs_finish_plain_bf16",

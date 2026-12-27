@@ -401,9 +401,9 @@ def test_bottleneck3_moe_sfa_preload_and_smem_budget() -> None:
     w4a8_body = m_w4a8.group(0)
     assert "smSFA_all[64][K_OUTER]" in w4a8_body
     assert "smSFA[" not in w4a8_body, "Residual synchronous smSFA[stg] found in W4A8!"
-    assert "const int bt = static_cast<int>(blockIdx.x);" in w4a4_body
-    assert "const int bt = static_cast<int>(blockIdx.x);" in w4a8_body
-    assert "dim3(static_cast<unsigned int>(max_tiles), 12u)" in cu_text
+    assert "const int bt = static_cast<int>(linear_bid / 12u);" in w4a4_body
+    assert "const int bt = static_cast<int>(linear_bid / 12u);" in w4a8_body
+    assert "const dim3 moe_grid(static_cast<unsigned int>(max_tiles) * 12u);" in cu_text
 
     # Verify SM121 2-CTA/SM static shared memory budget (<= 99 KiB / 2 = 50,688 B per CTA)
     sm121_2cta_limit = (99 * 1024) // 2

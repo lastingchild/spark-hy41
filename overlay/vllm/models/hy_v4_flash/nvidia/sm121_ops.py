@@ -150,10 +150,22 @@ _ENABLE_SPARSE_SP_FULL_HEADS: bool = _parse_flag(
 _SPARSE_SP_QUARTER_MIN_M: int = max(
     256, _parse_int("SPARK_HY41_SPARSE_SP_QUARTER_MIN_M", 512)
 )
+_SPARSE_SP_IDX_SWAP_MIN_SEQ: int = max(
+    2049, _parse_int("SPARK_HY41_SPARSE_SP_IDX_SWAP_MIN_SEQ", 6144)
+)
+_ENABLE_SPARSE_SP_EXTEND_BALANCE: bool = _parse_flag(
+    "SPARK_HY41_SPARSE_SP_EXTEND_BALANCE", "1"
+)
+_SPARSE_SP_EXTEND_MAX_SWAP_ROWS: int = max(
+    0, (_parse_int("SPARK_HY41_SPARSE_SP_EXTEND_MAX_SWAP_ROWS", 608) // 8) * 8
+)
 _ENABLE_MOE_SP_LOCAL_LATENT: bool = _parse_flag("SPARK_HY41_MOE_SP_LOCAL_LATENT", "0")
 _ENABLE_MOE_SP_FULL_SHARED: bool = _parse_flag("SPARK_HY41_MOE_SP_FULL_SHARED", "1")
 _ENABLE_ASYNC_DIRECT_MESH_RS: bool = _parse_flag(
     "SPARK_HY41_ASYNC_DIRECT_MESH_RS", "1"
+)
+_ENABLE_ASYNC_SP_ALLGATHER: bool = _parse_flag(
+    "SPARK_HY41_ASYNC_SP_ALLGATHER", "1"
 )
 _ENABLE_ENGRAM_SP_ALL2ALL: bool = _parse_flag("SPARK_HY41_ENGRAM_SP_ALL2ALL", "1")
 _ENABLE_SP_FINAL_TAIL_GATHER: bool = _parse_flag(
@@ -3007,6 +3019,8 @@ def sp_shard_positions(positions: torch.Tensor) -> torch.Tensor:
 def sp_allgather_bf16(x_half: torch.Tensor) -> torch.Tensor:
     """3-phase zero-C2C-contention SparkNet ABI v10 TP=2 Sequence-Parallel AllGather."""
     x_in = x_half if x_half.is_contiguous() else x_half.contiguous()
+    if int(x_in.numel()) > 0 and (int(x_in.data_ptr()) & 15) != 0:
+        x_in = x_in.clone()
     half_rows = int(x_in.shape[0])
     if half_rows <= 0:
         return x_in.new_empty((0, *x_in.shape[1:]))
@@ -3081,6 +3095,160 @@ def sp_allgather_bf16(x_half: torch.Tensor) -> torch.Tensor:
     return tensor_model_parallel_all_gather(x_in, 0)
 
 
+def sp_allgather_async_begin_bf16(x_half: torch.Tensor) -> tuple[Any, ...]:
+    """Begin overlapped 0-SM DirectMesh / Split-OneShot TP=2 AllGather while local GEMMs run."""
+    x_in = x_half if x_half.is_contiguous() else x_half.contiguous()
+    if int(x_in.numel()) > 0 and (int(x_in.data_ptr()) & 15) != 0:
+        x_in = x_in.clone()
+    half_rows = int(x_in.shape[0])
+    if (
+        not _ENABLE_ASYNC_SP_ALLGATHER
+        or half_rows <= 0
+        or x_in.ndim < 2
+        or x_in.dtype != torch.bfloat16
+        or (x_in.data_ptr() & 15) != 0
+        or torch.cuda.is_current_stream_capturing()
+    ):
+        return ("sync_deferred", x_in)
+
+    ctx = _get_roce_sp_runtime()
+    if ctx is None:
+        return ("sync_deferred", x_in)
+
+    roce_comm, rt, lanes, neighbor_lanes, single_lane_max, ring4 = ctx
+    half_bytes = int(x_in.nbytes)
+    if (half_bytes & 15) != 0:
+        return ("sync_deferred", x_in)
+    slot_bytes = int(rt._slot_bytes)
+
+    if (
+        half_bytes <= slot_bytes
+        and has_sm121_op("roce_split_ag_begin_bf16")
+        and has_sm121_op("roce_split_ag_finish_bf16")
+    ):
+        out = x_in.new_empty((2 * half_rows, *x_in.shape[1:]))
+        if (out.data_ptr() & 15) == 0:
+            grid_x = _select_oneshot_norm_grid(half_rows, int(rt._blocks))
+            rt._lock.acquire()
+            try:
+                rt.check_health()
+                if rt._accepts_allreduce(x_in, slot_bytes):
+                    rt._order_stream(False)
+                    launch = rt._launch(
+                        x_in,
+                        out,
+                        half_bytes,
+                        raw_words=True,
+                        explicit_grid_blocks=grid_x,
+                    )
+                    torch.ops.hy41_sm121.roce_split_ag_begin_bf16(
+                        x_in,
+                        out,
+                        launch.counters,
+                        int(launch.region.data_ptr()),
+                        int(launch.send_off),
+                        int(launch.ctrl_off),
+                        int(launch.slot_bytes),
+                        int(launch.stage_index),
+                        int(launch.rung_index),
+                        int(launch.grid_x),
+                        int(rt.rank),
+                        single_lane_max,
+                    )
+                    return (
+                        "oneshot_ag",
+                        rt,
+                        launch,
+                        x_in,
+                        out,
+                        lanes,
+                        neighbor_lanes,
+                        single_lane_max,
+                        ring4,
+                    )
+                rt._lock.release()
+            except Exception:
+                rt._lock.release()
+                raise
+
+    dm = getattr(roce_comm, "direct_mesh", None)
+    if (
+        dm is not None
+        and hasattr(dm, "can_p2p_exchange_many")
+        and hasattr(dm, "p2p_exchange_many_async")
+        and dm.can_p2p_exchange_many((x_in,), (half_rows,))
+    ):
+        main_st = torch.cuda.current_stream(x_in.device)
+        rx_views, wait_fn = dm.p2p_exchange_many_async(
+            (x_in,),
+            recv_rows=(half_rows,),
+            stride_rows=(half_rows,),
+            stream=main_st,
+        )
+        # Keep x_in strongly referenced until wait_fn & out[own].copy_(x_in) complete.
+        return ("direct_mesh_ag", wait_fn, rx_views[0], x_in, int(rt.rank))
+
+    return ("sync_deferred", x_in)
+
+
+def sp_allgather_async_finish_bf16(
+    ag_state: tuple[Any, ...],
+    *,
+    discard: bool = False,
+) -> torch.Tensor | None:
+    """Finish overlapped TP=2 AllGather started by `sp_allgather_async_begin_bf16`."""
+    mode = ag_state[0]
+    if mode == "sync_deferred":
+        if discard:
+            return None
+        _, x_in = ag_state
+        return sp_allgather_bf16(x_in)
+
+    if mode == "direct_mesh_ag":
+        _, wait_fn, peer_rx, x_in, rank = ag_state
+        half_rows = int(x_in.shape[0])
+        main_st = torch.cuda.current_stream(x_in.device)
+        wait_fn(main_st)
+        if discard:
+            return None
+        out = x_in.new_empty((2 * half_rows, *x_in.shape[1:]))
+        if rank == 0:
+            out[:half_rows].copy_(x_in)
+            out[half_rows:].copy_(peer_rx)
+        else:
+            out[:half_rows].copy_(peer_rx)
+            out[half_rows:].copy_(x_in)
+        return out
+
+    _, rt, launch, _x_in, out, lanes, neighbor_lanes, single_lane_max, ring4 = ag_state
+    try:
+        torch.ops.hy41_sm121.roce_split_ag_finish_bf16(
+            out,
+            launch.counters,
+            int(launch.region.data_ptr()),
+            int(launch.recv_off),
+            int(launch.flag_off),
+            int(launch.ctrl_off),
+            int(launch.slot_bytes),
+            int(launch.tail_index),
+            int(launch.rung_index),
+            int(launch.arrival_index),
+            int(launch.grid_x),
+            int(rt.world_size),
+            int(rt.rank),
+            int(rt._layout.slots),
+            int(rt._layout.flag_stride),
+            lanes,
+            neighbor_lanes,
+            ring4,
+            single_lane_max,
+        )
+        rt._mark_stream(False)
+        return None if discard else out
+    finally:
+        rt._lock.release()
+
+
 def sp_reducescatter_rmsnorm_bf16(
     x_full: torch.Tensor,
     norm: Any | None = None,
@@ -3094,6 +3262,8 @@ def sp_reducescatter_rmsnorm_bf16(
         x_even[rows:].zero_()
     else:
         x_even = x_full if x_full.is_contiguous() else x_full.contiguous()
+        if int(x_even.numel()) > 0 and (int(x_even.data_ptr()) & 15) != 0:
+            x_even = x_even.clone()
     full_rows = int(x_even.shape[0])
     half_rows = full_rows // 2
     if half_rows <= 0:
@@ -3188,14 +3358,13 @@ def sp_reducescatter_plain_begin_bf16(
         torch.cuda.is_current_stream_capturing()
         or x_even.ndim != 2
         or x_even.dtype != torch.bfloat16
-        or not x_even.is_contiguous()
         or (x_even.shape[0] & 1) != 0
         or (x_even.shape[1] & 7) != 0
-        or (x_even.data_ptr() & 15) != 0
     ):
         return None
-    half_rows = int(x_even.shape[0]) // 2
-    cols = int(x_even.shape[1])
+    orig_x_even = x_even
+    half_rows = int(orig_x_even.shape[0]) // 2
+    cols = int(orig_x_even.shape[1])
     if half_rows <= 0:
         return None
     ctx = _get_roce_sp_runtime()
@@ -3206,12 +3375,26 @@ def sp_reducescatter_plain_begin_bf16(
     if (half_bytes & 15) != 0:
         return None
     slot_bytes = int(rt._slot_bytes)
+    rank = int(rt.rank)
+    peer_rank = 1 - rank
     if (
         half_bytes <= slot_bytes
         and has_sm121_op("roce_split_rs_begin_bf16")
         and has_sm121_op("roce_split_rs_finish_plain_bf16")
     ):
-        out = x_even.new_empty((half_rows, cols))
+        x_buf = orig_x_even
+        if not x_buf.is_contiguous() or (int(x_buf.data_ptr()) & 15) != 0:
+            x_buf = x_buf.contiguous()
+            if int(x_buf.numel()) > 0 and (int(x_buf.data_ptr()) & 15) != 0:
+                x_buf = x_buf.clone()
+        # Preserve peer-first contract: if x_buf detached from orig_x_even, sync orig_own
+        # into x_buf inside finish before roce_split_rs_finish_plain_bf16 reads own half.
+        orig_own = (
+            orig_x_even[rank * half_rows : (rank + 1) * half_rows]
+            if x_buf is not orig_x_even
+            else None
+        )
+        out = x_buf.new_empty((half_rows, cols))
         if (out.data_ptr() & 15) == 0:
             grid_x = _select_oneshot_norm_grid(half_rows, int(rt._blocks))
             rt._lock.acquire()
@@ -3220,14 +3403,14 @@ def sp_reducescatter_plain_begin_bf16(
                 if rt._accepts_allreduce(out, slot_bytes):
                     rt._order_stream(False)
                     launch = rt._launch(
-                        x_even,
+                        x_buf,
                         out,
                         half_bytes,
                         raw_words=True,
                         explicit_grid_blocks=grid_x,
                     )
                     torch.ops.hy41_sm121.roce_split_rs_begin_bf16(
-                        x_even,
+                        x_buf,
                         launch.counters,
                         int(launch.region.data_ptr()),
                         int(launch.send_off),
@@ -3236,19 +3419,20 @@ def sp_reducescatter_plain_begin_bf16(
                         int(launch.stage_index),
                         int(launch.rung_index),
                         int(launch.grid_x),
-                        int(rt.rank),
+                        rank,
                         single_lane_max,
                     )
                     return (
                         "oneshot",
                         rt,
                         launch,
-                        x_even,
+                        x_buf,
                         out,
                         lanes,
                         neighbor_lanes,
                         single_lane_max,
                         ring4,
+                        orig_own,
                     )
                 rt._lock.release()
             except Exception:
@@ -3259,45 +3443,88 @@ def sp_reducescatter_plain_begin_bf16(
     # on isolated fast CPU core behind Own-Half routed MoE / shared_experts compute.
     if _ENABLE_ASYNC_DIRECT_MESH_RS:
         dm = getattr(roce_comm, "direct_mesh", None)
-        rank = int(rt.rank)
-        peer_rank = 1 - rank
-        peer_slice = x_even[peer_rank * half_rows : (peer_rank + 1) * half_rows]
-        own_slice = x_even[rank * half_rows : (rank + 1) * half_rows]
+        # Keep own_slice aliased to caller's orig_x_even for peer-first in-place updates;
+        # normalize only peer_slice (already computed before begin) for 16B TP=2 symmetry.
+        peer_slice = orig_x_even[peer_rank * half_rows : (peer_rank + 1) * half_rows]
+        if not peer_slice.is_contiguous() or (int(peer_slice.data_ptr()) & 15) != 0:
+            peer_slice = peer_slice.contiguous()
+            if int(peer_slice.numel()) > 0 and (int(peer_slice.data_ptr()) & 15) != 0:
+                peer_slice = peer_slice.clone()
+        own_slice = orig_x_even[rank * half_rows : (rank + 1) * half_rows]
         if (
             dm is not None
             and hasattr(dm, "can_p2p_exchange_many")
             and hasattr(dm, "p2p_exchange_many_async")
             and dm.can_p2p_exchange_many((peer_slice,), (half_rows,))
         ):
-            out = x_even.new_empty((half_rows, cols))
-            main_st = torch.cuda.current_stream(x_even.device)
+            main_st = torch.cuda.current_stream(orig_x_even.device)
             rx_views, wait_fn = dm.p2p_exchange_many_async(
                 (peer_slice,),
                 recv_rows=(half_rows,),
                 stride_rows=(half_rows,),
                 stream=main_st,
             )
-            return ("direct_mesh", wait_fn, rx_views[0], own_slice, out, rank)
+            return ("direct_mesh", wait_fn, rx_views[0], own_slice, rank)
     return None
 
 
-def sp_reducescatter_plain_finish_bf16(rs_state: tuple[Any, ...]) -> torch.Tensor:
+def sp_reducescatter_plain_finish_bf16(
+    rs_state: tuple[Any, ...],
+    *,
+    discard: bool = False,
+) -> torch.Tensor | None:
     """Finish overlapped 0-SM DirectMesh / One-Shot ReduceScatter after Own-Half compute completes."""
     mode = rs_state[0]
     if mode == "direct_mesh":
-        _, wait_fn, peer_rx, own_slice, out, rank = rs_state
-        main_st = torch.cuda.current_stream(out.device)
+        if len(rs_state) == 5:
+            _, wait_fn, peer_rx, own_slice, rank = rs_state
+            pre_out: torch.Tensor | None = None
+        else:
+            _, wait_fn, peer_rx, own_slice, pre_out, rank = rs_state
+        main_st = torch.cuda.current_stream(own_slice.device)
         wait_fn(main_st)
+        if discard:
+            return None
+        if (
+            has_sm121_op("roce_add_sys_bf16_v4")
+            and own_slice.is_contiguous()
+            and peer_rx.is_contiguous()
+            and (int(own_slice.numel()) & 7) == 0
+            and ((int(own_slice.data_ptr()) | int(peer_rx.data_ptr())) & 15) == 0
+        ):
+            # IEEE-754 binary32 addition is strictly commutative (a + b == b + a, 0-ULP);
+            # roce_add_sys_bf16_v4 issues 128-bit cache-volatile ld.global.cv.v4.u32 on peer_rx.
+            return torch.ops.hy41_sm121.roce_add_sys_bf16_v4(own_slice, peer_rx)
         r0 = own_slice if rank == 0 else peer_rx
         r1 = peer_rx if rank == 0 else own_slice
+        out = pre_out if pre_out is not None else own_slice.new_empty(own_slice.shape)
         torch.add(r0, r1, out=out)
         return out
 
+    orig_own: torch.Tensor | None = None
     if mode == "oneshot":
-        _, rt, launch, x_even, out, lanes, neighbor_lanes, single_lane_max, ring4 = rs_state
+        if len(rs_state) == 10:
+            (
+                _,
+                rt,
+                launch,
+                x_even,
+                out,
+                lanes,
+                neighbor_lanes,
+                single_lane_max,
+                ring4,
+                orig_own,
+            ) = rs_state
+        else:
+            _, rt, launch, x_even, out, lanes, neighbor_lanes, single_lane_max, ring4 = rs_state
     else:
         rt, launch, x_even, out, lanes, neighbor_lanes, single_lane_max, ring4 = rs_state
     try:
+        if orig_own is not None and not discard:
+            half_rows = int(x_even.shape[0]) // 2
+            r = int(rt.rank)
+            x_even[r * half_rows : (r + 1) * half_rows].copy_(orig_own)
         torch.ops.hy41_sm121.roce_split_rs_finish_plain_bf16(
             x_even,
             out,
@@ -3321,7 +3548,7 @@ def sp_reducescatter_plain_finish_bf16(rs_state: tuple[Any, ...]) -> torch.Tenso
             single_lane_max,
         )
         rt._mark_stream(False)
-        return out
+        return None if discard else out
     finally:
         rt._lock.release()
 
@@ -3351,6 +3578,8 @@ def sp_p2p_swap_bf16(to_peer: torch.Tensor) -> torch.Tensor:
     from vllm.distributed import get_tensor_model_parallel_rank
 
     tx = to_peer if to_peer.is_contiguous() else to_peer.contiguous()
+    if int(tx.numel()) > 0 and (int(tx.data_ptr()) & 15) != 0:
+        tx = tx.clone()
     rows = int(tx.shape[0])
     if rows <= 0:
         return tx.new_empty(tx.shape)
@@ -3433,6 +3662,73 @@ def compute_complementary_quarter_plan(
     if q3_valid <= 0:
         return 0, m_half, 2 * m_half, 0
     return q_swap, q0_end, q2_end, q3_valid
+
+
+def _prefix_capped_kv_sum(n_rows: int, cap: int) -> int:
+    if n_rows <= 0 or cap <= 0:
+        return 0
+    ramp = min(n_rows, cap)
+    return (ramp * (ramp + 1)) // 2 + (n_rows - ramp) * cap
+
+
+def compute_sparse_extend_balance_swap(
+    full_num_tokens: int,
+    m_half: int,
+    topk_w: int = 2048,
+    *,
+    max_swap_rows: int | None = None,
+) -> int:
+    """Return 8-row-aligned `k_swap` swapping Rank-0 `[0:k_swap)` <-> Rank-1 tail `[r1_valid-k_swap:r1_valid)`.
+
+    Balances capped `min(pos + 1, topk_w)` `32h` `sink_mla_extend_bf16` KV gathers & Tensor-Core work
+    to `~50.00% / 50.00%` (`< 0.03%` skew across `4K`, `8K`, and `16K` at `k_swap = 600` rows) in O(1)
+    closed-form integer arithmetic (`0` GPU-CPU syncs).
+    """
+    cap_rows = (
+        _SPARSE_SP_EXTEND_MAX_SWAP_ROWS
+        if max_swap_rows is None
+        else max(0, (int(max_swap_rows) // 8) * 8)
+    )
+    if (
+        cap_rows < 8
+        or topk_w <= 0
+        or full_num_tokens < max(_PREFILL_SP_MIN_M, 2049)
+        or m_half < 16
+    ):
+        return 0
+    r0_valid = min(m_half, full_num_tokens)
+    r1_valid = max(0, full_num_tokens - m_half)
+    max_k = min(r0_valid, r1_valid, cap_rows) & ~7
+    if max_k < 8:
+        return 0
+    total_kv = _prefix_capped_kv_sum(full_num_tokens, topk_w)
+    w0 = _prefix_capped_kv_sum(r0_valid, topk_w)
+    w1 = total_kv - w0
+    if w1 <= w0:
+        return 0
+    # Trigger only when Rank-1 straggler excess is >= 1/12 of Rank-1 KV work and >= 393,216 KV gathers.
+    if (w1 - w0) < 393216 or (w1 - w0) * 12 < w1:
+        return 0
+
+    def _gain(k: int) -> int:
+        r0_sent = _prefix_capped_kv_sum(k, topk_w)
+        r1_sent = total_kv - _prefix_capped_kv_sum(full_num_tokens - k, topk_w)
+        return r1_sent - r0_sent
+
+    target = (w1 - w0) // 2
+    lo_b, hi_b = 0, max_k // 8
+    while lo_b < hi_b:
+        mid_b = (lo_b + hi_b) // 2
+        if _gain(mid_b * 8) < target:
+            lo_b = mid_b + 1
+        else:
+            hi_b = mid_b
+    best_k = lo_b * 8
+    if lo_b > 0:
+        prev_k = (lo_b - 1) * 8
+        if abs((w1 - w0) - 2 * _gain(prev_k)) <= abs((w1 - w0) - 2 * _gain(best_k)):
+            best_k = prev_k
+    return best_k if _gain(best_k) > 0 else 0
 
 
 def can_engram_sp_all2all(engram_layer: Any, x: torch.Tensor) -> bool:
@@ -3759,34 +4055,40 @@ def run_swa_sp_full_heads_bf16(
         rope_into(rope_pos, k_pe_3d, cos_sin, k_pe_3d)
         kv_pack_half = torch.cat([kv_c_normed_half, k_pe_3d.squeeze(1)], dim=-1)
 
-    # 3. Local M/2 64-head q_b_proj [m_half, 1536] -> [m_half, 16384] + q_pe RoPE
-    q_flat = try_linear_prefill_w8a8_bf16(
-        q_c_normed,
-        attn_layer._hy41_sp_qb_w_col,
-        attn_layer._hy41_sp_qb_ws_row,
-    )
-    assert q_flat is not None
-    del q_c_normed
-    q_64h = q_flat.view(m_half, 64, 256)
-    q_pe_view = q_64h[..., 192:]
-    if not try_rope_into_hy41_bf16(rope_pos, q_pe_view, cos_sin, q_pe_view):
-        rope_into(rope_pos, q_pe_view, cos_sin, q_pe_view)
-    if llama_4_scaling is not None:
-        if (
-            isinstance(llama_4_scaling, torch.Tensor)
-            and llama_4_scaling.ndim >= 1
-            and int(llama_4_scaling.shape[0]) == full_num_tokens
-        ):
-            sc_half = sp_shard_rows(llama_4_scaling, pad_value=1.0)
-            while sc_half.ndim < q_64h.ndim:
-                sc_half = sc_half.unsqueeze(-1)
-            q_64h.mul_(sc_half)
-        else:
-            q_64h.mul_(llama_4_scaling)
-
-    # 4. Exchange ONLY [kv_c_normed (512) | k_pe (64)] = 1,152 B/tok & update paged fp8_ds_mla KV cache
-    kv_full = sp_allgather_bf16(kv_pack_half)[:full_num_tokens]
+    # 3. Overlap 1,152 B/tok [kv_c_normed (512) | k_pe (64)] AllGather behind local M/2 64-head q_b_proj + q_pe RoPE
+    ag_state: tuple[Any, ...] | None = sp_allgather_async_begin_bf16(kv_pack_half)
     del kv_pack_half
+    try:
+        q_flat = try_linear_prefill_w8a8_bf16(
+            q_c_normed,
+            attn_layer._hy41_sp_qb_w_col,
+            attn_layer._hy41_sp_qb_ws_row,
+        )
+        assert q_flat is not None
+        del q_c_normed
+        q_64h = q_flat.view(m_half, 64, 256)
+        q_pe_view = q_64h[..., 192:]
+        if not try_rope_into_hy41_bf16(rope_pos, q_pe_view, cos_sin, q_pe_view):
+            rope_into(rope_pos, q_pe_view, cos_sin, q_pe_view)
+        if llama_4_scaling is not None:
+            if (
+                isinstance(llama_4_scaling, torch.Tensor)
+                and llama_4_scaling.ndim >= 1
+                and int(llama_4_scaling.shape[0]) == full_num_tokens
+            ):
+                sc_half = sp_shard_rows(llama_4_scaling, pad_value=1.0)
+                while sc_half.ndim < q_64h.ndim:
+                    sc_half = sc_half.unsqueeze(-1)
+                q_64h.mul_(sc_half)
+            else:
+                q_64h.mul_(llama_4_scaling)
+
+        # 4. Finish overlapped KV AllGather & update paged fp8_ds_mla KV cache
+        _ag, ag_state = ag_state, None
+        kv_full = sp_allgather_async_finish_bf16(_ag)[:full_num_tokens]
+    finally:
+        if ag_state is not None:
+            sp_allgather_async_finish_bf16(ag_state, discard=True)
     kv_c_full = kv_full[:, :512]
     k_pe_full_3d = kv_full[:, 512:].unsqueeze(1)
 
@@ -4423,33 +4725,39 @@ def run_sparse_sp_full_heads_bf16(
     pack_half[:, 576:704].copy_(idx_key_half)
     del idx_key_half
 
-    # 3. Local M/2 32-head q_b_proj [m_half, q_lora_rank] -> [m_half, 8192] + q_pe RoPE
-    q_flat = try_linear_prefill_w8a8_bf16(
-        q_c_normed,
-        attn_layer._hy41_sp_qb_w_col,
-        attn_layer._hy41_sp_qb_ws_row,
-    )
-    assert q_flat is not None
-    q_32h = q_flat.view(m_half, 32, 256)
-    q_pe_view = q_32h[..., 192:]
-    if not try_rope_into_hy41_bf16(rope_pos, q_pe_view, cos_sin, q_pe_view):
-        rope_into(rope_pos, q_pe_view, cos_sin, q_pe_view)
-    if llama_4_scaling is not None:
-        if (
-            isinstance(llama_4_scaling, torch.Tensor)
-            and llama_4_scaling.ndim >= 1
-            and int(llama_4_scaling.shape[0]) == full_num_tokens
-        ):
-            sc_half = sp_shard_rows(llama_4_scaling, pad_value=1.0)
-            while sc_half.ndim < q_32h.ndim:
-                sc_half = sc_half.unsqueeze(-1)
-            q_32h.mul_(sc_half)
-        else:
-            q_32h.mul_(llama_4_scaling)
-
-    # 4. Single 1,408 B/tok AllGather ([kv_c(512) | k_pe(64) | idx_key(128)]) & identical cache writes
-    pack_full = sp_allgather_bf16(pack_half)[:full_num_tokens]
+    # 3. Overlap 1,408 B/tok ([kv_c(512) | k_pe(64) | idx_key(128)]) AllGather behind 32-head q_b_proj + q_pe RoPE
+    ag_state: tuple[Any, ...] | None = sp_allgather_async_begin_bf16(pack_half)
     del pack_half
+    try:
+        q_flat = try_linear_prefill_w8a8_bf16(
+            q_c_normed,
+            attn_layer._hy41_sp_qb_w_col,
+            attn_layer._hy41_sp_qb_ws_row,
+        )
+        assert q_flat is not None
+        q_32h = q_flat.view(m_half, 32, 256)
+        q_pe_view = q_32h[..., 192:]
+        if not try_rope_into_hy41_bf16(rope_pos, q_pe_view, cos_sin, q_pe_view):
+            rope_into(rope_pos, q_pe_view, cos_sin, q_pe_view)
+        if llama_4_scaling is not None:
+            if (
+                isinstance(llama_4_scaling, torch.Tensor)
+                and llama_4_scaling.ndim >= 1
+                and int(llama_4_scaling.shape[0]) == full_num_tokens
+            ):
+                sc_half = sp_shard_rows(llama_4_scaling, pad_value=1.0)
+                while sc_half.ndim < q_32h.ndim:
+                    sc_half = sc_half.unsqueeze(-1)
+                q_32h.mul_(sc_half)
+            else:
+                q_32h.mul_(llama_4_scaling)
+
+        # 4. Finish overlapped 1,408 B/tok AllGather & identical cache writes
+        _ag, ag_state = ag_state, None
+        pack_full = sp_allgather_async_finish_bf16(_ag)[:full_num_tokens]
+    finally:
+        if ag_state is not None:
+            sp_allgather_async_finish_bf16(ag_state, discard=True)
     kv_c_full = pack_full[:, :512]
     k_pe_full_3d = pack_full[:, 512:576].unsqueeze(1)
     idx_key_full = pack_full[:, 576:704]
@@ -4703,9 +5011,12 @@ def run_sparse_sp_full_heads_bf16(
             (m_half, topk_w), -1, dtype=torch.int32, device=x_2d.device
         )
 
-        q_swap, q0_end, q2_end, q3_valid = compute_complementary_quarter_plan(
-            full_num_tokens, m_half
-        )
+        if eff_max_seq_len >= _SPARSE_SP_IDX_SWAP_MIN_SEQ:
+            q_swap, q0_end, q2_end, q3_valid = compute_complementary_quarter_plan(
+                full_num_tokens, m_half
+            )
+        else:
+            q_swap, q0_end, q2_end, q3_valid = 0, m_half, 2 * m_half, 0
         if q_swap > 0:
             # Exchange Q1 (Rank 0 [q0_end:m_half)) <-> Q3 (Rank 1 [m_half-q_swap:m_half))
             my_q_send_slice = (
@@ -4859,6 +5170,11 @@ def run_sparse_sp_full_heads_bf16(
         )
         mla_attn.impl.record_logical_topk_ready()
 
+        k_ext_swap = (
+            compute_sparse_extend_balance_swap(full_num_tokens, m_half, topk_w)
+            if (_ENABLE_SPARSE_SP_EXTEND_BALANCE and num_reqs == 1 and not need_prefix)
+            else 0
+        )
         if my_valid_rows > 0:
             kv_rows_cache, block_stride_rows = flat_kv_row_view(
                 mla_attn.kv_cache, int(meta.block_size)
@@ -4876,6 +5192,46 @@ def run_sparse_sp_full_heads_bf16(
             )
             if isinstance(topk_phys_my, tuple):
                 topk_phys_my = topk_phys_my[0]
+            if not topk_phys_my.is_contiguous():
+                topk_phys_my = topk_phys_my.contiguous()
+
+            swap_s = 0
+            swap_e = 0
+            if k_ext_swap > 0:
+                # Exchange Rank-0 [0:k_ext_swap) <-> Rank-1 tail [my_valid_rows-k_ext_swap:my_valid_rows)
+                # so row-independent 32h (mla_uk_cat -> sink_mla_extend_bf16 -> mla_uv) runs 50.00% / 50.00%.
+                swap_s = 0 if rank == 0 else (my_valid_rows - k_ext_swap)
+                swap_e = swap_s + k_ext_swap
+                idx_bf16_cols = topk_w * 2
+                idx_bf16_pad = (idx_bf16_cols + 7) & ~7
+                tx_ext = torch.empty(
+                    (k_ext_swap, 8192 + idx_bf16_pad),
+                    dtype=torch.bfloat16,
+                    device=x_2d.device,
+                )
+                tx_ext[:, :8192].copy_(
+                    q_32h[swap_s:swap_e].reshape(k_ext_swap, 8192)
+                )
+                tx_ext[:, 8192 : 8192 + idx_bf16_cols].copy_(
+                    topk_phys_my[swap_s:swap_e]
+                    .contiguous()
+                    .view(torch.bfloat16)
+                    .view(k_ext_swap, idx_bf16_cols)
+                )
+                if idx_bf16_pad > idx_bf16_cols:
+                    tx_ext[:, 8192 + idx_bf16_cols :].zero_()
+                rx_ext = sp_p2p_swap_bf16(tx_ext)
+                del tx_ext
+                q_32h[swap_s:swap_e].copy_(
+                    rx_ext[:, :8192].view(k_ext_swap, 32, 256)
+                )
+                topk_phys_my[swap_s:swap_e].copy_(
+                    rx_ext[:, 8192 : 8192 + idx_bf16_cols]
+                    .contiguous()
+                    .view(torch.int32)
+                    .view(k_ext_swap, topk_w)
+                )
+                del rx_ext
 
             q_cat_32h = try_mla_uk_cat_w8a16_bf16(
                 q_32h[:my_valid_rows],
@@ -4907,6 +5263,14 @@ def run_sparse_sp_full_heads_bf16(
             )
             assert ok_uv
             del mqa_out_32h
+            if k_ext_swap > 0:
+                rx_attn = sp_p2p_swap_bf16(
+                    attn_out_32h[swap_s:swap_e].reshape(k_ext_swap, 8192)
+                )
+                attn_out_32h[swap_s:swap_e].copy_(
+                    rx_attn.view(k_ext_swap, 32, 256)
+                )
+                del rx_attn
         del my_topk_padded
 
     if my_valid_rows < m_half:
@@ -5023,6 +5387,7 @@ def run_moe_sp_local_latent_bf16(
     # 1. Local M/2 merged [routed_expert_down_proj (1536) ; own_shared_gup (1536)] W8A8
     dg_w_col = getattr(moe_layer, "_hy41_down_gup_w_col", None)
     dg_ws_row = getattr(moe_layer, "_hy41_down_gup_ws_row", None)
+    dg_out: torch.Tensor | None = None
     if dg_w_col is not None and dg_ws_row is not None:
         dg_out = _run_rowwise_w8a8_gemm_bf16(xq_half, xs_half, dg_w_col, dg_ws_row)
         lat_half_view = dg_out[:, :1536]
@@ -5058,10 +5423,26 @@ def run_moe_sp_local_latent_bf16(
     torch.ops.hy41_sm121.pack_moe_sp_latent_route_hy41(
         lat_half_view, topk_w_half, topk_id_half, pack_half
     )
-    del lat_half_view, topk_w_half, topk_id_half
+    del lat_half_view, dg_out, topk_w_half, topk_id_half
 
-    pack_full = sp_allgather_bf16(pack_half)[:full_num_tokens]
+    # Overlap 3,200 B/row pack_half AllGather behind local peer_gup_out + SwiGLU activations
+    # (also reduces live activation footprint across routed_exp by -24 MiB at 16K!).
+    ag_state: tuple[Any, ...] | None = sp_allgather_async_begin_bf16(pack_half)
     del pack_half
+    try:
+        peer_gup_out = _run_rowwise_w8a8_gemm_bf16(
+            xq_half, xs_half, sh._hy41_sp_peer_gup_w_col, sh._hy41_sp_peer_gup_ws_row
+        )
+        del xq_half, xs_half
+        own_act = sh.act_fn(own_gup_out)
+        del own_gup_out
+        peer_act = sh.act_fn(peer_gup_out)
+        del peer_gup_out
+        _ag, ag_state = ag_state, None
+        pack_full = sp_allgather_async_finish_bf16(_ag)[:full_num_tokens]
+    finally:
+        if ag_state is not None:
+            sp_allgather_async_finish_bf16(ag_state, discard=True)
 
     latent_full = torch.empty(
         (full_num_tokens, 1536), dtype=torch.bfloat16, device=x_half.device
@@ -5135,15 +5516,6 @@ def run_moe_sp_local_latent_bf16(
             )
             del latent_full, topk_w_full, topk_id_full
 
-        peer_gup_out = _run_rowwise_w8a8_gemm_bf16(
-            xq_half, xs_half, sh._hy41_sp_peer_gup_w_col, sh._hy41_sp_peer_gup_ws_row
-        )
-        del xq_half, xs_half
-        own_act = sh.act_fn(own_gup_out)
-        del own_gup_out
-        peer_act = sh.act_fn(peer_gup_out)
-        del peer_gup_out
-
         if rank == 0:
             act0, w0_col, ws0_row = own_act, sh_down._hy41_w_col, sh_down._hy41_ws_row
             act1, w1_col, ws1_row = (
@@ -5169,14 +5541,14 @@ def run_moe_sp_local_latent_bf16(
         del act1, peer_act
 
         if rs_state is not None:
-            routed_lat_half = sp_reducescatter_plain_finish_bf16(rs_state)
-            rs_state = None
+            _rs, rs_state = rs_state, None
+            routed_lat_half = sp_reducescatter_plain_finish_bf16(_rs)
         else:
             routed_lat_half = sp_reducescatter_rmsnorm_bf16(routed_lat_even, None)
     finally:
         routed_exp._hy41_in_window_dispatch = False
         if rs_state is not None:
-            sp_reducescatter_plain_finish_bf16(rs_state)
+            sp_reducescatter_plain_finish_bf16(rs_state, discard=True)
     del routed_lat_even
 
     routed_scale = float(getattr(experts, "routed_scaling_factor", 1.0))

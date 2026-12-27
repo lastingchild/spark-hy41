@@ -1107,14 +1107,14 @@ index 98107f0..5b49abc 100644
 +
 +    def _alloc_p2p_block(self, need_bytes: int) -> int:
 +        aligned = (int(need_bytes) + 4095) & ~4095
-+        if aligned > self._ex_bytes:
++        half_cap = self._p2p_arena_half_cap()
++        if aligned > half_cap:
 +            raise ValueError(
-+                f"DirectMesh P2P block {aligned} B exceeds exchange arena {self._ex_bytes} B"
++                f"DirectMesh P2P block {aligned} B exceeds half-arena {half_cap} B"
 +            )
-+        if self._ex_p2p_cursor + aligned > self._ex_bytes:
-+            self._ex_p2p_cursor = 0
-+        off = self._ex_p2p_cursor
-+        self._ex_p2p_cursor += aligned
++        # Share strict 2-half _ex_parity with reduce_scatter_into/reduce_scatterv_into.
++        off = self._ex_parity * half_cap
++        self._ex_parity ^= 1
 +        return self._ex_base + off
 +
 +    def can_p2p_exchange_many(
