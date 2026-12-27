@@ -1311,7 +1311,11 @@ def consume_ihc_fp8_prequant(
     _LAST_IHC_PREQUANT = None
     if entry is None:
         return None
-    h_ptr, n_rows, xq, xs = entry
+    if len(entry) == 5:
+        h_ptr, n_rows, xq, xs, need_bf16 = entry
+    else:
+        h_ptr, n_rows, xq, xs = entry
+        need_bf16 = True
     if (
         isinstance(x_2d, torch.Tensor)
         and x_2d.is_cuda
@@ -1320,6 +1324,10 @@ def consume_ihc_fp8_prequant(
         and x_2d.data_ptr() == h_ptr
     ):
         return xq, xs
+    if not need_bf16:
+        raise RuntimeError(
+            "consume_ihc_fp8_prequant missed pointer/shape match after need_bf16=False iHC boundary"
+        )
     return None
 
 
@@ -1570,7 +1578,13 @@ def try_ihc_boundary_h3072_hc4_bf16(
                 xq_out,
                 xs_out,
             )
-            _LAST_IHC_PREQUANT = (hidden_out.data_ptr(), num_tokens, xq_out, xs_out)
+            _LAST_IHC_PREQUANT = (
+                hidden_out.data_ptr(),
+                num_tokens,
+                xq_out,
+                xs_out,
+                bool(need_bf16),
+            )
             return (
                 res_out if res_out is not None else residual,
                 hidden_out,
@@ -4151,7 +4165,9 @@ def can_swa_sp_full_heads(attn_layer: Any, full_num_tokens: int) -> bool:
         or not getattr(attn_layer, "is_window_layer", False)
         or getattr(attn_layer, "use_hpc_gated_mla", False)
         or getattr(attn_layer, "_hy41_sp_qb_w_col", None) is None
+        or getattr(attn_layer, "_hy41_sp_qb_ws_row", None) is None
         or getattr(attn_layer, "_hy41_sp_qkv_gate_w_col", None) is None
+        or getattr(attn_layer, "_hy41_sp_qkv_gate_ws_row", None) is None
         or getattr(attn_layer, "rotary_emb", None) is None
         or getattr(attn_layer, "q_a_layernorm", None) is None
         or getattr(attn_layer, "kv_a_layernorm", None) is None
@@ -4165,10 +4181,15 @@ def can_swa_sp_full_heads(attn_layer: Any, full_num_tokens: int) -> bool:
         o_proj is None
         or mla_attn is None
         or (
-            getattr(o_proj, "_hy41_sp_o_full_w_col", None) is None
+            (
+                getattr(o_proj, "_hy41_sp_o_full_w_col", None) is None
+                or getattr(o_proj, "_hy41_sp_o_full_ws_row", None) is None
+            )
             and (
                 getattr(o_proj, "_hy41_w_col", None) is None
+                or getattr(o_proj, "_hy41_ws_row", None) is None
                 or getattr(o_proj, "_hy41_sp_o_peer_w_col", None) is None
+                or getattr(o_proj, "_hy41_sp_o_peer_ws_row", None) is None
             )
         )
         or getattr(mla_attn, "_hy41_sp_w_kv_mha_col", None) is None
@@ -5513,6 +5534,8 @@ def run_sparse_sp_full_heads_bf16(
                 and isinstance(req_ids_my, torch.Tensor)
                 and req_ids_my.is_cuda
                 and req_ids_my.ndim == 1
+                and int(req_ids_my.shape[0]) == my_valid_rows
+                and req_ids_my.stride(0) >= 0
                 and req_ids_my.dtype == torch.int32
                 and (kv_u8_rows.data_ptr() & 15) == 0
                 and (kv_u8_rows.stride(0) & 15) == 0
@@ -6004,9 +6027,13 @@ def can_dense_mlp_sp_hy41(mlp_layer: Any, full_num_tokens: int) -> bool:
         or getattr(gup, "bias", None) is not None
         or getattr(down, "bias", None) is not None
         or getattr(gup, "_hy41_w_col", None) is None
+        or getattr(gup, "_hy41_ws_row", None) is None
         or getattr(down, "_hy41_w_col", None) is None
+        or getattr(down, "_hy41_ws_row", None) is None
         or getattr(mlp_layer, "_hy41_sp_peer_gup_w_col", None) is None
+        or getattr(mlp_layer, "_hy41_sp_peer_gup_ws_row", None) is None
         or getattr(mlp_layer, "_hy41_sp_peer_down_w_col", None) is None
+        or getattr(mlp_layer, "_hy41_sp_peer_down_ws_row", None) is None
     ):
         return False
     return True
@@ -7560,7 +7587,14 @@ def try_dfly_out_proj_add_top8_ptpc_bf16(
         or not pack_out.is_contiguous()
         or pack_out.shape != (b_rows, 16)
         or (pack_out.data_ptr() & 15) != 0
+        or not cta_scratch.is_cuda
+        or not cta_scratch.is_contiguous()
+        or cta_scratch.dtype != torch.float32
+        or (cta_scratch.data_ptr() & 15) != 0
         or cta_scratch.numel() < b_rows * 64 * 16
+        or not done_cnt.is_cuda
+        or not done_cnt.is_contiguous()
+        or done_cnt.dtype != torch.int32
         or done_cnt.numel() < req_cnt
     ):
         return False

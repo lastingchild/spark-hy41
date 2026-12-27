@@ -4289,7 +4289,7 @@ def patch_ytree_and_copy_drafter(vllm_root: Path) -> None:
         "            starts, lengths, prefix, batch, ratio, triton.next_power_of_2(batch)\n"
         "        )",
         "    if batch:\n"
-        "        _hy41_yt_g = (batch <= 4) and (tokens <= 32)\n"
+        "        _hy41_yt_g = tokens <= 32\n"
         "        if _hy41_yt_g:\n"
         "            from vllm.models.hy_v4_flash.nvidia.ytree_hy41 import get_ytree_step_state\n"
         "            _yt_grp_ptr = get_ytree_step_state(device)\n"
@@ -4324,7 +4324,7 @@ def patch_ytree_and_copy_drafter(vllm_root: Path) -> None:
         "            64,\n"
         "        )",
         "    if tokens:\n"
-        "        _hy41_yt_q = (batch <= 4) and (tokens <= 32)\n"
+        "        _hy41_yt_q = tokens <= 32\n"
         "        if _hy41_yt_q:\n"
         "            from vllm.models.hy_v4_flash.nvidia.ytree_hy41 import get_ytree_step_state\n"
         "            _yt_qm_ptr = get_ytree_step_state(device)\n"
@@ -4510,7 +4510,7 @@ def patch_ytree_and_copy_drafter(vllm_root: Path) -> None:
     )
     _patch_once(
         p_eops,
-        "yt_active = tl.load(ytree_state_ptr + 0) != 0",
+        "yt_base = ytree_state_ptr + tl.where(in_yt, request, 0) * 8",
         "    chunk_start = (tl.load(seq_lens_ptr + request) - (end - start)).to(tl.int64)\n"
         "    position = chunk_start + token - start\n\n"
         "    own = tl.load(input_ids_ptr + token, valid, other=-1).to(tl.int64)\n"
@@ -5244,10 +5244,17 @@ def patch_ytree_and_copy_drafter(vllm_root: Path) -> None:
         "                for_capture=dummy_run and batch_desc.cg_mode == CUDAGraphMode.FULL,\n"
         "            )\n\n"
         "        if self.hy41_ytree is not None:\n"
+        "            _yt_can_verify = (\n"
+        "                self.batch_sharder is None\n"
+        "                and self.draft_early_exit is None\n"
+        "                and self.vllm_config.watermark_config is None\n"
+        "                and self.speculator is not None\n"
+        "                and self.speculator.draft_logits is None\n"
+        "            )\n"
         "            self.hy41_ytree.prepare_batch(\n"
         "                input_batch,\n"
         "                self.req_states.prefill_len.gpu,\n"
-        "                dummy_run=dummy_run,\n"
+        "                dummy_run=dummy_run or (not _yt_can_verify),\n"
         "            )\n"
         "        from vllm.models.hy_v4_flash.nvidia.sm121_ops import (\n"
         "            arm_sp_final_gather_plan,\n"

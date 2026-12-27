@@ -1745,38 +1745,39 @@ def test_wave12_decode_final_tune_ops(device: torch.device) -> None:
     alive_one = torch.ones((1,), dtype=torch.int32, device=device)
     alive_zero = torch.zeros((1,), dtype=torch.int32, device=device)
 
-    for b_sz in (2, 3, 4, 7, 8, 11):
+    for b_sz in (2, 3, 4, 7, 8, 11, 16, 19):
         low_b = torch.randn((b_sz, 128), dtype=torch.bfloat16, device=device)
         base_b = torch.randn((b_sz, v_loc), dtype=torch.bfloat16, device=device)
         cta_b = torch.empty((b_sz, 64, 4), dtype=torch.float32, device=device)
-        dcnt_b = torch.zeros(((b_sz + 7) // 8,), dtype=torch.int32, device=device)
+        dcnt_b = torch.zeros(((b_sz + 15) // 16,), dtype=torch.int32, device=device)
         pack_b = torch.empty((b_sz, 4), dtype=torch.float32, device=device)
         torch.ops.hy41_sm121.dfly_out_proj_add_top2_ptpc_bf16(
             low_b, slot_sc, 2, ow_f8, ows, obias, base_b, alive_one, cta_b, dcnt_b, 60416, v_loc, pack_b
         )
         assert int(dcnt_b.abs().max().item()) == 0
+        # Verify 0-ULP batch invariance across TC m16n8k16 (B=2..19) against B=2,
+        # and tight value agreement against B=1 SIMT kernel.
+        cta_2 = torch.empty((2, 64, 4), dtype=torch.float32, device=device)
+        dcnt_2 = torch.zeros((1,), dtype=torch.int32, device=device)
+        pack_2 = torch.empty((2, 4), dtype=torch.float32, device=device)
         for r in range(b_sz):
-            cta_1 = torch.empty((1, 64, 4), dtype=torch.float32, device=device)
-            dcnt_1 = torch.zeros((1,), dtype=torch.int32, device=device)
-            pack_1 = torch.empty((1, 4), dtype=torch.float32, device=device)
+            low_pair = torch.cat([low_b[r : r + 1], low_b[0:1]], dim=0).contiguous()
+            base_pair = torch.cat([base_b[r : r + 1], base_b[0:1]], dim=0).contiguous()
             torch.ops.hy41_sm121.dfly_out_proj_add_top2_ptpc_bf16(
-                low_b[r : r + 1],
-                slot_sc,
-                2,
-                ow_f8,
-                ows,
-                obias,
-                base_b[r : r + 1],
-                alive_one,
-                cta_1,
-                dcnt_1,
-                60416,
-                v_loc,
-                pack_1,
+                low_pair, slot_sc, 2, ow_f8, ows, obias, base_pair, alive_one, cta_2, dcnt_2, 60416, v_loc, pack_2
             )
             assert torch.equal(
-                pack_b[r].view(torch.int32), pack_1[0].view(torch.int32)
-            ), f"DFly batched8 vs B=1 0-ULP mismatch at B={b_sz}, row={r}"
+                pack_b[r].view(torch.int32), pack_2[0].view(torch.int32)
+            ), f"DFly TC m16n8k16 0-ULP batch-invariance mismatch at B={b_sz}, row={r}"
+            if r == 0:
+                cta_1 = torch.empty((1, 64, 4), dtype=torch.float32, device=device)
+                dcnt_1 = torch.zeros((1,), dtype=torch.int32, device=device)
+                pack_1 = torch.empty((1, 4), dtype=torch.float32, device=device)
+                torch.ops.hy41_sm121.dfly_out_proj_add_top2_ptpc_bf16(
+                    low_b[0:1], slot_sc, 2, ow_f8, ows, obias, base_b[0:1], alive_one, cta_1, dcnt_1, 60416, v_loc, pack_1
+                )
+                assert abs(float(pack_b[0, 0].item()) - float(pack_1[0, 0].item())) <= 2e-2
+                assert abs(float(pack_b[0, 2].item()) - float(pack_1[0, 2].item())) <= 2e-2
 
         pack_dead = torch.zeros_like(pack_b)
         torch.ops.hy41_sm121.dfly_out_proj_add_top2_ptpc_bf16(
@@ -2588,6 +2589,17 @@ def test_wave16_unified_ops(device: torch.device) -> None:
             ref_r = torch.matmul(probs, k_nope_deq[idx_v].float()).to(torch.bfloat16)
             assert (out_log[r].float() - ref_r.float()).abs().max().item() < 3e-2
 
+    # Also test all -1 row (num_active == 0) and non-64 block_size (block_size=32, stride=32)
+    q_empty = (torch.randn((2, 32, 576), device=device) * 0.4).to(torch.bfloat16)
+    sinks32 = torch.randn((32,), dtype=torch.float32, device=device)
+    log_all_neg = torch.full((2, 64), -1, dtype=torch.int32, device=device)
+    log_all_neg[1, :8] = torch.arange(0, 8, dtype=torch.int32, device=device)
+    out_b32 = torch.empty((2, 32, 512), dtype=torch.bfloat16, device=device)
+    torch.ops.hy41_sm121.sink_mla_extend_logical_bf16(
+        q_empty, kv_rows, log_all_neg, req_ids[:2], bt, sinks32, out_b32, sm_scale, 32, 32
+    )
+    assert out_b32[0].abs().max().item() == 0.0 and not torch.isnan(out_b32).any()
+
     # 2. ihc_boundary_h3072_hc4_fp8_bf16 (0-ULP bit-identity with ihc_boundary + per_token_fp8_quant, with & without hidden_out)
     t_rows = 25
     res_in = torch.randn((t_rows, 4, 3072), dtype=torch.bfloat16, device=device)
@@ -2625,6 +2637,21 @@ def test_wave16_unified_ops(device: torch.device) -> None:
         assert torch.equal(q_f.view(torch.uint8), q_ref.view(torch.uint8))
         assert torch.equal(s_f, s_ref)
 
+    # Layer-0 carry=None path (x=None, post=None, residual_out=None)
+    h_l0 = torch.empty_like(h_ref)
+    p_l0 = torch.empty_like(p_ref)
+    q_l0 = torch.empty_like(q_ref)
+    s_l0 = torch.empty_like(s_ref)
+    torch.ops.hy41_sm121.ihc_boundary_h3072_hc4_bf16(
+        res_in, None, None, ihc_w, hc_sc, hc_bs, nw3072, 2.0, 1e-6, 0.0, 1e-6, 1e-6, True, None, h_l0, p_l0
+    )
+    torch.ops.hy41_sm121.per_token_fp8_quant_bf16(h_l0, q_ref, s_ref)
+    torch.ops.hy41_sm121.ihc_boundary_h3072_hc4_fp8_bf16(
+        res_in, None, None, ihc_w, hc_sc, hc_bs, nw3072, 2.0, 1e-6, 0.0, 1e-6, 1e-6, True, None, None, p_l0, q_l0, s_l0
+    )
+    assert torch.equal(q_l0.view(torch.uint8), q_ref.view(torch.uint8))
+    assert torch.equal(s_l0, s_ref)
+
     # 3. clamped_swiglu_fp8_quant_bf16 (0-ULP unclamped & clamped, strided dg_out[:, 1536:] & all reg specializations)
     for inter_dim, lim in ((768, 0.0), (1536, 10.0), (4608, 0.0), (9216, 0.0), (1024, 10.0)):
         m_sw = 19
@@ -2655,15 +2682,17 @@ def test_wave16_unified_ops(device: torch.device) -> None:
     g1 = torch.randn((23, 3072), dtype=torch.bfloat16, device=device)
     g2 = torch.randn((23, 3072), dtype=torch.bfloat16, device=device)
     for use_g2 in (False, True):
-        out_n = g0.clone()
-        torch.ops.hy41_sm121.add_rmsnorm_h3072_bf16(out_n, g1, g2 if use_g2 else None, nw3072, 1e-6)
-        s_bf16 = (g0.float() + g1.float()).to(torch.bfloat16)
-        if use_g2:
-            s_bf16 = (s_bf16.float() + g2.float()).to(torch.bfloat16)
-        sf = s_bf16.float()
-        ref_n = ((sf * torch.rsqrt((sf * sf).mean(dim=-1, keepdim=True) + 1e-6)) * nw3072.float()).to(torch.bfloat16)
-        ulps = (out_n.view(torch.int16) - ref_n.view(torch.int16)).abs().max().item()
-        assert ulps <= 1, f"add_rmsnorm_h3072_bf16 use_g2={use_g2} ulps={ulps}"
+        for nw_opt in (nw3072, None):
+            out_n = g0.clone()
+            torch.ops.hy41_sm121.add_rmsnorm_h3072_bf16(out_n, g1, g2 if use_g2 else None, nw_opt, 1e-6)
+            s_bf16 = (g0.float() + g1.float()).to(torch.bfloat16)
+            if use_g2:
+                s_bf16 = (s_bf16.float() + g2.float()).to(torch.bfloat16)
+            sf = s_bf16.float()
+            normed = sf * torch.rsqrt((sf * sf).mean(dim=-1, keepdim=True) + 1e-6)
+            ref_n = (normed * nw_opt.float() if nw_opt is not None else normed).to(torch.bfloat16)
+            ulps = (out_n.view(torch.int16) - ref_n.view(torch.int16)).abs().max().item()
+            assert ulps <= 1, f"add_rmsnorm_h3072_bf16 use_g2={use_g2} nw={nw_opt is not None} ulps={ulps}"
 
     # 5. dfly_out_proj_add_top2_ptpc_bf16 (SM121 m16n8k16 Tensor-Core path for B = 2, 4, 8, 16, 19, 64)
     v_loc = 4112
@@ -2692,6 +2721,23 @@ def test_wave16_unified_ops(device: torch.device) -> None:
         torch.ops.hy41_sm121.dfly_local_add_top2_bf16(base, delta_ref, 1.0, 60416, v_loc, pack_ref)
         assert (pack_tc[:, 0] - pack_ref[:, 0]).abs().max().item() <= 2e-2
         assert (pack_tc[:, 2] - pack_ref[:, 2]).abs().max().item() <= 2e-2
+
+        # Verify exact Top-2 IDs and lowest-ID tie-breaking on GPU (including v_small=325 with num_tiles==0 CTAs)
+        if b_sz in (2, 19):
+            v_sm = 325
+            low_t = torch.zeros((b_sz, 128), dtype=torch.bfloat16, device=device)
+            base_t = torch.full((b_sz, v_sm), -5.0, dtype=torch.bfloat16, device=device)
+            base_t[:, 17] = 3.5
+            base_t[:, 201] = 3.5
+            base_t[:, 300] = 2.0
+            pack_t = torch.empty((b_sz, 4), dtype=torch.float32, device=device)
+            torch.ops.hy41_sm121.dfly_out_proj_add_top2_ptpc_bf16(
+                low_t, None, 0, w_fp8[:v_sm].contiguous(), w_sc[:v_sm].contiguous(), None, base_t, alive_on,
+                cta_scratch[:b_sz], done_cnt[:b_sz], 60416, v_sm, pack_t,
+            )
+            assert int(done_cnt[:b_sz].abs().max().item()) == 0
+            assert (pack_t[:, 1].view(torch.int32) == 60416 + 17).all().item()
+            assert (pack_t[:, 3].view(torch.int32) == 60416 + 201).all().item()
 
         # Verify alive_flag == 0 fast early exit
         pack_dead = torch.zeros_like(pack_tc)

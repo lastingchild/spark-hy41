@@ -802,6 +802,28 @@ def test_p5b_multi_request_ytree_hooks_and_compaction() -> None:
     hooks_src = (REPO_ROOT / "patches" / "apply_hy41_hooks.py").read_text(encoding="utf-8")
     assert "for warm_n in (8, 32, 64):" in sa_src
     assert "for _warm_n in (8, 32, 64):" in hooks_src
+    # Ensure indexpool_prepare captures HAS_YTREE=True for varlen FULL CGs (batch==8, tokens<=32)
+    assert "_hy41_yt_g = tokens <= 32" in hooks_src
+    assert "_hy41_yt_q = tokens <= 32" in hooks_src
+    assert "(batch <= 4) and (tokens <= 32)" not in hooks_src
+    # Ensure engram_ops _patch_once idempotency marker matches the multi-req body
+    assert '"yt_base = ytree_state_ptr + tl.where(in_yt, request, 0) * 8"' in hooks_src
+    # Ensure verify_stochastic_ytree supports T=0.0 greedy rows in mixed C=2..4 batches
+    assert "self._stoch_arg = torch.empty(" in yt_src
+    assert "is_greedy = raw_temp <= 0.0" in yt_src
+    assert "logits_processors" in yt_src
+    # Ensure swiglu_fp8_quant_reg_bf16_kernel omits , 2 launch_bounds cap to avoid I=4608/9216 spill
+    cu_src = (REPO_ROOT / "csrc" / "hy41_sm121_ops.cu").read_text(encoding="utf-8")
+    assert "__launch_bounds__(kThreads) swiglu_fp8_quant_reg_bf16_kernel(" in cu_src
+    assert "dfly_out_proj_add_top2_ptpc_k128_batched8_bf16_kernel" not in cu_src
+    # Ensure AV cache key includes Humming Stream-K & Wave 16 flags
+    for av_var in (
+        "SPARK_HY41_HUMMING_NO_STREAM_K",
+        "SPARK_HY41_YTREE_MAX_REQS",
+        "SPARK_HY41_DENSE_MLP_SP",
+        "SPARK_HY41_MOE_L2_SUBCHUNK_TAIL",
+    ):
+        assert f'"{av_var}"' in sa_src, f"Missing {av_var} in _AV_KEY_ENV_VARS"
     # Ensure patch_startup_accelerations target anchor in apply_hy41_hooks.py still matches
     # the earlier model_runner replacement verbatim!
     warm_comment = "# Pre-warm HAS_YTREE=True (<=8) and HAS_YTREE=False (>8) Triton kernels before timing"

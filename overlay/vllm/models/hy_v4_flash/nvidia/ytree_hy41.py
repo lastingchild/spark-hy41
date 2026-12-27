@@ -157,6 +157,8 @@ def sampling_params_disallow_ytree(sampling_params: Any) -> bool:
         return True
     if getattr(sampling_params, "logprobs", None) is not None:
         return True
+    if getattr(sampling_params, "logits_processors", None):
+        return True
     return False
 
 
@@ -1344,6 +1346,7 @@ def _ytree_stochastic_lse_block_kernel(
     logits_stride,
     local_max_ptr,          # float32 [num_logits, num_blocks]
     local_sumexp_ptr,       # float32 [num_logits, num_blocks]
+    local_arg_ptr,          # int32 [num_logits, num_blocks]
     local_stride,
     cu_num_logits_ptr,
     idx_mapping_ptr,
@@ -1369,13 +1372,23 @@ def _ytree_stochastic_lse_block_kernel(
             lo = tl.where(take_hi, mid, lo)
             hi = tl.where(take_hi, hi, mid)
         state = tl.load(idx_mapping_ptr + lo)
-        temp = tl.maximum(tl.load(temperature_ptr + state).to(tl.float32), 1e-6)
-        vals = vals * (1.0 / temp)
+        raw_temp = tl.load(temperature_ptr + state).to(tl.float32)
+        vals = tl.where(
+            raw_temp > 0.0,
+            vals * (1.0 / tl.maximum(raw_temp, 1e-6)),
+            vals,
+        )
     vals = tl.where(vals != vals, -float("inf"), vals)
     bmax = tl.max(vals, axis=0)
+    li_g = tl.min(
+        tl.where(m & (vals == bmax), tl.arange(0, VOCAB_BLOCK), VOCAB_BLOCK),
+        axis=0,
+    )
+    barg = blk * VOCAB_BLOCK + tl.where(bmax > -float("inf"), li_g, 0)
     bsum = tl.where(bmax > -float("inf"), tl.sum(tl.exp(vals - bmax), axis=0), 0.0)
     tl.store(local_max_ptr + row * local_stride + blk, bmax)
     tl.store(local_sumexp_ptr + row * local_stride + blk, bsum)
+    tl.store(local_arg_ptr + row * local_stride + blk, barg.to(tl.int32))
 
 
 @triton.jit
@@ -1393,6 +1406,7 @@ def _ytree_stochastic_walk_kernel(
     logits_stride,
     local_max_ptr,          # float32 [num_logits, num_blocks]
     local_sumexp_ptr,       # float32 [num_logits, num_blocks]
+    local_arg_ptr,          # int32 [num_logits, num_blocks]
     local_stride,
     next_primary_ptr,       # int32 [num_logits]
     next_primary_row_ptr,   # int32 [num_logits]
@@ -1415,15 +1429,14 @@ def _ytree_stochastic_walk_kernel(
     max_node = tl.maximum(n_nodes - 1, 0)
     state = tl.load(idx_mapping_ptr + req)
     base_seed = tl.load(seeds_ptr + state)
+    raw_temp = tl.load(temperature_ptr + state).to(tl.float32)
+    is_greedy = raw_temp <= 0.0
     inv_temp = (
-        1.0 / tl.maximum(tl.load(temperature_ptr + state).to(tl.float32), 1e-6)
+        tl.where(is_greedy, 1.0, 1.0 / tl.maximum(raw_temp, 1e-6))
         if APPLY_TEMP
         else 1.0
     )
     prefix_len = tl.load(prefix_lens_ptr + req)
-
-    for col in tl.static_range(0, MAX_DEPTH + 1):
-        tl.store(sampled_ptr + req * sampled_stride + col, -1)
 
     cur = tl.zeros((), dtype=tl.int32)
     acc = tl.zeros((), dtype=tl.int32)
@@ -1445,17 +1458,31 @@ def _ytree_stochastic_walk_kernel(
         a_row = tl.load(next_alt_row_ptr + g_cur, mask=alive, other=-1)
 
         has_edge = alive & (p_tok >= 0) & (p_row > cur)
+        has_alt = has_edge & (a_tok >= 0) & (a_row > cur) & (a_tok != p_tok)
         maxes = tl.load(
             local_max_ptr + g_cur.to(tl.int64) * local_stride + blk_offs,
             mask=blk_mask & has_edge,
             other=-float("inf"),
         )
+        gmax = tl.max(maxes, axis=0)
+        gmax_blk = tl.min(
+            tl.where(blk_mask & (maxes == gmax), blk_offs, PADDED_BLOCKS),
+            axis=0,
+        )
+        gmax_blk = tl.where(gmax > -float("inf"), gmax_blk, 0)
+        greedy_tok = tl.load(
+            local_arg_ptr + g_cur.to(tl.int64) * local_stride + gmax_blk,
+            mask=has_edge & is_greedy,
+            other=-1,
+        )
+        take_p_g = has_edge & (greedy_tok == p_tok)
+        take_a_g = has_alt & (~take_p_g) & (greedy_tok == a_tok)
+
         sums = tl.load(
             local_sumexp_ptr + g_cur.to(tl.int64) * local_stride + blk_offs,
-            mask=blk_mask & has_edge,
+            mask=blk_mask & has_edge & (~is_greedy),
             other=0.0,
         )
-        gmax = tl.max(maxes, axis=0)
         lse = tl.where(
             gmax > -float("inf"),
             gmax + tl.log(tl.sum(sums * tl.exp(maxes - gmax), axis=0)),
@@ -1464,34 +1491,36 @@ def _ytree_stochastic_walk_kernel(
 
         p_logit = tl.load(
             logits_ptr + g_cur.to(tl.int64) * logits_stride + tl.maximum(p_tok, 0),
-            mask=has_edge,
+            mask=has_edge & (~is_greedy),
             other=-float("inf"),
         ).to(tl.float32)
         if APPLY_TEMP:
             p_logit = p_logit * inv_temp
-        p1 = tl.where(has_edge, tl.exp(p_logit - lse), 0.0)
+        p1 = tl.where(has_edge & (~is_greedy), tl.exp(p_logit - lse), 0.0)
 
-        has_alt = has_edge & (a_tok >= 0) & (a_row > cur) & (a_tok != p_tok)
         a_logit = tl.load(
             logits_ptr + g_cur.to(tl.int64) * logits_stride + tl.maximum(a_tok, 0),
-            mask=has_alt,
+            mask=has_alt & (~is_greedy),
             other=-float("inf"),
         ).to(tl.float32)
         if APPLY_TEMP:
             a_logit = a_logit * inv_temp
-        p2 = tl.where(has_alt, tl.exp(a_logit - lse), 0.0)
+        p2 = tl.where(has_alt & (~is_greedy), tl.exp(a_logit - lse), 0.0)
 
         step_pos = (prefix_len + acc).to(tl.int64)
         u = tl_rand32(spec_step_seed(base_seed, 0), step_pos, False)
-        take_p = has_edge & (u < p1)
-        take_a = has_alt & (~take_p) & (u < (p1 + p2))
+        take_p_s = has_edge & (u < p1)
+        take_a_s = has_alt & (~take_p_s) & (u < (p1 + p2))
+
+        take_p = tl.where(is_greedy, take_p_g, take_p_s)
+        take_a = tl.where(is_greedy, take_a_g, take_a_s)
         step_ok = take_p | take_a
 
         emit_tok = tl.where(take_p, p_tok, a_tok).to(tl.int64)
         tl.store(sampled_ptr + req * sampled_stride + acc, emit_tok, mask=step_ok)
         rej_here = alive & (~step_ok)
-        term_m0 = tl.where(rej_here & has_edge, p_tok, term_m0)
-        term_m1 = tl.where(rej_here & has_alt, a_tok, term_m1)
+        term_m0 = tl.where(rej_here & has_edge & (~is_greedy), p_tok, term_m0)
+        term_m1 = tl.where(rej_here & has_alt & (~is_greedy), a_tok, term_m1)
 
         next_cur = tl.where(take_p, p_row, tl.where(take_a, a_row, cur))
         next_acc = tl.where(step_ok, acc + 1, acc)
@@ -1538,25 +1567,35 @@ def _ytree_stochastic_gumbel_block_kernel(
 
     state = tl.load(idx_mapping_ptr + req)
     base_seed = tl.load(seeds_ptr + state)
-    temp = tl.maximum(tl.load(temperature_ptr + state).to(tl.float32), 1e-6)
+    raw_temp = tl.load(temperature_ptr + state).to(tl.float32)
+    is_greedy = raw_temp <= 0.0
+    temp = tl.maximum(raw_temp, 1e-6)
     if APPLY_TEMP:
-        vals = vals * (1.0 / temp)
+        vals = tl.where(is_greedy, vals, vals * (1.0 / temp))
     vals = tl.where((offs == m0) | (offs == m1) | (vals != vals), -float("inf"), vals)
 
-    acc = tl.load(num_sampled_ptr + req) - 1
-    pos = (tl.load(prefix_lens_ptr + req) + acc).to(tl.int64)
-    g_seed = spec_step_seed(base_seed, 1)
-    best_val, local_idx = gumbel_noised_argmax(
-        vals,
-        offs,
-        m,
-        g_seed,
-        pos,
-        temp,
-        IS_DRAFTING=False,
-        USE_FP64=False,
-        APPLY_TEMPERATURE=False,
-    )
+    if is_greedy:
+        best_val = tl.max(vals, axis=0)
+        li_g = tl.min(
+            tl.where(m & (vals == best_val), tl.arange(0, VOCAB_BLOCK), VOCAB_BLOCK),
+            axis=0,
+        )
+        local_idx = tl.where(best_val > -float("inf"), li_g, 0)
+    else:
+        acc = tl.load(num_sampled_ptr + req) - 1
+        pos = (tl.load(prefix_lens_ptr + req) + acc).to(tl.int64)
+        g_seed = spec_step_seed(base_seed, 1)
+        best_val, local_idx = gumbel_noised_argmax(
+            vals,
+            offs,
+            m,
+            g_seed,
+            pos,
+            temp,
+            IS_DRAFTING=False,
+            USE_FP64=False,
+            APPLY_TEMPERATURE=False,
+        )
     best_tok = blk * VOCAB_BLOCK + local_idx
     tl.store(block_max_ptr + req * blk_stride + blk, best_val)
     tl.store(block_arg_ptr + req * blk_stride + blk, best_tok.to(tl.int32))
@@ -1581,7 +1620,11 @@ def _ytree_stochastic_gumbel_reduce_kernel(
     vals = tl.load(block_max_ptr + req * blk_stride + offs, mask=m, other=-float("inf"))
     vals = tl.where(vals != vals, -float("inf"), vals)
     best_val = tl.max(vals, axis=0)
-    best_blk = tl.argmax(vals, axis=0)
+    best_blk = tl.min(
+        tl.where(m & (vals == best_val), offs, PADDED_BLOCKS),
+        axis=0,
+    )
+    best_blk = tl.where(best_val > -float("inf"), best_blk, 0)
     tok = tl.load(block_arg_ptr + req * blk_stride + best_blk).to(tl.int64)
     if best_val == -float("inf"):
         m1 = tl.load(mask_tok1_ptr + req).to(tl.int64)
@@ -1854,6 +1897,9 @@ class Hy41YTreeManager:
         )
         self._stoch_sum = torch.empty(
             (YTREE_MAX_TOKENS, 256), dtype=torch.float32, device=device
+        )
+        self._stoch_arg = torch.empty(
+            (YTREE_MAX_TOKENS, 256), dtype=torch.int32, device=device
         )
         self._stoch_blk_max = torch.empty(
             (YTREE_MAX_REQS, 256), dtype=torch.float32, device=device
@@ -2366,8 +2412,8 @@ class Hy41YTreeManager:
         max_depth = self.num_draft_steps if is_ytree else self.max_verify_steps
         out_cols = self.max_verify_steps + 1
 
-        sampled = input_batch.cu_num_logits.new_empty(
-            (num_reqs, out_cols), dtype=torch.int64
+        sampled = input_batch.cu_num_logits.new_full(
+            (num_reqs, out_cols), -1, dtype=torch.int64
         )
         num_sampled = input_batch.cu_num_logits.new_empty(
             (num_reqs,), dtype=torch.int32
@@ -2637,9 +2683,11 @@ class Hy41YTreeManager:
             HAS_SPARSE_TOP8=has_sp,
         )
 
-        pack = self._local_stoch_pack_buf[:num_logits, :pack_width]
-        if not pack.is_contiguous():
-            pack = pack.contiguous()
+        pack = (
+            self._local_stoch_pack_buf.view(-1)[: num_logits * pack_width].view(
+                num_logits, pack_width
+            )
+        )
         _tp_local_stochastic_pack_kernel[(num_logits,)](
             local_logits,
             local_logits.stride(0),
@@ -2683,8 +2731,8 @@ class Hy41YTreeManager:
 
         max_depth = self.num_draft_steps if is_ytree else self.max_verify_steps
         out_cols = self.max_verify_steps + 1
-        sampled = input_batch.cu_num_logits.new_empty(
-            (num_reqs, out_cols), dtype=torch.int64
+        sampled = input_batch.cu_num_logits.new_full(
+            (num_reqs, out_cols), -1, dtype=torch.int64
         )
         num_sampled = input_batch.cu_num_logits.new_empty(
             (num_reqs,), dtype=torch.int32
@@ -2761,6 +2809,7 @@ class Hy41YTreeManager:
             processed_logits.stride(0),
             self._stoch_max,
             self._stoch_sum,
+            self._stoch_arg,
             self._stoch_max.stride(0),
             input_batch.cu_num_logits,
             input_batch.idx_mapping,
@@ -2772,8 +2821,8 @@ class Hy41YTreeManager:
         )
 
         out_cols = self.max_verify_steps + 1
-        sampled = input_batch.cu_num_logits.new_empty(
-            (num_reqs, out_cols), dtype=torch.int64
+        sampled = input_batch.cu_num_logits.new_full(
+            (num_reqs, out_cols), -1, dtype=torch.int64
         )
         num_sampled = input_batch.cu_num_logits.new_empty(
             (num_reqs,), dtype=torch.int32
@@ -2799,6 +2848,7 @@ class Hy41YTreeManager:
             processed_logits.stride(0),
             self._stoch_max,
             self._stoch_sum,
+            self._stoch_arg,
             self._stoch_max.stride(0),
             self.next_primary,
             self.next_primary_row,
