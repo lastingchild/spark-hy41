@@ -2753,6 +2753,88 @@ def test_wave16_unified_ops(device: torch.device) -> None:
     print("[PASS] Wave 16 logical MLA extend, fused iHC+FP8, SwiGLU+FP8, add_rmsnorm, & Tensor-Core DFly Top-2 (B=2..64)")
 
 
+
+
+def test_wave18_phase1_zero_unpack_ops(device: torch.device) -> None:
+    torch.manual_seed(20261227)
+    # 1. unpack_quant_swa_prefix_fp8_ds_mla_hy41: 0-ULP byte-exact match vs unpack_bf16 + per_token_fp8_quant
+    num_reqs = 4
+    block_size = 64
+    block_stride_rows = 128
+    num_phys_blocks = 24
+    total_phys_rows = num_phys_blocks * block_stride_rows
+    kv_rows = torch.randint(0, 256, (total_phys_rows, 656), dtype=torch.uint8, device=device)
+    # Populate realistic positive finite scales at bytes [512:528] and BF16 rope at [528:656]
+    scales_view = kv_rows[:, 512:528].view(torch.float32)
+    scales_view.copy_(torch.rand_like(scales_view) * 0.08 + 1e-4)
+    # Avoid random FP8 NaN code 0x7F/0xFF in payload bytes [0:512] while testing full finite dynamic range
+    fp8_raw = kv_rows[:, :512]
+    nan_mask = (fp8_raw & 0x7F) == 0x7F
+    fp8_raw.masked_fill_(nan_mask, 0x7E)
+    # Zero out one physical row completely to test exact 1e-12f zero-row scale clamping
+    kv_rows[block_stride_rows * 3 + 5, :512].zero_()
+
+    bt_full = torch.tensor(
+        [
+            [2, 5, 8, 11, -1, 0],
+            [1, 3, 7, 9, 13, 15],
+            [4, -1, 6, 10, 12, 14],
+            [0, 16, 17, 18, 19, 20],
+        ],
+        dtype=torch.int32,
+        device=device,
+    )
+    # Non-contiguous block_table slice along dim 0 (stride(1) == 1, stride(0) == 8)
+    bt_pad = torch.full((num_reqs, 8), -1, dtype=torch.int32, device=device)
+    bt_pad[:, :6].copy_(bt_full)
+    bt = bt_pad[:, :6]
+
+    qsl = torch.tensor([0, 128, 128, 640, 1024], dtype=torch.int32, device=device)
+    # req 0: ctx=0 (no prefix), req 1: ql=0 (inactive), req 2: ctx=195 (<511), req 3: ctx=700 (>511)
+    sl = torch.tensor([128, 300, 195 + 512, 700 + 384], dtype=torch.int32, device=device)
+    prefix_cap = 512
+    win_m1 = 511
+    p_rows = num_reqs * prefix_cap
+
+    ref_kv_c = torch.empty((p_rows, 512), dtype=torch.bfloat16, device=device)
+    ref_k_pe = torch.empty((p_rows, 64), dtype=torch.bfloat16, device=device)
+    ref_fp8 = torch.empty((p_rows, 512), dtype=torch.float8_e4m3fn, device=device)
+    ref_sc = torch.empty((p_rows, 1), dtype=torch.float32, device=device)
+    torch.ops.hy41_sm121.unpack_swa_prefix_fp8_ds_mla_bf16(
+        kv_rows, bt, qsl, sl, ref_kv_c, ref_k_pe, block_size, block_stride_rows, prefix_cap, win_m1
+    )
+    torch.ops.hy41_sm121.per_token_fp8_quant_bf16(ref_kv_c, ref_fp8, ref_sc)
+
+    got_fp8 = torch.empty_like(ref_fp8)
+    got_sc = torch.empty_like(ref_sc)
+    got_k_pe = torch.empty_like(ref_k_pe)
+    torch.ops.hy41_sm121.unpack_quant_swa_prefix_fp8_ds_mla_hy41(
+        kv_rows, bt, qsl, sl, got_fp8, got_sc, got_k_pe, block_size, block_stride_rows, prefix_cap, win_m1
+    )
+    assert torch.equal(got_fp8.view(torch.uint8), ref_fp8.view(torch.uint8)), "SWA direct FP8 payload mismatch"
+    assert torch.equal(got_sc.view(torch.int32), ref_sc.view(torch.int32)), "SWA direct FP8 scale mismatch"
+    assert torch.equal(got_k_pe.view(torch.int16), ref_k_pe.view(torch.int16)), "SWA direct k_pe mismatch"
+
+    # 2. unpack_moe_sp_route_hy41: 0-ULP route unpack across non-multiple-of-32 row counts & strided pack_in
+    for m_rows in (1, 31, 32, 33, 193, 517):
+        slab = torch.randn((m_rows, 1664), dtype=torch.bfloat16, device=device)
+        pack_strided = slab[:, :1600]  # stride(0) == 1664 (% 8 == 0)
+        lat_src = torch.randn((m_rows, 1536), dtype=torch.bfloat16, device=device)
+        tw_src = torch.rand((m_rows, 16), dtype=torch.float32, device=device)
+        ti_src = torch.randint(0, 512, (m_rows, 16), dtype=torch.int32, device=device)
+        pack_contig = torch.empty((m_rows, 1600), dtype=torch.bfloat16, device=device)
+        torch.ops.hy41_sm121.pack_moe_sp_latent_route_hy41(lat_src, tw_src, ti_src, pack_contig)
+        pack_strided.copy_(pack_contig)
+
+        tw_got = torch.empty_like(tw_src)
+        ti_got = torch.empty_like(ti_src)
+        torch.ops.hy41_sm121.unpack_moe_sp_route_hy41(pack_strided, tw_got, ti_got)
+        assert torch.equal(tw_got.view(torch.int32), tw_src.view(torch.int32))
+        assert torch.equal(ti_got, ti_src)
+        assert torch.equal(pack_strided[:, :1536].view(torch.int16), lat_src.view(torch.int16))
+    print("[PASS] Wave 18 Phase 1 unpack_quant_swa_prefix_fp8_ds_mla_hy41 & unpack_moe_sp_route_hy41 (0-ULP)")
+
+
 def main() -> None:
     so_arg = sys.argv[1] if len(sys.argv) > 1 else None
     _load_ops(so_arg)
@@ -2783,7 +2865,8 @@ def main() -> None:
     test_wave13_direct_humming_prefill_moe_w4a8_w4a4(dev)
     test_wave15_prefill_overhaul_ops(dev)
     test_wave16_unified_ops(dev)
-    print("All 29 SM121 CUDA kernel numerical parity tests PASSED.")
+    test_wave18_phase1_zero_unpack_ops(dev)
+    print("All 30 SM121 CUDA kernel numerical parity tests PASSED.")
 
 
 if __name__ == "__main__":

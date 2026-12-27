@@ -1,0 +1,49 @@
+# Wave 18 Phase 1 — `100% 0-ULP` Zero-Unpack & Full-Overlap Prefill Overhaul
+
+- **Base Commit**: `origin/wave16` (`b2954cb`, post-Wave 16.1 locked-clock silicon calibration)
+- **Target Hardware**: `2x NVIDIA DGX Spark (GB10, SM121a / ARM64, 48 SMs, 24 MiB L2, 128 GB LPDDR5X @ 245 GB/s, dual-rail 200GbE ConnectX-7 RoCEv2)`, `TP=2`, `ENABLE_EXPERT_PARALLEL=0`
+- **Hard Gates**: Strict `0-ULP` mathematical parity across all active Phase 1 paths, `STACK = 0, LOCAL = 0` (`--max-spills 0`) on all AOT CUDA kernels, zero conflict with parallel Wave 17 speculative-decoding work (`ytree_hy41.py` / drafter hooks untouched).
+
+---
+
+## 1. Zero-Decompression / Zero-Unpack `0-ULP` Pillars (`Z1`, `Z2b`, `W18-P3`)
+
+1. **`Z1` — Zero-Unpack Strided `pack_full[:, :1536]` MoE Input (`SPARK_HY41_MOE_ZERO_UNPACK=1`)**:
+   - `moe_prefill_w4a4_hy41` and `moe_prefill_w4a8_hy41` natively accept `16B`-row-aligned strided BF16 inputs (`x.stride(1) == 1 && (x.stride(0) & 7) == 0`).
+   - Since `pack_full` (`[M, 1600]` BF16) already has `stride(0) == 1600` (`3,200 B/row = 200 * 16 B`), `unpack_moe_sp_route_hy41` (`32` rows/CTA, `256` threads) unpacks only the `128 B/row` routing metadata (`pack_full[:, 1536:1600]` -> `topk_w_full`, `topk_id_full`) and hands `pack_full[:, :1536]` directly to `run_routed_experts_window_hy41`.
+   - Cuts per-layer MoE unpack DRAM traffic by `25x` (`100.8 MB -> 4.1 MB/layer` @ `16K`, `-31.7 GB` @ `128K`, `-50.4 MiB/rank` peak buffer) with strict `0-ULP` bit-identity.
+
+2. **`Z2b` — Single-Pass Register `fp8_ds_mla -> per_token_fp8` SWA Prefix (`SPARK_HY41_SWA_PREFIX_DIRECT_FP8=1`)**:
+   - `unpack_quant_swa_prefix_fp8_ds_mla_hy41` (`__launch_bounds__(64, 8)`) loads `656 B` `fp8_ds_mla` prefix records, rounds `fp8 * scale_128` to BF16 in registers (`dequant_fp8x8_bf16_round_f32_hy41`), reduces `amax` across two warps in shared memory, and directly emits `[p_rows, 512]` `float8_e4m3fn` + `[p_rows, 1]` `float32` scale + `[p_rows, 64]` BF16 `k_pe`.
+   - Eliminates `210` intermediate `[p_rows, 512]` BF16 `p_kv_c` DRAM writes/reads and `210` kernel launches on `128K` chunked prefill while matching `unpack_swa_prefix_fp8_ds_mla_bf16 + per_token_fp8_quant_bf16` byte-for-byte (`0-ULP`, including `1e-12f` zero-row clamp).
+
+3. **`W18-P3` — Intermediate-Chunk Dead Collective Elimination & Quarter-Split Zero-`cat` (`SPARK_HY41_SP_SKIP_INTERMEDIATE_GATHER=1`)**:
+   - On intermediate prefill chunks (`logits_indices.numel() == 0` with `prompt_logprobs` OFF and `not dummy_run`), zero logits are sampled and speculative drafting does not run; skipping the unread `12`-layer `topk_snapshot` AllGathers and Layer-41 `sp_final_gather_bf16` removes `13` blocking RoCE collectives per intermediate chunk (`-91` blocking collectives @ `128K`, `-39` @ `64K`, `-13` @ `32K`).
+   - Eliminates Rank-1 `q12_quant` / `q12_weights` `torch.cat` (`36.7 MB`/layer), `topk_q12` copyback (`33.6 MB`/layer), and redundant `-1` fills on peer-overwritten halves of `my_topk_padded`.
+
+---
+
+## 2. Full Communication-Compute Overlap Pillars (`O1`, `O2`, `O3-AG/RS`, `O4`)
+
+1. **Async P2P Swap Engine (`sp_p2p_swap_async_begin_bf16` / `sp_p2p_swap_async_finish_bf16`, `SPARK_HY41_ASYNC_SP_P2P=1`)**:
+   - Dispatches `> 4 MiB` symmetric TP=2 swaps onto `0-SM DirectMesh` (`p2p_exchange_many_async`) with zero extra buffer allocation, and `<= 4 MiB` swaps onto `oneshot_ag`, with strict `try/finally(..., discard=True)` exception safety.
+
+2. **`O1` + `O2` + `O4` — `12`-Layer Sparse MLA Full Async Overlap (`SPARK_HY41_SPARSE_OVERLAP=1`)**:
+   - **`O4`**: Moves `indexer.query_projection`, `indexer.head_weight_projection`, and `quantize_query` inside the `kv_pack` async AllGather window (`+0.53 ms/layer` overlap budget).
+   - **`O1`**: Overlaps Quarter-Split Swap 1 (`tx_idx_q`) behind local `Q0` (Rank 0) / local `Q2` (Rank 1) DeepGEMM `IndexPool` scoring, and overlaps Quarter-Split Swap 2 (`topk_for_peer`) behind `W_UK/W_UV` hoisting + early `[mla_uk_cat -> sink_mla_extend_logical -> mla_uv]` on already-ready un-swapped local rows (`-192` blocking swaps @ `128K`).
+   - **`O2`**: Overlaps `600`-row Balance Swap 1 (`tx_ext`) behind the remaining un-swapped local rows' `32h` extend, and Balance Swap 2 (`rx_attn`) behind per-row `fused_sigmoid_gate_mul_fp8_quant_bf16` on all non-swapped rows (`-24` blocking swaps on `4K..16K` and chunk 0).
+
+3. **`O3-AG` + `O3-RS` — `41`-Layer MoE Zero-Byte Slab Triple & Dual-Window Overlap (`SPARK_HY41_MOE_AG_OVERLAP_GUP=1`)**:
+   - `compact_hy41_prefill_weights` packs `[down (1536) ; own_gup (1536) ; peer_gup (1536)]` contiguously in the 256-MiB zero-hole slab (`0 B` extra memory), exposing both `moe_layer._hy41_down_gup_w_col` (`[:3072].t()`) and `sh._hy41_sp_both_gup_w_col` (`[1536:].t()`).
+   - **`O3-AG`**: Runs `down + router + pack` first to launch `sp_allgather_async_begin_bf16(pack_half)` `~0.51 ms` earlier, hiding merged `[own_gup ; peer_gup]` (`N=3072`) + `2x SwiGLU+FP8` (`~1.17 ms`) behind the `26.3 MB` (`~1.20 ms`) RoCE wire.
+   - **`O3-RS`**: Moves `act1 @ W_down1` (`residual=shared_half`) inside the `rs_state` window before `sp_reducescatter_plain_finish_bf16`, doubling ReduceScatter compute hiding (`0.26 -> 0.52 ms/layer`).
+
+---
+
+## 3. Preserved Wave 18 Phase 2 Backlog (Kept Intact)
+
+- **`W18-P1` / `Z2a`**: `42`-layer `mrope_norm -> 656 B fp8_ds_mla` direct register quantization, zero-math paged scatter, and causal-asymmetric SWA KV exchange (`-41%` KV wire, `0-ULP`).
+- **`W18-P4` / `O5` / `Z4`**: `4`-layer `FlashEngram` (`L1, 11, 21, 31`) cross-layer aux-stream DRAM gather + `0-SM DirectMesh` prefetch behind `L0, 10, 20, 30` MLP + 2-pointer zero-`cat` FP8 quant (`0-ULP`).
+- **`Z3`**: `41`-layer `LatentUpProjection` direct FP8 load + in-register `rn_bf16(fp8 * ws)` Tensor-Core W8A16 residual kernel (`-7.74 GB` & `-328` dequant launches @ `128K`).
+- **`Z5`**: `PROFILE=reference` `moe_w4a8` per-warp in-register `NVFP4 * rel -> E4M3` unpack eliminating `4.5 KiB` `smB_fp8` SMEM round-trip & inner-loop `__syncthreads()` (`0-ULP` vs `W4A8`).
+- **`W18-Track B`**: Opt-in `SPARK_HY41_MOE_W2_BUF_FP8=0` (`buf1536` FP8 compression, `-264 GB` @ `128K`, gated by Tier-3 TF Bounded KLD).

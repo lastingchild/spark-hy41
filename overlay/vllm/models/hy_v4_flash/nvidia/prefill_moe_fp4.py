@@ -1133,7 +1133,7 @@ def run_routed_experts_window_hy41(
             and (out_win.stride(0) & 7) == 0
             and (int(out_win.data_ptr()) & 15) == 0
         )
-        target_out = out_win if can_inplace_out else torch.empty_like(x_win)
+        target_out = out_win if can_inplace_out else x_win.new_empty(x_win.shape)
         assert target_out is not None
         if _try_run_direct_sm121_prefill_moe_window(
             routed_exp, x_win, topk_w_win, topk_id_win, target_out
@@ -1142,6 +1142,9 @@ def run_routed_experts_window_hy41(
                 out_win.copy_(target_out)
                 return out_win
             return target_out
+
+    # Ensure contiguous input for external Humming / TileLang fallback tiers when x_win is a strided view
+    x_contig = x_win if x_win.is_contiguous() else x_win.contiguous()
 
     # Tier 1: Zero-copy Dual-LayerConfig Humming (W4A4 / W4A8 sharing W4A16 weight tensors)
     pf_hum_mk = getattr(routed_exp, "_hy41_prefill_humming_kernel", None)
@@ -1152,7 +1155,7 @@ def run_routed_experts_window_hy41(
         and not torch.cuda.is_current_stream_capturing()
     ):
         res = pf_hum_mk.apply(
-            hidden_states=x_win,
+            hidden_states=x_contig,
             w1=routed_exp.w13_weight,
             w2=routed_exp.w2_weight,
             topk_weights=topk_w_win,
@@ -1176,10 +1179,10 @@ def run_routed_experts_window_hy41(
         target_out = (
             out_win
             if (out_win is not None and out_win.is_contiguous())
-            else torch.empty_like(x_win)
+            else x_contig.new_empty(x_contig.shape)
         )
         if _try_run_tilelang_packed_fp4_window(
-            routed_exp, x_win, topk_w_win, topk_id_win, target_out
+            routed_exp, x_contig, topk_w_win, topk_id_win, target_out
         ):
             if out_win is not None and target_out.data_ptr() != out_win.data_ptr():
                 out_win.copy_(target_out)
@@ -1192,7 +1195,7 @@ def run_routed_experts_window_hy41(
     else:
         ids_in = topk_id_win
     res = routed_exp.forward_modular(
-        x=x_win,
+        x=x_contig,
         topk_weights=topk_w_win,
         topk_ids=ids_in,
     )

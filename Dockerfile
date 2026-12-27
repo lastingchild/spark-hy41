@@ -381,6 +381,8 @@ for op_name in (
     "ihc_boundary_h3072_hc4_fp8_bf16",
     "clamped_swiglu_fp8_quant_bf16",
     "add_rmsnorm_h3072_bf16",
+    "unpack_quant_swa_prefix_fp8_ds_mla_hy41",
+    "unpack_moe_sp_route_hy41",
     "roce_oneshot_allreduce_rmsnorm_ihc_boundary_h3072_hc4_bf16",
     "router_gemm_topk16_512_bf16",
     "dfly_lc_dual_rmsnorm_cat_bf16",
