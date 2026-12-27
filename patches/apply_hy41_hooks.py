@@ -2208,10 +2208,11 @@ def patch_hy41_models(vllm_root: Path) -> None:
         "                    next_has_engram = (\n"
         "                        next_idx < self.end_layer and next_idx in hash_indices\n"
         "                    )\n"
-        "                    if not use_sp and next_has_engram and num_toks <= 64:\n"
+        "                    if next_has_engram:\n"
         "                        arm_engram_lookup_prefetch(\n"
         "                            self.layers[next_idx].engram_layer,\n"
         "                            hashes[hash_indices[next_idx]],\n"
+        "                            use_sp=use_sp,\n"
         "                        )\n"
         "                    _glp_steers_mlp = (\n"
         "                        self.glp is not None\n"
@@ -3846,7 +3847,11 @@ def patch_sm121_layer_kernels(vllm_root: Path) -> None:
         "        from vllm.models.hy_v4_flash.nvidia.sm121_ops import (\n"
         "            set_active_engram_layer as _hy41_set_eng,\n"
         "        )\n"
-        "        _hy41_set_eng(self)",
+        "        _hy41_set_eng(\n"
+        "            self,\n"
+        "            hashes,\n"
+        "            sequence_parallel=bool(sequence_parallel and local.tp_size == 2),\n"
+        "        )",
     )
     _patch_once(
         p_eng,

@@ -71,14 +71,20 @@ _PENDING_FUSED_ROUTER: (
     tuple[torch.Tensor, torch.Tensor, torch.Tensor, Any] | None
 ) = None
 _ACTIVE_ENGRAM_LAYER: Any = None
+_ACTIVE_ENGRAM_FULL_HASHES: torch.Tensor | None = None
+_ACTIVE_ENGRAM_SP: bool = False
 _ENGRAM_PREFETCH_STREAM_CACHE: dict[
     int, tuple[torch.cuda.Stream, torch.cuda.Event, torch.cuda.Event]
 ] = {}
 _ENGRAM_PREFETCH_BUF_CACHE: dict[int, torch.Tensor] = {}
-_ARMED_ENGRAM_PREFETCH: tuple[Any, torch.Tensor] | None = None
+_ENGRAM_PREFILL_PREFETCH_BUF_CACHE: dict[int, torch.Tensor] = {}
+_ARMED_ENGRAM_PREFETCH: tuple[Any, torch.Tensor, bool] | None = None
 _INFLIGHT_ENGRAM_PREFETCH: (
     tuple[Any, int, tuple[int, ...], tuple[int, ...], torch.Tensor, torch.cuda.Event]
     | None
+) = None
+_INFLIGHT_ENGRAM_SP_P2P: (
+    tuple[Any, int, int, torch.Tensor, tuple[Any, ...]] | None
 ) = None
 _ENABLE_MOE_SWIGLU: bool = _parse_flag("SPARK_HY41_SM121_MOE_SWIGLU", "1")
 _ENABLE_IHC_BOUNDARY: bool = _parse_flag("SPARK_HY41_SM121_IHC_BOUNDARY", "1")
@@ -204,6 +210,22 @@ _ENABLE_SP_SKIP_INTERMEDIATE_GATHER: bool = _parse_flag(
 _ENABLE_ASYNC_SP_P2P: bool = _parse_flag("SPARK_HY41_ASYNC_SP_P2P", "1")
 _ENABLE_SPARSE_OVERLAP: bool = _parse_flag("SPARK_HY41_SPARSE_OVERLAP", "1")
 _ENABLE_MOE_AG_OVERLAP_GUP: bool = _parse_flag("SPARK_HY41_MOE_AG_OVERLAP_GUP", "1")
+_ENABLE_DIRECT_KV_FP8_DS_MLA: bool = _parse_flag(
+    "SPARK_HY41_DIRECT_KV_FP8_DS_MLA", "1"
+)
+_FP8_DS_MLA_SCALE_MODE_ENV: str = (
+    os.environ.get("SPARK_HY41_FP8_DS_MLA_SCALE_MODE", "auto").strip().lower()
+)
+_FP8_DS_MLA_SCALE_MODE_CACHE: dict[int, int] = {}
+_ENABLE_ENGRAM_PREFILL_OVERLAP: bool = _parse_flag(
+    "SPARK_HY41_ENGRAM_PREFILL_OVERLAP", "1"
+)
+_ENABLE_LATENT_UP_RS_OVERLAP: bool = _parse_flag(
+    "SPARK_HY41_LATENT_UP_RS_OVERLAP", "1"
+)
+_LATENT_UP_DIRECT_W8A16_MAX_M: int = max(
+    0, _parse_int("SPARK_HY41_LATENT_UP_DIRECT_W8A16_MAX_M", 0)
+)
 _ARMED_IHC_FP8: tuple[bool, bool] | None = None
 _LAST_IHC_PREQUANT: (
     tuple[int, int, torch.Tensor, torch.Tensor, bool]
@@ -886,12 +908,93 @@ def try_fused_sigmoid_gate_mul_bf16(
     return torch.ops.hy41_sm121.fused_sigmoid_gate_mul_bf16(x, gate)
 
 
-def set_active_engram_layer(layer: Any) -> None:
-    global _ACTIVE_ENGRAM_LAYER
+def set_active_engram_layer(
+    layer: Any,
+    full_hashes: torch.Tensor | None = None,
+    *,
+    sequence_parallel: bool = False,
+) -> None:
+    global _ACTIVE_ENGRAM_LAYER, _ACTIVE_ENGRAM_FULL_HASHES, _ACTIVE_ENGRAM_SP
     _ACTIVE_ENGRAM_LAYER = layer
+    _ACTIVE_ENGRAM_FULL_HASHES = full_hashes if layer is not None else None
+    _ACTIVE_ENGRAM_SP = bool(sequence_parallel) if layer is not None else False
 
 
-def arm_engram_lookup_prefetch(engram_layer: Any, hashes: torch.Tensor) -> None:
+def _resolve_engram_local_hashes(
+    engram_layer: Any, hashes: torch.Tensor
+) -> torch.Tensor | None:
+    meta = getattr(engram_layer, "_hy41_lookup_meta", None)
+    if meta is None or hashes.ndim != 2:
+        return None
+    gamma = meta[4]
+    local_heads = int(gamma.shape[0])
+    total_cols = int(hashes.shape[1])
+    if total_cols == local_heads:
+        return hashes
+    head_col_offset = int(meta[6]) if len(meta) > 6 else -1
+    if head_col_offset < 0 and total_cols == 2 * local_heads:
+        try:
+            from vllm.distributed import get_tensor_model_parallel_rank
+
+            head_col_offset = int(get_tensor_model_parallel_rank()) * local_heads
+        except Exception:
+            head_col_offset = -1
+    if head_col_offset < 0 or head_col_offset + local_heads > total_cols:
+        return None
+    return hashes[:, head_col_offset : head_col_offset + local_heads]
+
+
+def _get_engram_prefill_prefetch_buf(
+    device: torch.device, min_rows_even: int, cols: int
+) -> torch.Tensor:
+    dev_idx = (
+        torch.cuda.current_device() if device.index is None else int(device.index)
+    )
+    cap_even = max((int(min_rows_even) + 1) & ~1, 16896)
+    buf = _ENGRAM_PREFILL_PREFETCH_BUF_CACHE.get(dev_idx)
+    if (
+        buf is None
+        or buf.device != device
+        or int(buf.shape[0]) < cap_even
+        or int(buf.shape[1]) != cols
+    ):
+        buf = torch.empty((cap_even, cols), dtype=torch.bfloat16, device=device)
+        _ENGRAM_PREFILL_PREFETCH_BUF_CACHE[dev_idx] = buf
+    return buf
+
+
+def _can_engram_sp_all2all_rows(
+    engram_layer: Any, num_tokens: int, cols: int
+) -> bool:
+    w_col = getattr(engram_layer, "_hy41_sp_proj_full_w_col", None)
+    ws_row = getattr(engram_layer, "_hy41_sp_proj_full_ws_row", None)
+    return (
+        _ENABLE_PREFILL_SP
+        and _ENABLE_ENGRAM_SP_ALL2ALL
+        and engram_layer is not None
+        and num_tokens >= _PREFILL_SP_MIN_M
+        and cols > 0
+        and not torch.cuda.is_current_stream_capturing()
+        and isinstance(w_col, torch.Tensor)
+        and isinstance(ws_row, torch.Tensor)
+        and int(w_col.shape[0]) == 2 * cols
+    )
+
+
+def _discard_inflight_engram_sp_p2p() -> None:
+    global _INFLIGHT_ENGRAM_SP_P2P
+    st = _INFLIGHT_ENGRAM_SP_P2P
+    if st is not None:
+        _INFLIGHT_ENGRAM_SP_P2P = None
+        sp_p2p_swap_async_finish_bf16(st[4], discard=True)
+
+
+def arm_engram_lookup_prefetch(
+    engram_layer: Any,
+    hashes: torch.Tensor,
+    *,
+    use_sp: bool = False,
+) -> None:
     global _ARMED_ENGRAM_PREFETCH
     if (
         not _ENABLE_ENGRAM
@@ -901,60 +1004,79 @@ def arm_engram_lookup_prefetch(engram_layer: Any, hashes: torch.Tensor) -> None:
         or not hashes.is_cuda
         or hashes.ndim != 2
         or int(hashes.shape[0]) <= 0
-        or int(hashes.shape[0]) > 64
         or getattr(engram_layer, "_hy41_lookup_meta", None) is None
     ):
         _ARMED_ENGRAM_PREFETCH = None
         return
-    warmup_wave10_decode_caches(hashes.device)
+    num_tokens = int(hashes.shape[0])
+    is_prefill_overlap = bool(use_sp or num_tokens > 64)
+    if is_prefill_overlap and (
+        not _ENABLE_ENGRAM_PREFILL_OVERLAP or torch.cuda.is_current_stream_capturing()
+    ):
+        _ARMED_ENGRAM_PREFETCH = None
+        return
+    local_hashes = _resolve_engram_local_hashes(engram_layer, hashes)
+    if local_hashes is None or local_hashes.stride(1) != 1:
+        _ARMED_ENGRAM_PREFETCH = None
+        return
+    warmup_wave10_decode_caches(local_hashes.device)
     dev_idx = (
         torch.cuda.current_device()
-        if hashes.device.index is None
-        else int(hashes.device.index)
+        if local_hashes.device.index is None
+        else int(local_hashes.device.index)
     )
     if dev_idx not in _ENGRAM_PREFETCH_STREAM_CACHE:
         _ARMED_ENGRAM_PREFETCH = None
         return
-    buf_key = id(engram_layer)
-    heads = int(hashes.shape[1])
-    if buf_key not in _ENGRAM_PREFETCH_BUF_CACHE:
-        if torch.cuda.is_current_stream_capturing():
-            _ARMED_ENGRAM_PREFETCH = None
-            return
-        _ENGRAM_PREFETCH_BUF_CACHE[buf_key] = torch.empty(
-            (64, heads * 96), dtype=torch.bfloat16, device=hashes.device
-        )
-    _ARMED_ENGRAM_PREFETCH = (engram_layer, hashes)
+    heads = int(local_hashes.shape[1])
+    if is_prefill_overlap:
+        _get_engram_prefill_prefetch_buf(local_hashes.device, num_tokens, heads * 96)
+    else:
+        buf_key = id(engram_layer)
+        if buf_key not in _ENGRAM_PREFETCH_BUF_CACHE:
+            if torch.cuda.is_current_stream_capturing():
+                _ARMED_ENGRAM_PREFETCH = None
+                return
+            _ENGRAM_PREFETCH_BUF_CACHE[buf_key] = torch.empty(
+                (64, heads * 96), dtype=torch.bfloat16, device=local_hashes.device
+            )
+    _ARMED_ENGRAM_PREFETCH = (engram_layer, local_hashes, is_prefill_overlap)
 
 
 def launch_armed_engram_lookup_prefetch() -> bool:
-    """Fork aux stream right before previous layer's MLP RoCE AllReduce to overlap Engram gather."""
+    """Fork aux stream behind previous layer's MLP tail / RoCE collective to overlap Engram gather."""
     global _ARMED_ENGRAM_PREFETCH, _INFLIGHT_ENGRAM_PREFETCH
     armed = _ARMED_ENGRAM_PREFETCH
     _ARMED_ENGRAM_PREFETCH = None
-    if armed is None or _INFLIGHT_ENGRAM_PREFETCH is not None:
+    if armed is None:
         return False
-    engram_layer, hashes = armed
+    if _INFLIGHT_ENGRAM_PREFETCH is not None:
+        stale_out, stale_ev = _INFLIGHT_ENGRAM_PREFETCH[4], _INFLIGHT_ENGRAM_PREFETCH[5]
+        _INFLIGHT_ENGRAM_PREFETCH = None
+        torch.cuda.current_stream(stale_out.device).wait_event(stale_ev)
+    engram_layer, local_hashes, is_prefill_overlap = armed
     meta = getattr(engram_layer, "_hy41_lookup_meta", None)
     if meta is None:
         return False
-    table, scales, vocab_start, vocab_end, gamma, dtype = meta
-    dev = hashes.device
+    table, scales, vocab_start, vocab_end, gamma, dtype = meta[:6]
+    dev = local_hashes.device
     dev_idx = torch.cuda.current_device() if dev.index is None else int(dev.index)
     stream_pack = _ENGRAM_PREFETCH_STREAM_CACHE.get(dev_idx)
-    buf = _ENGRAM_PREFETCH_BUF_CACHE.get(id(engram_layer))
-    num_tokens, heads = int(hashes.shape[0]), int(hashes.shape[1])
-    if (
-        stream_pack is None
-        or buf is None
-        or num_tokens <= 0
-        or num_tokens > 64
-        or buf.shape[1] != heads * 96
-        or dtype != torch.bfloat16
-    ):
+    num_tokens, heads = int(local_hashes.shape[0]), int(local_hashes.shape[1])
+    cols = heads * 96
+    if stream_pack is None or num_tokens <= 0 or dtype != torch.bfloat16:
         return False
+    if is_prefill_overlap:
+        if not _ENABLE_ENGRAM_PREFILL_OVERLAP or torch.cuda.is_current_stream_capturing():
+            return False
+        buf = _get_engram_prefill_prefetch_buf(dev, num_tokens, cols)
+    else:
+        buf = _ENGRAM_PREFETCH_BUF_CACHE.get(id(engram_layer))
+        if buf is None or num_tokens > 64 or int(buf.shape[1]) != cols:
+            return False
     aux_stream, fork_ev, join_ev = stream_pack
     main_stream = torch.cuda.current_stream(dev)
+    m_pad = (num_tokens + 1) & ~1
     out_slice = buf[:num_tokens]
     fork_ev.record(main_stream)
     with torch.cuda.stream(aux_stream):
@@ -962,36 +1084,65 @@ def launch_armed_engram_lookup_prefetch() -> bool:
         torch.ops.hy41_sm121.engram_lookup_norm_bf16(
             table,
             scales,
-            hashes,
+            local_hashes,
             int(vocab_start),
             int(vocab_end),
             gamma,
             float(torch.finfo(torch.float32).eps),
             out_slice,
         )
+        if is_prefill_overlap and m_pad > num_tokens:
+            buf[num_tokens:m_pad].zero_()
         join_ev.record(aux_stream)
     _INFLIGHT_ENGRAM_PREFETCH = (
         engram_layer,
-        int(hashes.data_ptr()),
-        tuple(int(x) for x in hashes.shape),
-        tuple(int(x) for x in hashes.stride()),
-        out_slice,
+        int(local_hashes.data_ptr()),
+        tuple(int(x) for x in local_hashes.shape),
+        tuple(int(x) for x in local_hashes.stride()),
+        buf[:m_pad] if is_prefill_overlap else out_slice,
         join_ev,
     )
     return True
 
 
 def settle_engram_lookup_prefetch() -> None:
-    """Ensure any forked auxiliary stream always rejoins the main stream (CUDA Graph capture invariant)."""
-    global _ARMED_ENGRAM_PREFETCH, _INFLIGHT_ENGRAM_PREFETCH, _ACTIVE_ENGRAM_LAYER
+    """Ensure any forked auxiliary stream or async Engram P2P swap rejoins cleanly."""
+    global _ARMED_ENGRAM_PREFETCH, _INFLIGHT_ENGRAM_PREFETCH
+    global _ACTIVE_ENGRAM_LAYER, _ACTIVE_ENGRAM_FULL_HASHES, _ACTIVE_ENGRAM_SP
     _ARMED_ENGRAM_PREFETCH = None
     _ACTIVE_ENGRAM_LAYER = None
+    _ACTIVE_ENGRAM_FULL_HASHES = None
+    _ACTIVE_ENGRAM_SP = False
+    _discard_inflight_engram_sp_p2p()
     inflight = _INFLIGHT_ENGRAM_PREFETCH
     if inflight is not None:
         _INFLIGHT_ENGRAM_PREFETCH = None
         out_slice = inflight[4]
         join_ev = inflight[5]
         torch.cuda.current_stream(out_slice.device).wait_event(join_ev)
+
+
+def _begin_engram_sp_p2p_from_even_buf(
+    engram_layer: Any,
+    x_even: torch.Tensor,
+    num_tokens: int,
+) -> None:
+    global _INFLIGHT_ENGRAM_SP_P2P
+    from vllm.distributed import get_tensor_model_parallel_rank
+
+    _discard_inflight_engram_sp_p2p()
+    m_half = int(x_even.shape[0]) // 2
+    rank = int(get_tensor_model_parallel_rank())
+    own_half = x_even[:m_half] if rank == 0 else x_even[m_half : 2 * m_half]
+    to_peer = x_even[m_half : 2 * m_half] if rank == 0 else x_even[:m_half]
+    p2p_state = sp_p2p_swap_async_begin_bf16(to_peer)
+    _INFLIGHT_ENGRAM_SP_P2P = (
+        engram_layer,
+        int(x_even[:num_tokens].data_ptr()),
+        num_tokens,
+        own_half,
+        p2p_state,
+    )
 
 
 def try_engram_lookup_norm_bf16(
@@ -1004,7 +1155,7 @@ def try_engram_lookup_norm_bf16(
     dtype: torch.dtype,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor | None:
-    """Zero-spill SM121 FlashEngram table gather + FP8 dequant + per-head RMSNorm."""
+    """Zero-spill SM121 FlashEngram table gather + FP8 dequant + per-head RMSNorm (with O5a/O5b overlap)."""
     if not _ENABLE_ENGRAM or not has_sm121_op(
         "engram_lookup_norm_bf16"
     ):
@@ -1033,11 +1184,38 @@ def try_engram_lookup_norm_bf16(
         or scales.numel() != table.shape[0]
     ):
         return None
-    global _INFLIGHT_ENGRAM_PREFETCH
-    num_tokens, heads = hashes.shape
+    global _ARMED_ENGRAM_PREFETCH, _INFLIGHT_ENGRAM_PREFETCH, _INFLIGHT_ENGRAM_SP_P2P
+    num_tokens, heads = int(hashes.shape[0]), int(hashes.shape[1])
+    cols = heads * 96
+    eps_f32 = float(torch.finfo(torch.float32).eps)
     active_eng = _ACTIVE_ENGRAM_LAYER
     if active_eng is not None:
-        if getattr(active_eng, "_hy41_lookup_meta", None) is None and not torch.cuda.is_current_stream_capturing():
+        if _ARMED_ENGRAM_PREFETCH is not None and _ARMED_ENGRAM_PREFETCH[0] is active_eng:
+            _ARMED_ENGRAM_PREFETCH = None
+        full_h = _ACTIVE_ENGRAM_FULL_HASHES
+        head_col_offset = -1
+        if (
+            isinstance(full_h, torch.Tensor)
+            and full_h.is_cuda
+            and full_h.device == hashes.device
+            and full_h.dtype == torch.int32
+            and full_h.ndim == 2
+            and int(full_h.shape[0]) == num_tokens
+            and full_h.stride() == hashes.stride()
+        ):
+            byte_off = int(hashes.data_ptr()) - int(full_h.data_ptr())
+            if byte_off >= 0 and (byte_off & 3) == 0:
+                cand_off = byte_off >> 2
+                if cand_off + heads <= int(full_h.shape[1]):
+                    head_col_offset = cand_off
+        elif int(hashes.shape[1]) == heads:
+            head_col_offset = 0
+
+        cur_meta = getattr(active_eng, "_hy41_lookup_meta", None)
+        if not torch.cuda.is_current_stream_capturing() and (
+            cur_meta is None
+            or (len(cur_meta) > 6 and int(cur_meta[6]) < 0 and head_col_offset >= 0)
+        ):
             active_eng._hy41_lookup_meta = (
                 table,
                 scales,
@@ -1045,18 +1223,20 @@ def try_engram_lookup_norm_bf16(
                 int(vocab_end),
                 gamma,
                 dtype,
+                int(head_col_offset),
             )
             warmup_wave10_decode_caches(hashes.device)
             if _ENABLE_ENGRAM_PREFETCH and id(active_eng) not in _ENGRAM_PREFETCH_BUF_CACHE:
                 _ENGRAM_PREFETCH_BUF_CACHE[id(active_eng)] = torch.empty(
-                    (64, int(heads) * 96),
+                    (64, cols),
                     dtype=torch.bfloat16,
                     device=hashes.device,
                 )
+
         inflight = _INFLIGHT_ENGRAM_PREFETCH
         if inflight is not None:
             _INFLIGHT_ENGRAM_PREFETCH = None
-            eng_obj, h_ptr, h_shape, h_stride, pref_out, join_ev = inflight
+            eng_obj, h_ptr, h_shape, h_stride, pref_buf, join_ev = inflight
             torch.cuda.current_stream(hashes.device).wait_event(join_ev)
             if (
                 eng_obj is active_eng
@@ -1064,16 +1244,113 @@ def try_engram_lookup_norm_bf16(
                 and tuple(int(x) for x in hashes.shape) == h_shape
                 and tuple(int(x) for x in hashes.stride()) == h_stride
             ):
-                return pref_out
+                if (
+                    _ACTIVE_ENGRAM_SP
+                    and _ENABLE_ENGRAM_PREFILL_OVERLAP
+                    and _can_engram_sp_all2all_rows(active_eng, num_tokens, cols)
+                    and int(pref_buf.shape[0]) == ((num_tokens + 1) & ~1)
+                ):
+                    _begin_engram_sp_p2p_from_even_buf(
+                        active_eng, pref_buf, num_tokens
+                    )
+                return pref_buf[:num_tokens]
+
+        # O5b: Un-prefetched SP prefill split-gather — gather peer half first, start 0-SM
+        # DirectMesh P2P swap immediately, then gather own half behind the active RoCE wire!
+        if (
+            _ACTIVE_ENGRAM_SP
+            and _ENABLE_ENGRAM_PREFILL_OVERLAP
+            and _can_engram_sp_all2all_rows(active_eng, num_tokens, cols)
+        ):
+            from vllm.distributed import get_tensor_model_parallel_rank
+
+            _discard_inflight_engram_sp_p2p()
+            m_pad = (num_tokens + 1) & ~1
+            m_half = m_pad // 2
+            rank = int(get_tensor_model_parallel_rank())
+            x_even = torch.empty(
+                (m_pad, cols), dtype=torch.bfloat16, device=hashes.device
+            )
+            if m_pad > num_tokens:
+                x_even[num_tokens:m_pad].zero_()
+            if rank == 0:
+                peer_valid = num_tokens - m_half
+                if peer_valid > 0:
+                    torch.ops.hy41_sm121.engram_lookup_norm_bf16(
+                        table,
+                        scales,
+                        hashes[m_half:num_tokens],
+                        int(vocab_start),
+                        int(vocab_end),
+                        gamma,
+                        eps_f32,
+                        x_even[m_half:num_tokens],
+                    )
+                p2p_state = sp_p2p_swap_async_begin_bf16(x_even[m_half:m_pad])
+                try:
+                    torch.ops.hy41_sm121.engram_lookup_norm_bf16(
+                        table,
+                        scales,
+                        hashes[:m_half],
+                        int(vocab_start),
+                        int(vocab_end),
+                        gamma,
+                        eps_f32,
+                        x_even[:m_half],
+                    )
+                except Exception:
+                    sp_p2p_swap_async_finish_bf16(p2p_state, discard=True)
+                    raise
+                own_half = x_even[:m_half]
+            else:
+                torch.ops.hy41_sm121.engram_lookup_norm_bf16(
+                    table,
+                    scales,
+                    hashes[:m_half],
+                    int(vocab_start),
+                    int(vocab_end),
+                    gamma,
+                    eps_f32,
+                    x_even[:m_half],
+                )
+                p2p_state = sp_p2p_swap_async_begin_bf16(x_even[:m_half])
+                try:
+                    own_valid = num_tokens - m_half
+                    if own_valid > 0:
+                        torch.ops.hy41_sm121.engram_lookup_norm_bf16(
+                            table,
+                            scales,
+                            hashes[m_half:num_tokens],
+                            int(vocab_start),
+                            int(vocab_end),
+                            gamma,
+                            eps_f32,
+                            x_even[m_half:num_tokens],
+                        )
+                except Exception:
+                    sp_p2p_swap_async_finish_bf16(p2p_state, discard=True)
+                    raise
+                own_half = x_even[m_half:m_pad]
+
+            out_view = x_even[:num_tokens]
+            _INFLIGHT_ENGRAM_SP_P2P = (
+                active_eng,
+                int(out_view.data_ptr()),
+                num_tokens,
+                own_half,
+                p2p_state,
+            )
+            return out_view
+
     if out is None:
         out = torch.empty(
-            (num_tokens, heads * 96), dtype=torch.bfloat16, device=hashes.device
+            (num_tokens, cols), dtype=torch.bfloat16, device=hashes.device
         )
     elif (
         not out.is_cuda
         or not out.is_contiguous()
         or out.dtype != torch.bfloat16
-        or out.shape != (num_tokens, heads * 96)
+        or out.shape != (num_tokens, cols)
     ):
         return None
 
@@ -1084,7 +1361,7 @@ def try_engram_lookup_norm_bf16(
         int(vocab_start),
         int(vocab_end),
         gamma,
-        float(torch.finfo(torch.float32).eps),
+        eps_f32,
         out,
     )
     return out
@@ -2910,6 +3187,26 @@ def try_linear_prefill_w8a8_bf16(
         or not residual.is_contiguous()
     ):
         return None
+    # Z3: Optional direct rn_bf16(fp8 * ws) Tensor-Core W8A16 + fused residual for small M
+    if (
+        residual is not None
+        and _LATENT_UP_DIRECT_W8A16_MAX_M > 0
+        and rows <= _LATENT_UP_DIRECT_W8A16_MAX_M
+        and n_dim * k_dim <= 3072 * 1536
+        and (k_dim & 63) == 0
+        and w_col.stride() == (1, k_dim)
+        and (int(x_2d.stride(0)) & 7) == 0
+        and (int(x_2d.data_ptr()) & 15) == 0
+        and (int(residual.data_ptr()) & 15) == 0
+        and has_sm121_op("linear_w8a16_bf16round_res_hy41")
+    ):
+        w_row_c = w_col.t()
+        if w_row_c.is_contiguous() and (int(w_row_c.data_ptr()) & 15) == 0:
+            res_2d = residual.view(rows, n_dim)
+            torch.ops.hy41_sm121.linear_w8a16_bf16round_res_hy41(
+                x_2d, w_row_c, ws_row.view(-1), bias, res_2d, res_2d
+            )
+            return residual
     # For LatentUpProjection ([1536 -> 3072] + in-place residual, 9.0 MiB BF16 L2-resident),
     # 1x L2 dequant + cuBLAS addmm_ beats W8A8 + separate residual.add_ by -26.4 ms/16K and is 0-ULP W8A16 exact.
     if (
@@ -3685,6 +3982,7 @@ def sp_reducescatter_rmsnorm_bf16(
 ) -> torch.Tensor:
     """3-phase SparkNet ABI v10 TP=2 ReduceScatter + optional fused H=3072 Sandwich RMSNorm."""
     assert x_full.ndim == 2
+    launch_armed_engram_lookup_prefetch()
     rows, cols = x_full.shape
     if (rows & 1) != 0:
         x_even = torch.empty((rows + 1, cols), dtype=x_full.dtype, device=x_full.device)
@@ -4251,12 +4549,78 @@ def can_engram_sp_all2all(engram_layer: Any, x: torch.Tensor) -> bool:
     )
 
 
+def _quantize_cat2_and_run_engram_w8a8_bf16(
+    x_r0_half: torch.Tensor,
+    x_r1_half: torch.Tensor,
+    w_col: torch.Tensor,
+    ws_row: torch.Tensor,
+    w_row: torch.Tensor | None,
+    bias: torch.Tensor | None,
+) -> torch.Tensor | None:
+    m_half, k_tp = int(x_r0_half.shape[0]), int(x_r0_half.shape[1])
+    k_full = 2 * k_tp
+    n_dim = int(w_col.shape[1])
+    if (
+        _ENABLE_PREFILL_DENSE_W8A8
+        and m_half >= _PREFILL_W8A8_MIN_M
+        and (k_tp & 7) == 0
+        and (k_full & 15) == 0
+        and (n_dim & 15) == 0
+        and x_r0_half.stride(1) == 1
+        and x_r1_half.stride(1) == 1
+        and w_col.is_cuda
+        and w_col.dtype == torch.float8_e4m3fn
+        and w_col.shape == (k_full, n_dim)
+        and w_col.stride(0) == 1
+        and (int(w_col.data_ptr()) & 15) == 0
+        and (int(w_col.stride(1)) & 15) == 0
+        and ws_row.is_cuda
+        and ws_row.dtype == torch.float32
+        and ws_row.shape == (1, n_dim)
+        and ws_row.is_contiguous()
+        and (
+            bias is None
+            or (
+                bias.is_cuda
+                and bias.dtype == torch.bfloat16
+                and bias.is_contiguous()
+                and bias.numel() == n_dim
+            )
+        )
+        and has_sm121_op("per_token_fp8_quant_cat2_bf16_hy41")
+    ):
+        xq = torch.empty(
+            (m_half, k_full), dtype=torch.float8_e4m3fn, device=x_r0_half.device
+        )
+        xs = torch.empty(
+            (m_half, 1), dtype=torch.float32, device=x_r0_half.device
+        )
+        torch.ops.hy41_sm121.per_token_fp8_quant_cat2_bf16_hy41(
+            x_r0_half, x_r1_half, xq, xs
+        )
+        return _run_rowwise_w8a8_gemm_bf16(xq, xs, w_col, ws_row, bias=bias)
+
+    x_cat_half = torch.cat([x_r0_half, x_r1_half], dim=-1)
+    out_half = try_linear_prefill_w8a8_bf16(x_cat_half, w_col, ws_row, bias=bias)
+    if out_half is None and w_row is not None:
+        out_half = try_linear_w8a16_ptpc_bf16(
+            x_cat_half, w_row, ws_row.view(-1), bias=bias
+        )
+    return out_half
+
+
 def run_engram_sp_all2all_proj_bf16(
     engram_layer: Any,
     x: torch.Tensor,
 ) -> torch.Tensor | None:
-    """1/20-wire pre-`proj` `[M/2, 768]` All-to-All + local `[M/2, 1536 -> 15360]` W8A8 `proj`."""
+    """1/20-wire pre-`proj` `[M/2, 768]` async P2P + 0-`torch.cat` `Z4` W8A8 `proj`."""
+    global _INFLIGHT_ENGRAM_SP_P2P
+    inflight_p2p = _INFLIGHT_ENGRAM_SP_P2P
+    if inflight_p2p is not None:
+        _INFLIGHT_ENGRAM_SP_P2P = None
     if not can_engram_sp_all2all(engram_layer, x):
+        if inflight_p2p is not None:
+            sp_p2p_swap_async_finish_bf16(inflight_p2p[4], discard=True)
         return None
     w_col: torch.Tensor = engram_layer._hy41_sp_proj_full_w_col
     ws_row: torch.Tensor = engram_layer._hy41_sp_proj_full_ws_row
@@ -4266,7 +4630,37 @@ def run_engram_sp_all2all_proj_bf16(
     bias: torch.Tensor | None = getattr(engram_layer, "_hy41_sp_proj_full_bias", None)
     rows, k_tp = int(x.shape[0]), int(x.shape[1])
     if int(w_col.shape[0]) != 2 * k_tp:
+        if inflight_p2p is not None:
+            sp_p2p_swap_async_finish_bf16(inflight_p2p[4], discard=True)
         return None
+
+    from vllm.distributed import get_tensor_model_parallel_rank
+
+    rank = int(get_tensor_model_parallel_rank())
+    if (
+        inflight_p2p is not None
+        and inflight_p2p[0] is engram_layer
+        and inflight_p2p[1] == int(x.data_ptr())
+        and inflight_p2p[2] == rows
+    ):
+        own_half = inflight_p2p[3]
+        p2p_state: tuple[Any, ...] | None = inflight_p2p[4]
+        try:
+            _p2p, p2p_state = p2p_state, None
+            from_peer = sp_p2p_swap_async_finish_bf16(_p2p)
+            assert from_peer is not None
+            x_r0_half = own_half if rank == 0 else from_peer
+            x_r1_half = from_peer if rank == 0 else own_half
+            return _quantize_cat2_and_run_engram_w8a8_bf16(
+                x_r0_half, x_r1_half, w_col, ws_row, w_row, bias
+            )
+        finally:
+            if p2p_state is not None:
+                sp_p2p_swap_async_finish_bf16(p2p_state, discard=True)
+
+    if inflight_p2p is not None:
+        sp_p2p_swap_async_finish_bf16(inflight_p2p[4], discard=True)
+
     m_pad = (rows + 1) & ~1
     if m_pad != rows:
         x_even = x.new_empty((m_pad, k_tp))
@@ -4274,15 +4668,43 @@ def run_engram_sp_all2all_proj_bf16(
         x_even[rows:].zero_()
     else:
         x_even = x if x.is_contiguous() else x.contiguous()
-
-    x_r0_half, x_r1_half = sp_p2p_exchange_half_bf16(x_even)
-    x_cat_half = torch.cat([x_r0_half, x_r1_half], dim=-1)
-    out_half = try_linear_prefill_w8a8_bf16(x_cat_half, w_col, ws_row, bias=bias)
-    if out_half is None and w_row is not None:
-        out_half = try_linear_w8a16_ptpc_bf16(
-            x_cat_half, w_row, ws_row.view(-1), bias=bias
+    m_half = m_pad // 2
+    own_half = x_even[:m_half] if rank == 0 else x_even[m_half:m_pad]
+    to_peer = x_even[m_half:m_pad] if rank == 0 else x_even[:m_half]
+    p2p_state = sp_p2p_swap_async_begin_bf16(to_peer)
+    try:
+        _p2p, p2p_state = p2p_state, None
+        from_peer = sp_p2p_swap_async_finish_bf16(_p2p)
+        assert from_peer is not None
+        x_r0_half = own_half if rank == 0 else from_peer
+        x_r1_half = from_peer if rank == 0 else own_half
+        return _quantize_cat2_and_run_engram_w8a8_bf16(
+            x_r0_half, x_r1_half, w_col, ws_row, w_row, bias
         )
-    return out_half
+    finally:
+        if p2p_state is not None:
+            sp_p2p_swap_async_finish_bf16(p2p_state, discard=True)
+
+
+def run_engram_sp_split_lookup_proj_bf16(
+    engram_layer: Any,
+    local_hashes: torch.Tensor,
+) -> torch.Tensor | None:
+    """Standalone end-to-end O5a/O5b + Z4 FlashEngram SP lookup + async P2P + cat2 W8A8 proj."""
+    meta = getattr(engram_layer, "_hy41_lookup_meta", None)
+    if meta is None:
+        return None
+    table, scales, vocab_start, vocab_end, gamma, dtype = meta[:6]
+    set_active_engram_layer(engram_layer, local_hashes, sequence_parallel=True)
+    try:
+        x = try_engram_lookup_norm_bf16(
+            table, scales, local_hashes, vocab_start, vocab_end, gamma, dtype
+        )
+        if x is None:
+            return None
+        return run_engram_sp_all2all_proj_bf16(engram_layer, x)
+    finally:
+        set_active_engram_layer(None)
 
 
 def _get_sp_final_gather_offs64(device: torch.device, dtype: torch.dtype) -> torch.Tensor:
@@ -4629,6 +5051,230 @@ def can_swa_sp_full_heads(attn_layer: Any, full_num_tokens: int) -> bool:
     return can_swa_sink_mha_prefill(mla_attn, meta, num_actual)
 
 
+def _detect_vllm_fp8_ds_mla_scale_mode(device: torch.device) -> int:
+    """Self-verifying boot probe matching upstream vLLM `concat_and_cache_mla` byte-for-byte.
+
+    Returns:
+      `0`: raw `fmaxf(max_abs / 448.0f, FLT_MIN)` scale (`0-ULP` verified)
+      `1`: `exp2f(ceilf(log2f(fmaxf(max_abs / 448.0f, 1e-4f))))` scale (`0-ULP` verified)
+      `-1`: fail-closed fallback to legacy BF16 `mla_attn.update_kv_cache`
+    """
+    mode_env = _FP8_DS_MLA_SCALE_MODE_ENV
+    if mode_env in ("flt_min", "0", "raw"):
+        return 0
+    if mode_env in ("pow2", "1", "ue8m0"):
+        return 1
+    if mode_env in ("off", "disable", "disabled", "-1"):
+        return -1
+
+    dev_idx = -1 if device.index is None else int(device.index)
+    cached = _FP8_DS_MLA_SCALE_MODE_CACHE.get(dev_idx)
+    if cached is not None:
+        return cached
+    if (
+        not device.type == "cuda"
+        or torch.cuda.is_current_stream_capturing()
+        or not has_sm121_op("fused_mrope_norm_hy41_bf16")
+        or not has_sm121_op("fused_mrope_norm_kv_fp8_ds_mla_hy41")
+    ):
+        return -1
+
+    cache_ops = getattr(torch.ops, "_C_cache_ops", None)
+    concat_fn = getattr(cache_ops, "concat_and_cache_mla", None) if cache_ops is not None else None
+    if concat_fn is None:
+        _FP8_DS_MLA_SCALE_MODE_CACHE[dev_idx] = -1
+        return -1
+
+    try:
+        g = torch.Generator(device="cpu")
+        g.manual_seed(18022026)
+        q_c = torch.randn((4, 1024), generator=g, dtype=torch.float32).to(
+            device=device, dtype=torch.bfloat16
+        )
+        kv_lora = (
+            torch.randn((4, 576), generator=g, dtype=torch.float32) * 3.7
+        ).to(device=device, dtype=torch.bfloat16)
+        kv_lora[1, :512].mul_(1e-5)
+        kv_lora[2, :512].zero_()
+        q_nw = torch.ones((1024,), dtype=torch.bfloat16, device=device)
+        kv_nw = torch.linspace(0.5, 1.5, 512, dtype=torch.float32).to(
+            device=device, dtype=torch.bfloat16
+        )
+        rpos = torch.tensor([0, 1, 2, 3], dtype=torch.int64, device=device)
+        cs = torch.randn((8, 64), generator=g, dtype=torch.float32).to(
+            device=device, dtype=torch.float32
+        )
+        q_ref = torch.empty((4, 1024), dtype=torch.bfloat16, device=device)
+        kv_ref = torch.empty((4, 512), dtype=torch.bfloat16, device=device)
+        kpe_ref = torch.empty((4, 1, 64), dtype=torch.bfloat16, device=device)
+        torch.ops.hy41_sm121.fused_mrope_norm_hy41_bf16(
+            q_c, kv_lora, q_nw, kv_nw, rpos, cs, 1e-6, 1e-6, q_ref, kv_ref, kpe_ref
+        )
+
+        kv_cache_ref = torch.zeros((1, 64, 656), dtype=torch.uint8, device=device)
+        slots = torch.tensor([0, 1, 2, 3], dtype=torch.int64, device=device)
+        one_scale = torch.ones((1,), dtype=torch.float32, device=device)
+        concat_fn(kv_ref, kpe_ref, kv_cache_ref, slots, "fp8_ds_mla", one_scale)
+        target_u8 = kv_cache_ref[0, :4]
+
+        q_cand = torch.empty_like(q_ref)
+        pack_cand = torch.empty((4, 656), dtype=torch.uint8, device=device)
+        for cand_mode, pow2_flag in ((0, False), (1, True)):
+            torch.ops.hy41_sm121.fused_mrope_norm_kv_fp8_ds_mla_hy41(
+                q_c,
+                kv_lora,
+                q_nw,
+                kv_nw,
+                rpos,
+                cs,
+                1e-6,
+                1e-6,
+                pow2_flag,
+                q_cand,
+                None,
+                pack_cand,
+            )
+            if torch.equal(q_cand.view(torch.int16), q_ref.view(torch.int16)) and torch.equal(
+                pack_cand, target_u8
+            ):
+                _FP8_DS_MLA_SCALE_MODE_CACHE[dev_idx] = cand_mode
+                return cand_mode
+    except Exception:
+        pass
+
+    _FP8_DS_MLA_SCALE_MODE_CACHE[dev_idx] = -1
+    return -1
+
+
+def _resolve_direct_fp8_ds_mla_kv_target(
+    attn_layer: Any,
+    mla_attn: Any,
+    meta: Any,
+    fwd_ctx: Any,
+    m_half: int,
+    full_num_tokens: int,
+    rope_pos: torch.Tensor,
+    cos_sin: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, int, int, bool] | None:
+    """Validate & return `(kv_u8_rows, layer_slots, block_size, block_stride_rows, pow2_scale)`."""
+    if (
+        not _ENABLE_DIRECT_KV_FP8_DS_MLA
+        or not _ENABLE_MROPE_NORM
+        or m_half <= 0
+        or full_num_tokens <= 0
+        or torch.cuda.is_current_stream_capturing()
+        or not getattr(mla_attn, "use_direct_call", True)
+        or getattr(mla_attn, "kv_cache_dtype", "") != "fp8_ds_mla"
+        or getattr(mla_attn, "hisparse_cache", None) is not None
+        or not has_sm121_op("fused_mrope_norm_kv_fp8_ds_mla_hy41")
+        or not has_sm121_op("scatter_fp8_ds_mla_2half_slots_hy41")
+    ):
+        return None
+    q_lora_rank = int(getattr(attn_layer, "q_lora_rank", 0))
+    q_nw = getattr(getattr(attn_layer, "q_a_layernorm", None), "weight", None)
+    kv_nw = getattr(getattr(attn_layer, "kv_a_layernorm", None), "weight", None)
+    if (
+        q_lora_rank not in (1024, 1536)
+        or not isinstance(q_nw, torch.Tensor)
+        or not isinstance(kv_nw, torch.Tensor)
+        or not q_nw.is_cuda
+        or not kv_nw.is_cuda
+        or q_nw.dtype != torch.bfloat16
+        or kv_nw.dtype != torch.bfloat16
+        or not q_nw.is_contiguous()
+        or not kv_nw.is_contiguous()
+        or int(q_nw.numel()) != q_lora_rank
+        or int(kv_nw.numel()) != 512
+        or not rope_pos.is_cuda
+        or rope_pos.ndim != 1
+        or not rope_pos.is_contiguous()
+        or int(rope_pos.shape[0]) < m_half
+        or rope_pos.dtype not in (torch.int64, torch.int32)
+        or not cos_sin.is_cuda
+        or cos_sin.ndim != 2
+        or int(cos_sin.shape[0]) <= 0
+        or int(cos_sin.shape[1]) != 64
+        or int(cos_sin.stride(1)) != 1
+        or cos_sin.dtype not in (torch.bfloat16, torch.float32)
+    ):
+        return None
+    slot_map_dict = getattr(fwd_ctx, "slot_mapping", None)
+    layer_slots = (
+        slot_map_dict.get(mla_attn.layer_name)
+        if isinstance(slot_map_dict, dict)
+        else slot_map_dict
+    )
+    kv_cache = getattr(mla_attn, "kv_cache", None)
+    block_size = int(getattr(meta, "block_size", 0))
+    if (
+        not isinstance(layer_slots, torch.Tensor)
+        or not layer_slots.is_cuda
+        or not layer_slots.is_contiguous()
+        or layer_slots.ndim != 1
+        or int(layer_slots.shape[0]) < full_num_tokens
+        or layer_slots.dtype not in (torch.int64, torch.int32)
+        or not isinstance(kv_cache, torch.Tensor)
+        or not kv_cache.is_cuda
+        or int(kv_cache.numel()) <= 0
+        or block_size <= 0
+        or block_size > 2147483647
+    ):
+        return None
+    scale_mode = _detect_vllm_fp8_ds_mla_scale_mode(kv_cache.device)
+    if scale_mode < 0:
+        return None
+    try:
+        from vllm.v1.attention.backends.mla.sparse_utils import flat_kv_row_view
+
+        kv_rows_cache, block_stride_rows = flat_kv_row_view(kv_cache, block_size)
+        kv_u8 = kv_rows_cache.view(torch.uint8)
+        bsr = int(block_stride_rows)
+        if (
+            bsr < block_size
+            or bsr > 2147483647
+            or kv_u8.ndim != 2
+            or int(kv_u8.shape[1]) != 656
+            or int(kv_u8.stride(1)) != 1
+            or int(kv_u8.stride(0)) < 656
+            or (int(kv_u8.data_ptr()) & 15) != 0
+            or (int(kv_u8.stride(0)) & 15) != 0
+        ):
+            return None
+        return kv_u8, layer_slots, block_size, bsr, (scale_mode == 1)
+    except Exception:
+        return None
+
+
+def _copy_swa_kpe_range_from_2half_fp8(
+    r0_kpe: torch.Tensor,
+    r1_kpe: torch.Tensor,
+    m_half: int,
+    lo: int,
+    hi: int,
+    dst: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Slice or copy `[lo:hi, 64]` BF16 `k_pe` from 16B-aligned 2-half `fp8_ds_mla` views."""
+    rows = hi - lo
+    if hi <= m_half and dst is None:
+        return r0_kpe[lo:hi]
+    if lo >= m_half and dst is None:
+        return r1_kpe[lo - m_half : hi - m_half]
+    out = (
+        dst
+        if dst is not None
+        else torch.empty((rows, 64), dtype=torch.bfloat16, device=r0_kpe.device)
+    )
+    if hi <= m_half:
+        out.copy_(r0_kpe[lo:hi])
+    elif lo >= m_half:
+        out.copy_(r1_kpe[lo - m_half : hi - m_half])
+    else:
+        n0 = m_half - lo
+        out[:n0].copy_(r0_kpe[lo:m_half])
+        out[n0:rows].copy_(r1_kpe[: hi - m_half])
+    return out
+
+
 def run_swa_sp_full_heads_bf16(
     attn_layer: Any,
     positions: torch.Tensor,
@@ -4636,12 +5282,12 @@ def run_swa_sp_full_heads_bf16(
     full_num_tokens: int,
     llama_4_scaling: Any = None,
 ) -> torch.Tensor:
-    """30-Layer SWA 64-head SP Full-Heads prefill (`0` `[M, 3072]` AG/RS, `1,152 B/tok` KV gather)."""
+    """30-Layer SWA 64-head SP Full-Heads prefill (`W18-P1/Z2a` `656 B/tok + <=576` causal-halo exchange)."""
     from vllm.distributed import get_tensor_model_parallel_rank
     from vllm.forward_context import get_forward_context
     from vllm.models.hy_v4.common.mrope import rope_into, token_rope
 
-    rank = get_tensor_model_parallel_rank()
+    rank = int(get_tensor_model_parallel_rank())
     x_2d = hidden_half.reshape(-1, int(hidden_half.shape[-1]))
     m_half = int(x_2d.shape[0])
     q_row_offset = rank * m_half
@@ -4664,104 +5310,232 @@ def run_swa_sp_full_heads_bf16(
     kv_lora = qg_out[:, q_lora_rank:qkv_n]
     gate_64h = qg_out[:, qkv_n:]
 
-    # 2. Local M/2 fused q_norm + kv_norm + k_pe RoPE into contiguous [m_half, 576] kv_pack
     rotary_emb = attn_layer.rotary_emb
     rope_pos_full, cos_sin = token_rope(
         rotary_emb, positions, rotary_emb._match_cos_sin_cache_dtype(kv_lora)
     )
     rope_pos = sp_shard_positions(rope_pos_full).contiguous()
-    mrope_packed = try_fused_mrope_norm_packed_kv_hy41_bf16(
-        rope_pos,
-        cos_sin,
-        q_c,
-        kv_lora,
-        attn_layer.q_a_layernorm.weight,
-        attn_layer.q_a_layernorm.variance_epsilon,
-        attn_layer.kv_a_layernorm.weight,
-        attn_layer.kv_a_layernorm.variance_epsilon,
-    )
-    if mrope_packed is not None:
-        q_c_normed, kv_pack_half = mrope_packed
-    else:
-        kv_c_raw, k_pe_raw = kv_lora.split([512, 64], dim=-1)
-        q_c_normed = attn_layer.q_a_layernorm(q_c)
-        kv_c_normed_half = attn_layer.kv_a_layernorm(kv_c_raw)
-        k_pe_3d = k_pe_raw.unsqueeze(1).contiguous()
-        rope_into(rope_pos, k_pe_3d, cos_sin, k_pe_3d)
-        kv_pack_half = torch.cat([kv_c_normed_half, k_pe_3d.squeeze(1)], dim=-1)
-
-    # 3. Overlap 1,152 B/tok [kv_c_normed (512) | k_pe (64)] AllGather behind local M/2 64-head q_b_proj + q_pe RoPE
-    ag_state: tuple[Any, ...] | None = sp_allgather_async_begin_bf16(kv_pack_half)
-    del kv_pack_half
-    try:
-        q_flat = try_linear_prefill_w8a8_bf16(
-            q_c_normed,
-            attn_layer._hy41_sp_qb_w_col,
-            attn_layer._hy41_sp_qb_ws_row,
-        )
-        assert q_flat is not None
-        del q_c_normed
-        q_64h = q_flat.view(m_half, 64, 256)
-        q_pe_view = q_64h[..., 192:]
-        if not try_rope_into_hy41_bf16(rope_pos, q_pe_view, cos_sin, q_pe_view):
-            rope_into(rope_pos, q_pe_view, cos_sin, q_pe_view)
-        if llama_4_scaling is not None:
-            if (
-                isinstance(llama_4_scaling, torch.Tensor)
-                and llama_4_scaling.ndim >= 1
-                and int(llama_4_scaling.shape[0]) == full_num_tokens
-            ):
-                sc_half = sp_shard_rows(llama_4_scaling, pad_value=1.0)
-                while sc_half.ndim < q_64h.ndim:
-                    sc_half = sc_half.unsqueeze(-1)
-                q_64h.mul_(sc_half)
-            else:
-                q_64h.mul_(llama_4_scaling)
-
-        # 4. Finish overlapped KV AllGather & update paged fp8_ds_mla KV cache
-        _ag, ag_state = ag_state, None
-        kv_full = sp_allgather_async_finish_bf16(_ag)[:full_num_tokens]
-    finally:
-        if ag_state is not None:
-            sp_allgather_async_finish_bf16(ag_state, discard=True)
-    kv_c_full = kv_full[:, :512]
-    k_pe_full_3d = kv_full[:, 512:].unsqueeze(1)
 
     mla_attn = attn_layer.mla_attn
     fwd_ctx = get_forward_context()
     meta = _lookup_attn_metadata_for_mla(mla_attn)
     assert meta is not None
-    if getattr(mla_attn, "use_direct_call", True):
-        slot_map_dict = fwd_ctx.slot_mapping
-        layer_slots = (
-            slot_map_dict.get(mla_attn.layer_name)
-            if isinstance(slot_map_dict, dict)
-            else slot_map_dict
+
+    direct_kv_target = _resolve_direct_fp8_ds_mla_kv_target(
+        attn_layer,
+        mla_attn,
+        meta,
+        fwd_ctx,
+        m_half,
+        full_num_tokens,
+        rope_pos,
+        cos_sin,
+    )
+
+    kv_full: torch.Tensor | None = None
+    kv_c_buf: torch.Tensor
+    kv_c_base_offset = 0
+    r0_kpe_view: torch.Tensor | None = None
+    r1_kpe_view: torch.Tensor | None = None
+
+    if direct_kv_target is not None:
+        # W18-P1 + Z2a: Pre-quantize 656 B/tok fp8_ds_mla in registers during mrope_norm
+        # and exchange ONLY 656 B/tok + <=576-row causal BF16 halo (-36.8% RoCE wire @ 16K, 0-ULP)!
+        kv_u8_target, layer_slots, block_size_t, bsr_t, pow2_scale = direct_kv_target
+        halo_rows = min(m_half, 576)
+        q_c_normed = torch.empty(
+            (m_half, q_lora_rank), dtype=torch.bfloat16, device=x_2d.device
         )
+        tx_u4 = torch.empty(
+            (m_half * 41 + halo_rows * 64, 8),
+            dtype=torch.bfloat16,
+            device=x_2d.device,
+        )
+        my_fp8_pack = tx_u4[: m_half * 41].view(m_half, 328)
+        if rank == 0:
+            kv_c_buf = torch.empty(
+                (m_half, 512), dtype=torch.bfloat16, device=x_2d.device
+            )
+            kv_bf16_dst = kv_c_buf
+        else:
+            kv_c_buf = torch.empty(
+                (halo_rows + m_half, 512), dtype=torch.bfloat16, device=x_2d.device
+            )
+            kv_bf16_dst = kv_c_buf[halo_rows:]
+
+        torch.ops.hy41_sm121.fused_mrope_norm_kv_fp8_ds_mla_hy41(
+            q_c,
+            kv_lora,
+            attn_layer.q_a_layernorm.weight,
+            attn_layer.kv_a_layernorm.weight,
+            rope_pos,
+            cos_sin,
+            float(attn_layer.q_a_layernorm.variance_epsilon),
+            float(attn_layer.kv_a_layernorm.variance_epsilon),
+            pow2_scale,
+            q_c_normed,
+            kv_bf16_dst,
+            my_fp8_pack,
+        )
+        if halo_rows > 0:
+            if rank == 0:
+                tx_u4[m_half * 41 :].copy_(
+                    kv_c_buf[m_half - halo_rows : m_half].view(halo_rows * 64, 8)
+                )
+            else:
+                tx_u4[m_half * 41 :].zero_()
+
+        p2p_state: tuple[Any, ...] | None = sp_p2p_swap_async_begin_bf16(tx_u4)
+        try:
+            q_flat = try_linear_prefill_w8a8_bf16(
+                q_c_normed,
+                attn_layer._hy41_sp_qb_w_col,
+                attn_layer._hy41_sp_qb_ws_row,
+            )
+            assert q_flat is not None
+            del q_c_normed
+            q_64h = q_flat.view(m_half, 64, 256)
+            q_pe_view = q_64h[..., 192:]
+            if not try_rope_into_hy41_bf16(rope_pos, q_pe_view, cos_sin, q_pe_view):
+                rope_into(rope_pos, q_pe_view, cos_sin, q_pe_view)
+            if llama_4_scaling is not None:
+                if (
+                    isinstance(llama_4_scaling, torch.Tensor)
+                    and llama_4_scaling.ndim >= 1
+                    and int(llama_4_scaling.shape[0]) == full_num_tokens
+                ):
+                    sc_half = sp_shard_rows(llama_4_scaling, pad_value=1.0)
+                    while sc_half.ndim < q_64h.ndim:
+                        sc_half = sc_half.unsqueeze(-1)
+                    q_64h.mul_(sc_half)
+                else:
+                    q_64h.mul_(llama_4_scaling)
+
+            _p2p, p2p_state = p2p_state, None
+            rx_peer = sp_p2p_swap_async_finish_bf16(_p2p)
+            assert rx_peer is not None
+        finally:
+            if p2p_state is not None:
+                sp_p2p_swap_async_finish_bf16(p2p_state, discard=True)
+
+        peer_fp8_pack = rx_peer[: m_half * 41].view(m_half, 328)
+        r0_fp8 = my_fp8_pack if rank == 0 else peer_fp8_pack
+        r1_fp8 = peer_fp8_pack if rank == 0 else my_fp8_pack
+
         mla_attn.prepare_kv_cache_update(meta)
-        mla_attn.update_kv_cache(
-            kv_c_full,
-            k_pe_full_3d,
-            mla_attn.kv_cache,
+        torch.ops.hy41_sm121.scatter_fp8_ds_mla_2half_slots_hy41(
+            r0_fp8,
+            r1_fp8,
+            kv_u8_target,
             layer_slots,
-            meta,
-            mla_attn.kv_cache_dtype,
-            mla_attn._k_scale,
-        )
-        if mla_attn.hisparse_cache is not None:
-            mla_attn.hisparse_cache.finish_kv_update()
-    else:
-        from vllm.model_executor.layers.attention.mla_attention import (
-            _encode_layer_name,
+            full_num_tokens,
+            block_size_t,
+            bsr_t,
         )
 
-        torch.ops.vllm.unified_mla_kv_cache_update(
-            kv_c_full,
-            k_pe_full_3d,
-            _encode_layer_name(mla_attn.layer_name),
-            mla_attn.kv_cache_dtype,
-            mla_attn._k_scale,
+        if rank == 0:
+            kv_c_base_offset = 0
+            r0_kpe_view = my_fp8_pack[:, 264:328]
+            r1_kpe_view = r0_kpe_view  # Rank 0 causal SWA never accesses rows >= m_half
+        else:
+            kv_c_base_offset = m_half - halo_rows
+            if halo_rows > 0:
+                kv_c_buf[:halo_rows].copy_(
+                    rx_peer[m_half * 41 :].view(halo_rows, 512)
+                )
+            # Copy <= 576 halo k_pe rows (<= 72 KiB) so rx_peer DirectMesh view is released immediately.
+            r0_halo_kpe = peer_fp8_pack[m_half - halo_rows : m_half, 264:328].clone()
+            r0_kpe_view = r0_halo_kpe
+            r1_kpe_view = my_fp8_pack[:, 264:328]
+        del rx_peer, peer_fp8_pack, r0_fp8, r1_fp8
+    else:
+        # Legacy fallback: [m_half, 576] BF16 AllGather + update_kv_cache
+        mrope_packed = try_fused_mrope_norm_packed_kv_hy41_bf16(
+            rope_pos,
+            cos_sin,
+            q_c,
+            kv_lora,
+            attn_layer.q_a_layernorm.weight,
+            attn_layer.q_a_layernorm.variance_epsilon,
+            attn_layer.kv_a_layernorm.weight,
+            attn_layer.kv_a_layernorm.variance_epsilon,
         )
+        if mrope_packed is not None:
+            q_c_normed, kv_pack_half = mrope_packed
+        else:
+            kv_c_raw, k_pe_raw = kv_lora.split([512, 64], dim=-1)
+            q_c_normed = attn_layer.q_a_layernorm(q_c)
+            kv_c_normed_half = attn_layer.kv_a_layernorm(kv_c_raw)
+            k_pe_3d = k_pe_raw.unsqueeze(1).contiguous()
+            rope_into(rope_pos, k_pe_3d, cos_sin, k_pe_3d)
+            kv_pack_half = torch.cat([kv_c_normed_half, k_pe_3d.squeeze(1)], dim=-1)
+
+        ag_state: tuple[Any, ...] | None = sp_allgather_async_begin_bf16(kv_pack_half)
+        del kv_pack_half
+        try:
+            q_flat = try_linear_prefill_w8a8_bf16(
+                q_c_normed,
+                attn_layer._hy41_sp_qb_w_col,
+                attn_layer._hy41_sp_qb_ws_row,
+            )
+            assert q_flat is not None
+            del q_c_normed
+            q_64h = q_flat.view(m_half, 64, 256)
+            q_pe_view = q_64h[..., 192:]
+            if not try_rope_into_hy41_bf16(rope_pos, q_pe_view, cos_sin, q_pe_view):
+                rope_into(rope_pos, q_pe_view, cos_sin, q_pe_view)
+            if llama_4_scaling is not None:
+                if (
+                    isinstance(llama_4_scaling, torch.Tensor)
+                    and llama_4_scaling.ndim >= 1
+                    and int(llama_4_scaling.shape[0]) == full_num_tokens
+                ):
+                    sc_half = sp_shard_rows(llama_4_scaling, pad_value=1.0)
+                    while sc_half.ndim < q_64h.ndim:
+                        sc_half = sc_half.unsqueeze(-1)
+                    q_64h.mul_(sc_half)
+                else:
+                    q_64h.mul_(llama_4_scaling)
+
+            _ag, ag_state = ag_state, None
+            kv_full = sp_allgather_async_finish_bf16(_ag)[:full_num_tokens]
+        finally:
+            if ag_state is not None:
+                sp_allgather_async_finish_bf16(ag_state, discard=True)
+        kv_c_buf = kv_full[:, :512]
+        k_pe_full_3d = kv_full[:, 512:].unsqueeze(1)
+
+        if getattr(mla_attn, "use_direct_call", True):
+            slot_map_dict = fwd_ctx.slot_mapping
+            layer_slots = (
+                slot_map_dict.get(mla_attn.layer_name)
+                if isinstance(slot_map_dict, dict)
+                else slot_map_dict
+            )
+            mla_attn.prepare_kv_cache_update(meta)
+            mla_attn.update_kv_cache(
+                kv_c_buf,
+                k_pe_full_3d,
+                mla_attn.kv_cache,
+                layer_slots,
+                meta,
+                mla_attn.kv_cache_dtype,
+                mla_attn._k_scale,
+            )
+            if mla_attn.hisparse_cache is not None:
+                mla_attn.hisparse_cache.finish_kv_update()
+        else:
+            from vllm.model_executor.layers.attention.mla_attention import (
+                _encode_layer_name,
+            )
+
+            torch.ops.vllm.unified_mla_kv_cache_update(
+                kv_c_buf,
+                k_pe_full_3d,
+                _encode_layer_name(mla_attn.layer_name),
+                mla_attn.kv_cache_dtype,
+                mla_attn._k_scale,
+            )
 
     # 5. Window-trimmed 64-head kv_b W8A8 projection (~50% of M rows!) + 64-head sink SWA MHA
     attn_out_64h = torch.empty((m_half, 64, 256), dtype=torch.bfloat16, device=x_2d.device)
@@ -4875,7 +5649,9 @@ def run_swa_sp_full_heads_bf16(
                 new_rows = new_hi - new_lo
                 if new_rows > 0:
                     dst_off = new_lo - buf_kv_lo
-                    kc_new = kv_c_full[new_lo:new_hi]
+                    kc_new = kv_c_buf[
+                        new_lo - kv_c_base_offset : new_hi - kv_c_base_offset
+                    ]
                     kc_q = torch.empty(
                         (new_rows, 512), dtype=torch.float8_e4m3fn, device=x_2d.device
                     )
@@ -4904,9 +5680,25 @@ def run_swa_sp_full_heads_bf16(
                             None,
                         )
                     del kc_q, kc_s
-                    kpe_buf[dst_off : dst_off + new_rows].copy_(
-                        kv_full[new_lo:new_hi, 512:]
-                    )
+                    if kv_full is not None:
+                        kpe_buf[dst_off : dst_off + new_rows].copy_(
+                            kv_full[new_lo:new_hi, 512:]
+                        )
+                    else:
+                        assert r0_kpe_view is not None and r1_kpe_view is not None
+                        if rank == 0:
+                            kpe_buf[dst_off : dst_off + new_rows].copy_(
+                                r0_kpe_view[new_lo:new_hi]
+                            )
+                        else:
+                            _copy_swa_kpe_range_from_2half_fp8(
+                                r0_kpe_view,
+                                r1_kpe_view,
+                                halo_rows,
+                                new_lo - kv_c_base_offset,
+                                new_hi - kv_c_base_offset,
+                                dst=kpe_buf[dst_off : dst_off + new_rows],
+                            )
                     buf_kv_hi = new_hi
 
                 avail_kv = buf_kv_hi - buf_kv_lo
@@ -4929,21 +5721,36 @@ def run_swa_sp_full_heads_bf16(
                 qs_loc = qe_loc
             del kv_buf, kpe_buf
         else:
-            kc_slice = kv_c_full[kv_row_offset:kv_row_end]
-            kpe_slice = kv_full[kv_row_offset:kv_row_end, 512:]
+            kc_slice = kv_c_buf[
+                kv_row_offset - kv_c_base_offset : kv_row_end - kv_c_base_offset
+            ]
             kc_q = torch.empty((kv_rows, 512), dtype=torch.float8_e4m3fn, device=x_2d.device)
             kc_s = torch.empty((kv_rows, 1), dtype=torch.float32, device=x_2d.device)
             torch.ops.hy41_sm121.per_token_fp8_quant_bf16(kc_slice, kc_q, kc_s)
             q_kv_flat = _run_rowwise_w8a8_gemm_bf16(kc_q, kc_s, w_mha_col, ws_mha_row)
             del kc_q, kc_s
             q_kv_nope_v = q_kv_flat.view(kv_rows, 64, 448)
-            kpe_in = (
-                kpe_slice
-                if kpe_slice.stride(1) == 1
-                and (kpe_slice.stride(0) & 7) == 0
-                and (kpe_slice.data_ptr() & 15) == 0
-                else kpe_slice.contiguous()
-            )
+            if kv_full is not None:
+                kpe_slice = kv_full[kv_row_offset:kv_row_end, 512:]
+                kpe_in = (
+                    kpe_slice
+                    if kpe_slice.stride(1) == 1
+                    and (kpe_slice.stride(0) & 7) == 0
+                    and (kpe_slice.data_ptr() & 15) == 0
+                    else kpe_slice.contiguous()
+                )
+            else:
+                assert r0_kpe_view is not None and r1_kpe_view is not None
+                if rank == 0:
+                    kpe_in = r0_kpe_view[kv_row_offset:kv_row_end]
+                else:
+                    kpe_in = _copy_swa_kpe_range_from_2half_fp8(
+                        r0_kpe_view,
+                        r1_kpe_view,
+                        halo_rows,
+                        kv_row_offset - kv_c_base_offset,
+                        kv_row_end - kv_c_base_offset,
+                    )
             torch.ops.hy41_sm121.swa_sink_mha_prefill_bf16_offset(
                 q_64h[:my_valid_rows],
                 q_kv_nope_v,
@@ -5444,71 +6251,15 @@ def run_sparse_sp_full_heads_bf16(
     kv_lora = qg_out[:, q_lora_rank:qkv_n]
     gate_32h = qg_out[:, qkv_n:]
 
-    # 2. Local M/2 fused q_norm + kv_norm + k_pe RoPE + idx_key directly into [m_half, 704] pack_half
+    # 2. Local M/2 fused q_norm + kv_norm + k_pe RoPE + idx_key pack
+    #    W18-P1/Z2a (seq > 2048): direct 912 B/row [fp8_ds_mla (328 BF16 = 656 B) | idx_key (128 BF16 = 256 B)] (-35.2% wire!)
     rotary_emb = attn_layer.rotary_emb
     rope_pos_full, cos_sin = token_rope(
         rotary_emb, positions, rotary_emb._match_cos_sin_cache_dtype(kv_lora)
     )
     rope_pos = sp_shard_positions(rope_pos_full).contiguous()
-    pack_half = torch.empty((m_half, 704), dtype=torch.bfloat16, device=x_2d.device)
-    q_nw = attn_layer.q_a_layernorm.weight
-    kv_nw = attn_layer.kv_a_layernorm.weight
-    if (
-        _ENABLE_MROPE_NORM
-        and has_sm121_op("fused_mrope_norm_hy41_bf16")
-        and q_lora_rank in (1024, 1536)
-        and rope_pos.is_cuda
-        and rope_pos.ndim == 1
-        and rope_pos.is_contiguous()
-        and rope_pos.shape[0] >= m_half
-        and rope_pos.dtype in (torch.int64, torch.int32)
-        and cos_sin.is_cuda
-        and cos_sin.ndim == 2
-        and cos_sin.shape[0] > 0
-        and cos_sin.shape[1] == 64
-        and cos_sin.stride(1) == 1
-        and cos_sin.dtype in (torch.bfloat16, torch.float32)
-        and q_nw.is_cuda
-        and kv_nw.is_cuda
-        and q_nw.dtype == torch.bfloat16
-        and kv_nw.dtype == torch.bfloat16
-        and q_nw.is_contiguous()
-        and kv_nw.is_contiguous()
-        and q_nw.numel() == q_lora_rank
-        and kv_nw.numel() == 512
-    ):
-        q_c_normed = torch.empty(
-            (m_half, q_lora_rank), dtype=torch.bfloat16, device=x_2d.device
-        )
-        if m_half > 0:
-            torch.ops.hy41_sm121.fused_mrope_norm_hy41_bf16(
-                q_c_raw,
-                kv_lora,
-                q_nw,
-                kv_nw,
-                rope_pos,
-                cos_sin,
-                float(attn_layer.q_a_layernorm.variance_epsilon),
-                float(attn_layer.kv_a_layernorm.variance_epsilon),
-                q_c_normed,
-                pack_half[:, :512],
-                pack_half[:, 512:576].unsqueeze(1),
-            )
-    else:
-        kv_c_raw, k_pe_raw = kv_lora.split([512, 64], dim=-1)
-        q_c_normed = attn_layer.q_a_layernorm(q_c_raw)
-        pack_half[:, :512].copy_(attn_layer.kv_a_layernorm(kv_c_raw))
-        k_pe_3d = k_pe_raw.unsqueeze(1).contiguous()
-        rope_into(rope_pos, k_pe_3d, cos_sin, k_pe_3d)
-        pack_half[:, 512:576].copy_(k_pe_3d.squeeze(1))
 
     indexer = attn_layer.indexer
-    idx_key_half = indexer.token_key_norm(
-        indexer.token_key_projection(x_2d)[0]
-    ).bfloat16()
-    pack_half[:, 576:704].copy_(idx_key_half)
-    del idx_key_half
-
     mla_attn = attn_layer.mla_attn
     fwd_ctx = get_forward_context()
     attn_meta_dict = fwd_ctx.attn_metadata
@@ -5535,11 +6286,113 @@ def run_sparse_sp_full_heads_bf16(
             )
         )
     )
+    direct_sparse_kv = (
+        None
+        if use_short_sparse_mha
+        else _resolve_direct_fp8_ds_mla_kv_target(
+            attn_layer,
+            mla_attn,
+            meta,
+            fwd_ctx,
+            m_half,
+            full_num_tokens,
+            rope_pos,
+            cos_sin,
+        )
+    )
+
+    q_nw = attn_layer.q_a_layernorm.weight
+    kv_nw = attn_layer.kv_a_layernorm.weight
+    if direct_sparse_kv is not None:
+        pack_half = torch.empty(
+            (m_half, 456), dtype=torch.bfloat16, device=x_2d.device
+        )
+        q_c_normed = torch.empty(
+            (m_half, q_lora_rank), dtype=torch.bfloat16, device=x_2d.device
+        )
+        torch.ops.hy41_sm121.fused_mrope_norm_kv_fp8_ds_mla_hy41(
+            q_c_raw,
+            kv_lora,
+            q_nw,
+            kv_nw,
+            rope_pos,
+            cos_sin,
+            float(attn_layer.q_a_layernorm.variance_epsilon),
+            float(attn_layer.kv_a_layernorm.variance_epsilon),
+            direct_sparse_kv[4],
+            q_c_normed,
+            None,
+            pack_half[:, :328],
+        )
+        idx_key_half = indexer.token_key_norm(
+            indexer.token_key_projection(x_2d)[0]
+        ).bfloat16()
+        pack_half[:, 328:456].copy_(idx_key_half)
+        del idx_key_half
+    else:
+        pack_half = torch.empty(
+            (m_half, 704), dtype=torch.bfloat16, device=x_2d.device
+        )
+        if (
+            _ENABLE_MROPE_NORM
+            and has_sm121_op("fused_mrope_norm_hy41_bf16")
+            and q_lora_rank in (1024, 1536)
+            and rope_pos.is_cuda
+            and rope_pos.ndim == 1
+            and rope_pos.is_contiguous()
+            and rope_pos.shape[0] >= m_half
+            and rope_pos.dtype in (torch.int64, torch.int32)
+            and cos_sin.is_cuda
+            and cos_sin.ndim == 2
+            and cos_sin.shape[0] > 0
+            and cos_sin.shape[1] == 64
+            and cos_sin.stride(1) == 1
+            and cos_sin.dtype in (torch.bfloat16, torch.float32)
+            and q_nw.is_cuda
+            and kv_nw.is_cuda
+            and q_nw.dtype == torch.bfloat16
+            and kv_nw.dtype == torch.bfloat16
+            and q_nw.is_contiguous()
+            and kv_nw.is_contiguous()
+            and q_nw.numel() == q_lora_rank
+            and kv_nw.numel() == 512
+        ):
+            q_c_normed = torch.empty(
+                (m_half, q_lora_rank), dtype=torch.bfloat16, device=x_2d.device
+            )
+            if m_half > 0:
+                torch.ops.hy41_sm121.fused_mrope_norm_hy41_bf16(
+                    q_c_raw,
+                    kv_lora,
+                    q_nw,
+                    kv_nw,
+                    rope_pos,
+                    cos_sin,
+                    float(attn_layer.q_a_layernorm.variance_epsilon),
+                    float(attn_layer.kv_a_layernorm.variance_epsilon),
+                    q_c_normed,
+                    pack_half[:, :512],
+                    pack_half[:, 512:576].unsqueeze(1),
+                )
+        else:
+            kv_c_raw, k_pe_raw = kv_lora.split([512, 64], dim=-1)
+            q_c_normed = attn_layer.q_a_layernorm(q_c_raw)
+            pack_half[:, :512].copy_(attn_layer.kv_a_layernorm(kv_c_raw))
+            k_pe_3d = k_pe_raw.unsqueeze(1).contiguous()
+            rope_into(rope_pos, k_pe_3d, cos_sin, k_pe_3d)
+            pack_half[:, 512:576].copy_(k_pe_3d.squeeze(1))
+
+        idx_key_half = indexer.token_key_norm(
+            indexer.token_key_projection(x_2d)[0]
+        ).bfloat16()
+        pack_half[:, 576:704].copy_(idx_key_half)
+        del idx_key_half
+
     overlap_sparse = _ENABLE_SPARSE_OVERLAP
     quant_q_half: torch.Tensor | None = None
     weights_half: torch.Tensor | None = None
 
-    # 3. Overlap 1,408 B/tok ([kv_c(512) | k_pe(64) | idx_key(128)]) AllGather behind 32-head q_b_proj + q_pe RoPE
+    # 3. Overlap 912 B/tok (seq > 2048) or 1,408 B/tok (seq <= 2048) AllGather behind 32-head q_b_proj + q_pe RoPE
     #    (+ O4: indexer query_projection, head_weight_projection, and quantize_query when seq > 2048!)
     ag_state: tuple[Any, ...] | None = sp_allgather_async_begin_bf16(pack_half)
     del pack_half
@@ -5585,47 +6438,67 @@ def run_sparse_sp_full_heads_bf16(
             )
             del q_idx_half_pre, w_idx_half_pre
 
-        # 4. Finish overlapped 1,408 B/tok AllGather & identical cache writes
+        # 4. Finish overlapped AllGather & scatter pre-quantized 656 B fp8_ds_mla directly to paged KV
         _ag, ag_state = ag_state, None
-        pack_full = sp_allgather_async_finish_bf16(_ag)[:full_num_tokens]
+        pack_even = sp_allgather_async_finish_bf16(_ag)
+        assert pack_even is not None
     finally:
         if ag_state is not None:
             sp_allgather_async_finish_bf16(ag_state, discard=True)
-    kv_c_full = pack_full[:, :512]
-    k_pe_full_3d = pack_full[:, 512:576].unsqueeze(1)
-    idx_key_full = pack_full[:, 576:704]
 
-    if getattr(mla_attn, "use_direct_call", True):
-        slot_map_dict = fwd_ctx.slot_mapping
-        layer_slots = (
-            slot_map_dict.get(mla_attn.layer_name)
-            if isinstance(slot_map_dict, dict)
-            else slot_map_dict
-        )
+    if direct_sparse_kv is not None:
+        kv_u8_target, layer_slots, block_size_t, bsr_t, _ = direct_sparse_kv
         mla_attn.prepare_kv_cache_update(meta)
-        mla_attn.update_kv_cache(
-            kv_c_full,
-            k_pe_full_3d,
-            mla_attn.kv_cache,
+        torch.ops.hy41_sm121.scatter_fp8_ds_mla_2half_slots_hy41(
+            pack_even[:m_half, :328],
+            pack_even[m_half : 2 * m_half, :328],
+            kv_u8_target,
             layer_slots,
-            meta,
-            mla_attn.kv_cache_dtype,
-            mla_attn._k_scale,
+            full_num_tokens,
+            block_size_t,
+            bsr_t,
         )
-        if mla_attn.hisparse_cache is not None:
-            mla_attn.hisparse_cache.finish_kv_update()
+        pack_full = pack_even[:full_num_tokens]
+        del pack_even
+        idx_key_full = pack_full[:, 328:456]
     else:
-        from vllm.model_executor.layers.attention.mla_attention import (
-            _encode_layer_name,
-        )
+        pack_full = pack_even[:full_num_tokens]
+        del pack_even
+        kv_c_full = pack_full[:, :512]
+        k_pe_full_3d = pack_full[:, 512:576].unsqueeze(1)
+        idx_key_full = pack_full[:, 576:704]
 
-        torch.ops.vllm.unified_mla_kv_cache_update(
-            kv_c_full,
-            k_pe_full_3d,
-            _encode_layer_name(mla_attn.layer_name),
-            mla_attn.kv_cache_dtype,
-            mla_attn._k_scale,
-        )
+        if getattr(mla_attn, "use_direct_call", True):
+            slot_map_dict = fwd_ctx.slot_mapping
+            layer_slots = (
+                slot_map_dict.get(mla_attn.layer_name)
+                if isinstance(slot_map_dict, dict)
+                else slot_map_dict
+            )
+            mla_attn.prepare_kv_cache_update(meta)
+            mla_attn.update_kv_cache(
+                kv_c_full,
+                k_pe_full_3d,
+                mla_attn.kv_cache,
+                layer_slots,
+                meta,
+                mla_attn.kv_cache_dtype,
+                mla_attn._k_scale,
+            )
+            if mla_attn.hisparse_cache is not None:
+                mla_attn.hisparse_cache.finish_kv_update()
+        else:
+            from vllm.model_executor.layers.attention.mla_attention import (
+                _encode_layer_name,
+            )
+
+            torch.ops.vllm.unified_mla_kv_cache_update(
+                kv_c_full,
+                k_pe_full_3d,
+                _encode_layer_name(mla_attn.layer_name),
+                mla_attn.kv_cache_dtype,
+                mla_attn._k_scale,
+            )
 
     cache, tail = indexer.k_cache.kv_cache, indexer.tail_cache.kv_cache
     eff_idx_max_seq = int(km.max_seq_len)
@@ -6758,6 +7631,7 @@ def run_moe_sp_local_latent_bf16(
             )
             del latent_full, topk_w_full, topk_id_full
             rs_state = sp_reducescatter_plain_begin_bf16(routed_lat_even)
+            launch_armed_engram_lookup_prefetch()
         else:
             peer_rank = 1 - rank
             peer_start = peer_rank * m_half
@@ -6775,6 +7649,7 @@ def run_moe_sp_local_latent_bf16(
                 peer_end,
             )
             rs_state = sp_reducescatter_plain_begin_bf16(routed_lat_even)
+            launch_armed_engram_lookup_prefetch()
             run_routed_experts_windowed_range_hy41(
                 routed_exp,
                 latent_full,
@@ -6820,12 +7695,42 @@ def run_moe_sp_local_latent_bf16(
         shared_half = _run_rowwise_w8a8_gemm_bf16(act0_q, act0_s, w0_col, ws0_row)
         del act0_q, act0_s
         act1_done_in_rs = False
+        up_w_bf16_pre: torch.Tensor | None = None
         if not use_subchunk_tail:
             _run_rowwise_w8a8_gemm_bf16(
                 act1_q, act1_s, w1_col, ws1_row, residual=shared_half
             )
             del act1_q, act1_s
             act1_done_in_rs = True
+            # Z3: Hoist 9.0 MiB LatentUpProjection FP8->BF16 dequantization INSIDE the active RoCE
+            # ReduceScatter window (when m_half > _LATENT_UP_DIRECT_W8A16_MAX_M), achieving 0.00 ms
+            # critical-path dequant cost and 100% 0-ULP bit-identity with cuBLAS addmm_!
+            if (
+                _ENABLE_LATENT_UP_RS_OVERLAP
+                and rs_state is not None
+                and m_half > _LATENT_UP_DIRECT_W8A16_MAX_M
+                and isinstance(up_w_col, torch.Tensor)
+                and isinstance(up_ws_row, torch.Tensor)
+                and up_w_col.is_cuda
+                and up_w_col.dtype == torch.float8_e4m3fn
+                and up_w_col.ndim == 2
+                and up_w_col.stride() == (1, int(up_w_col.shape[0]))
+                and int(up_w_col.shape[0]) * int(up_w_col.shape[1]) <= 3072 * 1536
+                and up_ws_row.is_cuda
+                and up_ws_row.dtype == torch.float32
+                and up_ws_row.shape == (1, int(up_w_col.shape[1]))
+                and up_ws_row.is_contiguous()
+                and has_sm121_op("dequant_fp8_rowscale_bf16")
+            ):
+                up_k, up_n = int(up_w_col.shape[0]), int(up_w_col.shape[1])
+                w_row_c = up_w_col.t()
+                if w_row_c.is_contiguous():
+                    up_w_bf16_pre = _get_ptpc_dequant_scratch(
+                        up_w_col.device, up_n * up_k
+                    ).view(up_n, up_k)
+                    torch.ops.hy41_sm121.dequant_fp8_rowscale_bf16(
+                        w_row_c, up_ws_row.view(-1), up_w_bf16_pre
+                    )
 
         if rs_state is not None:
             _rs, rs_state = rs_state, None
@@ -6882,7 +7787,15 @@ def run_moe_sp_local_latent_bf16(
                 act1_q, act1_s, w1_col, ws1_row, residual=shared_half
             )
             del act1_q, act1_s
-        out_half, _ = up_proj(routed_lat_half, residual=shared_half)
+        if up_w_bf16_pre is not None:
+            shared_half.addmm_(routed_lat_half, up_w_bf16_pre.t())
+            up_bias = getattr(up_proj, "bias", None)
+            if up_bias is not None and not getattr(up_proj, "skip_bias_add", False):
+                shared_half.add_(up_bias)
+            out_half = shared_half
+            del up_w_bf16_pre
+        else:
+            out_half, _ = up_proj(routed_lat_half, residual=shared_half)
         del routed_lat_half
         if norm is not None:
             out_half = norm(out_half)
@@ -6981,6 +7894,7 @@ def run_dense_mlp_sp_bf16(
         act1_q, act1_s = own_pq
         w1_col, ws1_row = down._hy41_w_col, down._hy41_ws_row
     del own_pq, peer_pq
+    launch_armed_engram_lookup_prefetch()
 
     norm = getattr(mlp_layer, "post_fc2_norm", None)
     if _ENABLE_MOE_L2_SUBCHUNK_TAIL and has_sm121_op("add_rmsnorm_h3072_bf16"):

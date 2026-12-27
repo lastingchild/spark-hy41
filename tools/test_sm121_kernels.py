@@ -2837,6 +2837,215 @@ def test_wave18_phase1_zero_unpack_ops(device: torch.device) -> None:
     print("[PASS] Wave 18 Phase 1 unpack_quant_swa_prefix_fp8_ds_mla_hy41 & unpack_moe_sp_route_hy41 (0-ULP)")
 
 
+def test_wave18_phase2_prefill_ops(device: torch.device) -> None:
+    torch.manual_seed(18022026)
+
+    # 1. fused_mrope_norm_kv_fp8_ds_mla_hy41 + scatter_fp8_ds_mla_2half_slots_hy41 (0-ULP)
+    for q_dim in (1024, 1536):
+        for pos_dt in (torch.int64, torch.int32):
+            for cs_dt in (torch.float32, torch.bfloat16):
+                for pow2_mode in (False, True):
+                    m_rows = 37
+                    q_c = (torch.randn((m_rows, q_dim), device=device) * 0.8).to(torch.bfloat16)
+                    kv_lora = (torch.randn((m_rows, 576), device=device) * 2.3).to(torch.bfloat16)
+                    kv_lora[3, :512].zero_()
+                    kv_lora[7, :512].mul_(1e-5)
+                    q_nw = (torch.rand((q_dim,), device=device) + 0.5).to(torch.bfloat16)
+                    kv_nw = (torch.rand((512,), device=device) + 0.5).to(torch.bfloat16)
+                    rpos = torch.arange(m_rows, dtype=pos_dt, device=device)
+                    cs = torch.randn((64, 64), device=device).to(cs_dt)
+
+                    q_ref = torch.empty((m_rows, q_dim), dtype=torch.bfloat16, device=device)
+                    kv_ref = torch.empty((m_rows, 512), dtype=torch.bfloat16, device=device)
+                    kpe_ref = torch.empty((m_rows, 1, 64), dtype=torch.bfloat16, device=device)
+                    torch.ops.hy41_sm121.fused_mrope_norm_hy41_bf16(
+                        q_c, kv_lora, q_nw, kv_nw, rpos, cs, 1e-6, 1e-6, q_ref, kv_ref, kpe_ref
+                    )
+
+                    q_got = torch.empty_like(q_ref)
+                    kv_slab = torch.empty((m_rows, 520), dtype=torch.bfloat16, device=device)
+                    kv_got = kv_slab[:, :512]
+                    pack_slab = torch.empty((m_rows, 456), dtype=torch.bfloat16, device=device)
+                    pack_got = pack_slab[:, :328]
+                    torch.ops.hy41_sm121.fused_mrope_norm_kv_fp8_ds_mla_hy41(
+                        q_c,
+                        kv_lora,
+                        q_nw,
+                        kv_nw,
+                        rpos,
+                        cs,
+                        1e-6,
+                        1e-6,
+                        pow2_mode,
+                        q_got,
+                        kv_got,
+                        pack_got,
+                    )
+                    assert torch.equal(q_got.view(torch.int16), q_ref.view(torch.int16))
+                    assert torch.equal(kv_got.view(torch.int16), kv_ref.view(torch.int16))
+                    assert torch.equal(
+                        pack_got[:, 264:328].view(torch.int16),
+                        kpe_ref.squeeze(1).view(torch.int16),
+                    )
+
+                    # Also verify kv_bf16_out=None leaves pack_got bit-identical
+                    q_got2 = torch.empty_like(q_ref)
+                    pack_u8 = torch.empty((m_rows, 656), dtype=torch.uint8, device=device)
+                    torch.ops.hy41_sm121.fused_mrope_norm_kv_fp8_ds_mla_hy41(
+                        q_c, kv_lora, q_nw, kv_nw, rpos, cs, 1e-6, 1e-6, pow2_mode, q_got2, None, pack_u8
+                    )
+                    assert torch.equal(
+                        pack_u8, pack_slab.view(torch.uint8)[:, :656]
+                    )
+
+    # scatter_fp8_ds_mla_2half_slots_hy41 with padded block_stride_rows > block_size & odd num_tokens
+    m_half_s = 19
+    num_toks_s = 37
+    block_size = 16
+    block_stride_rows = 20
+    num_blocks = 8
+    r0_slab = torch.randint(0, 256, (m_half_s, 912), dtype=torch.uint8, device=device)
+    r1_slab = torch.randint(0, 256, (m_half_s, 912), dtype=torch.uint8, device=device)
+    kv_target = torch.zeros((num_blocks * block_stride_rows, 656), dtype=torch.uint8, device=device)
+    slots_list = [i * 2 + 1 for i in range(num_toks_s)]
+    slots_list[5] = -1
+    slots_list[23] = 999999  # OOB guard
+    slots = torch.tensor(slots_list, dtype=torch.int64, device=device)
+    torch.ops.hy41_sm121.scatter_fp8_ds_mla_2half_slots_hy41(
+        r0_slab[:, :656],
+        r1_slab[:, :656],
+        kv_target,
+        slots,
+        num_toks_s,
+        block_size,
+        block_stride_rows,
+    )
+    for tok in range(num_toks_s):
+        sl = slots_list[tok]
+        if sl < 0:
+            continue
+        phys = (sl // block_size) * block_stride_rows + (sl % block_size)
+        if phys >= kv_target.shape[0]:
+            continue
+        exp_row = r0_slab[tok, :656] if tok < m_half_s else r1_slab[tok - m_half_s, :656]
+        assert torch.equal(kv_target[phys], exp_row)
+
+    # 2. per_token_fp8_quant_cat2_bf16_hy41 (0-ULP vs torch.cat + per_token_fp8_quant_bf16)
+    for k_half in (256, 384, 512, 768, 1536):
+        rows_q = 43
+        l_slab = (torch.randn((rows_q, k_half + 16), device=device) * 4.1).to(torch.bfloat16)
+        r_slab = (torch.randn((rows_q, k_half + 24), device=device) * 2.9).to(torch.bfloat16)
+        l_slab[0].zero_()
+        r_slab[0].zero_()
+        x_l = l_slab[:, :k_half]
+        x_r = r_slab[:, 8 : 8 + k_half]
+        x_cat = torch.cat([x_l, x_r], dim=-1)
+
+        ref_q = torch.empty((rows_q, 2 * k_half), dtype=torch.float8_e4m3fn, device=device)
+        ref_s = torch.empty((rows_q, 1), dtype=torch.float32, device=device)
+        torch.ops.hy41_sm121.per_token_fp8_quant_bf16(x_cat, ref_q, ref_s)
+
+        got_q = torch.empty_like(ref_q)
+        got_s = torch.empty_like(ref_s)
+        torch.ops.hy41_sm121.per_token_fp8_quant_cat2_bf16_hy41(x_l, x_r, got_q, got_s)
+        assert torch.equal(got_q.view(torch.uint8), ref_q.view(torch.uint8))
+        assert torch.equal(got_s.view(torch.int32), ref_s.view(torch.int32))
+
+    # 3. linear_w8a16_bf16round_res_hy41 (in-place residual + bias vs dequant_fp8_rowscale_bf16)
+    m_l, k_l, n_l = 73, 1536, 3072
+    x_in = (torch.randn((m_l, k_l), device=device) * 0.4).to(torch.bfloat16)
+    w_fp8 = (torch.randn((n_l, k_l), device=device) * 12.0).clamp(-448, 448).to(torch.float8_e4m3fn)
+    w_sc = (torch.rand((n_l,), device=device) * 0.03 + 0.005).to(torch.float32)
+    bias_l = (torch.randn((n_l,), device=device) * 0.1).to(torch.bfloat16)
+    res0 = (torch.randn((m_l, n_l), device=device) * 0.5).to(torch.bfloat16)
+
+    w_bf16 = torch.empty((n_l, k_l), dtype=torch.bfloat16, device=device)
+    torch.ops.hy41_sm121.dequant_fp8_rowscale_bf16(w_fp8, w_sc, w_bf16)
+    ref_lin = (x_in.float() @ w_bf16.float().t() + bias_l.float() + res0.float()).to(torch.bfloat16)
+
+    res_ip = res0.clone()
+    torch.ops.hy41_sm121.linear_w8a16_bf16round_res_hy41(
+        x_in, w_fp8, w_sc, bias_l, res_ip, res_ip
+    )
+    cos_l = torch.nn.functional.cosine_similarity(
+        res_ip.flatten().float(), ref_lin.flatten().float(), dim=0
+    ).item()
+    max_err_l = (res_ip.float() - ref_lin.float()).abs().max().item()
+    assert cos_l > 0.99999 and max_err_l <= 1.6e-2, f"Z3 linear cos={cos_l} err={max_err_l}"
+
+    # 4. W18-Track B: moe_prefill_w4a4_fp8buf_hy41 & moe_prefill_w4a8_fp8buf_hy41 vs BF16 buf1536
+    m_moe = 160
+    x_moe = (torch.randn((m_moe, 1536), device=device) * 0.5).to(torch.bfloat16)
+    topk_ids = torch.randint(0, 512, (m_moe, 16), dtype=torch.int32, device=device)
+    topk_w = torch.softmax(torch.randn((m_moe, 16), dtype=torch.float32, device=device), dim=-1)
+    w13_hum = torch.randint(0, 256, (512, 1536 * 768), dtype=torch.uint8, device=device)
+    s13_hum = torch.randint(56, 72, (512, 1536 * 96), dtype=torch.uint8, device=device)
+    gs13 = torch.full((1024,), 0.02, dtype=torch.float32, device=device)
+    w2_hum = torch.randint(0, 256, (512, 1536 * 384), dtype=torch.uint8, device=device)
+    s2_hum = torch.randint(56, 72, (512, 1536 * 48), dtype=torch.uint8, device=device)
+    gs2 = torch.full((512,), 0.02, dtype=torch.float32, device=device)
+
+    max_tiles = (m_moe * 16 + 63) // 64 + 512
+    max_pad = max_tiles * 64
+    counts = torch.empty((512,), dtype=torch.int32, device=device)
+    pad_starts = torch.empty((512,), dtype=torch.int32, device=device)
+    pair_slots = torch.empty((m_moe * 16,), dtype=torch.int32, device=device)
+    sorted_tok = torch.empty((max_pad,), dtype=torch.int32, device=device)
+    sorted_w = torch.empty((max_pad,), dtype=torch.float32, device=device)
+    tile_exp = torch.empty((max_tiles,), dtype=torch.int32, device=device)
+    tile_moff = torch.empty((max_tiles,), dtype=torch.int32, device=device)
+    meta = torch.empty((4,), dtype=torch.int32, device=device)
+    buf1536 = torch.empty((max_pad, 1536), dtype=torch.bfloat16, device=device)
+    buf_fp8 = torch.empty((max_pad, 1536), dtype=torch.uint8, device=device)
+    buf_scale = torch.empty((max_pad, 48), dtype=torch.bfloat16, device=device)
+
+    a1_fp4 = torch.empty((m_moe, 768), dtype=torch.uint8, device=device)
+    a1_sf = torch.empty((m_moe, 96), dtype=torch.uint8, device=device)
+    a1_gs = torch.empty((m_moe,), dtype=torch.float32, device=device)
+    a2_fp4 = torch.empty((max_pad, 384), dtype=torch.uint8, device=device)
+    a2_sf = torch.empty((max_pad, 48), dtype=torch.uint8, device=device)
+    a2_gs = torch.empty((max_pad,), dtype=torch.float32, device=device)
+
+    out_a4_bf16 = torch.empty((m_moe, 1536), dtype=torch.bfloat16, device=device)
+    out_a4_fp8 = torch.empty((m_moe, 1536), dtype=torch.bfloat16, device=device)
+    torch.ops.hy41_sm121.moe_prefill_w4a4_hy41(
+        x_moe, topk_ids, topk_w, w13_hum, s13_hum, gs13, w2_hum, s2_hum, gs2,
+        counts, pad_starts, pair_slots, sorted_tok, sorted_w, tile_exp, tile_moff, meta,
+        a1_fp4, a1_sf, a1_gs, a2_fp4, a2_sf, a2_gs, buf1536, out_a4_bf16, 10.0,
+    )
+    torch.ops.hy41_sm121.moe_prefill_w4a4_fp8buf_hy41(
+        x_moe, topk_ids, topk_w, w13_hum, s13_hum, gs13, w2_hum, s2_hum, gs2,
+        counts, pad_starts, pair_slots, sorted_tok, sorted_w, tile_exp, tile_moff, meta,
+        a1_fp4, a1_sf, a1_gs, a2_fp4, a2_sf, a2_gs, buf_fp8, buf_scale, out_a4_fp8, 10.0,
+    )
+    cos_a4 = torch.nn.functional.cosine_similarity(
+        out_a4_bf16.flatten().float(), out_a4_fp8.flatten().float(), dim=0
+    ).item()
+    assert cos_a4 > 0.9998, f"W4A4 fp8buf cos={cos_a4}"
+
+    a1_fp8 = torch.empty((m_moe, 1536), dtype=torch.uint8, device=device)
+    a1_sfa32 = torch.empty((m_moe, 48), dtype=torch.uint8, device=device)
+    a2_fp8 = torch.empty((max_pad, 768), dtype=torch.uint8, device=device)
+    a2_sfa32 = torch.empty((max_pad, 24), dtype=torch.uint8, device=device)
+    out_a8_bf16 = torch.empty((m_moe, 1536), dtype=torch.bfloat16, device=device)
+    out_a8_fp8 = torch.empty((m_moe, 1536), dtype=torch.bfloat16, device=device)
+    torch.ops.hy41_sm121.moe_prefill_w4a8_hy41(
+        x_moe, topk_ids, topk_w, w13_hum, s13_hum, gs13, w2_hum, s2_hum, gs2,
+        counts, pad_starts, pair_slots, sorted_tok, sorted_w, tile_exp, tile_moff, meta,
+        a1_fp8, a1_sfa32, a2_fp8, a2_sfa32, buf1536, out_a8_bf16, 10.0,
+    )
+    torch.ops.hy41_sm121.moe_prefill_w4a8_fp8buf_hy41(
+        x_moe, topk_ids, topk_w, w13_hum, s13_hum, gs13, w2_hum, s2_hum, gs2,
+        counts, pad_starts, pair_slots, sorted_tok, sorted_w, tile_exp, tile_moff, meta,
+        a1_fp8, a1_sfa32, a2_fp8, a2_sfa32, buf_fp8, buf_scale, out_a8_fp8, 10.0,
+    )
+    cos_a8 = torch.nn.functional.cosine_similarity(
+        out_a8_bf16.flatten().float(), out_a8_fp8.flatten().float(), dim=0
+    ).item()
+    assert cos_a8 > 0.9998, f"W4A8 fp8buf cos={cos_a8}"
+    print("[PASS] Wave 18 Phase 2 direct fp8_ds_mla KV, cat2 FP8 quant, Z3 W8A16, & Track-B MoE FP8 buf")
+
+
 def main() -> None:
     so_arg = sys.argv[1] if len(sys.argv) > 1 else None
     _load_ops(so_arg)
@@ -2868,7 +3077,8 @@ def main() -> None:
     test_wave15_prefill_overhaul_ops(dev)
     test_wave16_unified_ops(dev)
     test_wave18_phase1_zero_unpack_ops(dev)
-    print("All 30 SM121 CUDA kernel numerical parity tests PASSED.")
+    test_wave18_phase2_prefill_ops(dev)
+    print("All 31 SM121 CUDA kernel numerical parity tests PASSED.")
 
 
 if __name__ == "__main__":

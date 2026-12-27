@@ -53,6 +53,7 @@ _PREFILL_FP4_MOE_MIN_M: int = max(
     65, _parse_int("SPARK_HY41_PREFILL_FP4_MOE_MIN_M", 129)
 )
 _MOE_L2_WIN_M: int = max(256, _parse_int("SPARK_HY41_MOE_L2_WIN_M", 16896))
+_ENABLE_MOE_W2_BUF_FP8: bool = _parse_flag("SPARK_HY41_MOE_W2_BUF_FP8", "0")
 
 
 @dataclass
@@ -89,6 +90,10 @@ def prefill_packed_fp4_moe_enabled() -> bool:
 
 def moe_l2_window_m() -> int:
     return _MOE_L2_WIN_M
+
+
+def moe_w2_buf_fp8_enabled() -> bool:
+    return _ENABLE_MOE_W2_BUF_FP8
 
 
 def prefill_fp4_moe_min_m() -> int:
@@ -875,12 +880,20 @@ def _try_run_tilelang_packed_fp4_window(
 
 
 def _get_direct_sm121_moe_scratch(
-    device: torch.device, win_cap: int, mode: str
+    device: torch.device, win_cap: int, mode: str, *, fp8_buf: bool = False
 ) -> list[torch.Tensor]:
     """Slice zero-net-UMA prefill MoE buffers from vLLM WorkspaceManager (with fallback cache)."""
     win_cap = (int(win_cap) + 3) & ~3
     max_tiles = (((win_cap * 16 + 63) // 64 + 512) + 3) & ~3
     max_padded = max_tiles * 64
+    w2_tail_specs: tuple[tuple[tuple[int, ...], torch.dtype], ...] = (
+        (
+            ((max_padded, 1536), torch.uint8),
+            ((max_padded, 48), torch.bfloat16),
+        )
+        if fp8_buf
+        else (((max_padded, 1536), torch.bfloat16),)
+    )
     if mode == "w4a4":
         specs: tuple[tuple[tuple[int, ...], torch.dtype], ...] = (
             ((512,), torch.int32),             # 0: counts
@@ -897,7 +910,7 @@ def _get_direct_sm121_moe_scratch(
             ((max_padded, 384), torch.uint8),  # 11: a2_fp4
             ((max_padded, 48), torch.uint8),   # 12: a2_sf
             ((max_padded,), torch.float32),    # 13: a2_gs
-            ((max_padded, 1536), torch.bfloat16),  # 14: buf1536
+            *w2_tail_specs,                    # 14(+15): buf1536 OR (buf_fp8, buf_scale)
         )
     else:
         specs = (
@@ -913,7 +926,7 @@ def _get_direct_sm121_moe_scratch(
             ((win_cap, 48), torch.uint8),      # 9: a1_sfa32
             ((max_padded, 768), torch.uint8),  # 10: a2_fp8
             ((max_padded, 24), torch.uint8),   # 11: a2_sfa32
-            ((max_padded, 1536), torch.bfloat16),  # 12: buf1536
+            *w2_tail_specs,                    # 12(+13): buf1536 OR (buf_fp8, buf_scale)
         )
 
     try:
@@ -928,7 +941,7 @@ def _get_direct_sm121_moe_scratch(
         pass
 
     dev_idx = -1 if device.index is None else int(device.index)
-    key = (dev_idx, mode)
+    key = (dev_idx, f"{mode}_fp8buf" if fp8_buf else mode)
     cached = _DIRECT_MOE_SCRATCH_CACHE.get(key)
     if cached is not None and cached[2].numel() >= win_cap * 16:
         return cached
@@ -948,12 +961,20 @@ def _try_run_direct_sm121_prefill_moe_window(
     from vllm.models.hy_v4_flash.nvidia.sm121_ops import has_sm121_op
 
     mode = _PREFILL_MOE_MODE
-    op_name = (
-        "moe_prefill_w4a4_hy41"
+    if mode not in ("w4a4", "w4a8"):
+        return False
+    fp8_op_name = (
+        "moe_prefill_w4a4_fp8buf_hy41"
         if mode == "w4a4"
-        else ("moe_prefill_w4a8_hy41" if mode == "w4a8" else "")
+        else "moe_prefill_w4a8_fp8buf_hy41"
     )
-    if not op_name or not has_sm121_op(op_name):
+    use_fp8_buf = _ENABLE_MOE_W2_BUF_FP8 and has_sm121_op(fp8_op_name)
+    op_name = (
+        fp8_op_name
+        if use_fp8_buf
+        else ("moe_prefill_w4a4_hy41" if mode == "w4a4" else "moe_prefill_w4a8_hy41")
+    )
+    if not has_sm121_op(op_name):
         return False
     if (
         x_win.ndim != 2
@@ -1029,7 +1050,9 @@ def _try_run_direct_sm121_prefill_moe_window(
 
     rows = int(x_win.shape[0])
     win_cap = max(rows, _MOE_L2_WIN_M)
-    bufs = _get_direct_sm121_moe_scratch(x_win.device, win_cap, mode)
+    bufs = _get_direct_sm121_moe_scratch(
+        x_win.device, win_cap, mode, fp8_buf=use_fp8_buf
+    )
 
     ids_i32 = (
         topk_id_win
@@ -1045,7 +1068,37 @@ def _try_run_direct_sm121_prefill_moe_window(
     row_padded = row_tiles * 64
     limit = float(getattr(routed_exp, "swiglu_limit", None) or 10.0)
 
-    if mode == "w4a4":
+    if mode == "w4a4" and use_fp8_buf:
+        torch.ops.hy41_sm121.moe_prefill_w4a4_fp8buf_hy41(
+            x_win,
+            ids_i32,
+            w_f32,
+            w13_w,
+            w13_s,
+            gs13_f32,
+            w2_w,
+            w2_s,
+            gs2_f32,
+            bufs[0],
+            bufs[1],
+            bufs[2][: rows * 16],
+            bufs[3][:row_padded],
+            bufs[4][:row_padded],
+            bufs[5][:row_tiles],
+            bufs[6][:row_tiles],
+            bufs[7],
+            bufs[8][:rows],
+            bufs[9][:rows],
+            bufs[10][:rows],
+            bufs[11][:row_padded],
+            bufs[12][:row_padded],
+            bufs[13][:row_padded],
+            bufs[14][:row_padded],
+            bufs[15][:row_padded],
+            out_win,
+            limit,
+        )
+    elif mode == "w4a4":
         torch.ops.hy41_sm121.moe_prefill_w4a4_hy41(
             x_win,
             ids_i32,
@@ -1071,6 +1124,34 @@ def _try_run_direct_sm121_prefill_moe_window(
             bufs[12][:row_padded],
             bufs[13][:row_padded],
             bufs[14][:row_padded],
+            out_win,
+            limit,
+        )
+    elif use_fp8_buf:
+        torch.ops.hy41_sm121.moe_prefill_w4a8_fp8buf_hy41(
+            x_win,
+            ids_i32,
+            w_f32,
+            w13_w,
+            w13_s,
+            gs13_f32,
+            w2_w,
+            w2_s,
+            gs2_f32,
+            bufs[0],
+            bufs[1],
+            bufs[2][: rows * 16],
+            bufs[3][:row_padded],
+            bufs[4][:row_padded],
+            bufs[5][:row_tiles],
+            bufs[6][:row_tiles],
+            bufs[7],
+            bufs[8][:rows],
+            bufs[9][:rows],
+            bufs[10][:row_padded],
+            bufs[11][:row_padded],
+            bufs[12][:row_padded],
+            bufs[13][:row_padded],
             out_win,
             limit,
         )
