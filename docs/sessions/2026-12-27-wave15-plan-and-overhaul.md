@@ -71,3 +71,40 @@ Derived from Wave 14's locked-clock (`1,989 MHz` GPU / `3,000 MHz` CPU) silicon 
 
 - **Full-Chunk `[16414, 1536]` FP32 `atomicAdd` Replacing `buf1536`**: Rejected — `96.2 MiB >> 24 MiB` L2 induces `2,580 MB/layer` dirty L2 eviction + non-associative FP32 atomic RMW (`max_rep_chunk_diff != 0.0`), strictly worse than `1,664 MB/layer` `.cs` streaming (`max_rep_chunk_diff == 0.0`).
 - **2-CTA Head-Split in `sink_mla_extend_bf16_32h`**: Rejected — splitting `32` heads into `2 x 16h` CTAs duplicates every `656 B` paged `fp8_ds_mla` gather + FP8->BF16 dequant `2x` on the memory-bound bottleneck (`4.11 us` gather vs `1.09 us` MMA).
+
+---
+
+## 5. Locked-Clock (`1,989 MHz` GPU / `3,000 MHz` CPU) Silicon Verification & Humming Stream-K Fix (`85734dd`)
+
+### Pre-Existing Humming W4A16 Stream-K BF16 `atomicAdd` Corruption Root Cause & Fix (`85734dd`)
+- **Diagnosis**: Binary search across `M < 512` prefill and `M <= 64` decode plus standalone `humming_forward` reproducer and `humming 0.1.21.post1` CUDA source inspection (`gmem_writer.cuh`, `barrier.cuh`) revealed that upstream SM121 heuristics enabled `use_stream_k=True`, accumulating K-slices via `red.add.bf16x2` (`BF16` `atomicAdd`) and `barrier_release` without `fence.acq_rel.gpu` prior to `__stcg(&lock[0], 0)`. This caused `±0.5..1.0` elementwise corruption across `2,241..10,903` elements/layer on all 41 MoE layers (`±0.3..1.6` logprob jitter and `-0.35` nat bias on `M < 512` prefill and `M <= 64` decode, flipping `T=0` greedy tokens).
+- **Fix (`85734dd`)**: Patched `HummingExpertsBase.init_humming_moe` in `patches/apply_hy41_hooks.py` (`SPARK_HY41_HUMMING_NO_STREAM_K=1` default in `scripts/tp2.sh`) to deepcopy `w13_tuning_config` / `w2_tuning_config` and set `use_stream_k=False`. Standalone microbench confirmed `0.000000` repeat diff across `M = 1..512`, `0.0` diff under CUDA Graph capture/replay, and **`-0.23 ms` faster** across 41 layers at `E=512, M=8` (`C=1` speculative verify).
+
+### Silicon Pre-Gates & Runtime Zero-Spill (`spark-hy41:85734dd`)
+- **AOT & Runtime Zero-Spill**: `142/142` build-time kernels (`STACK=0, LOCAL=0`) and `150/150` live runtime kernels (`146` unique functions across `hy41_sm121_ops.so` + TileLang cache) -> **`0 B` spills PASS**.
+- **Unit & Regression Gates**: `test_sm121_kernels.py` (`28/28`), `test_wave15.py` (`4/4`), `test_wave14_prefill.py` (`5/5`), `test_wave9_kv_pool.py`, `test_wave9c_startup.py`, `test_dfly21_cpt.py` (`12/12`) -> **ALL PASS**.
+
+### Locked-Clock PrefillBench (`1,989 MHz` GPU / `3,000 MHz` CPU, CPT v3 Sidecar `fb19acd9db6601ec`)
+
+| Context Tier (`pt`) | Wave 14 `fast` Cal Med | Wave 15 `fast` TTFT Med / Cal Med | Gain vs W14 | Wave 15 `ref` TTFT Med / Cal Med |
+| :--- | ---: | ---: | ---: | ---: |
+| `4K` (`4,126`) | `4,257.1 tok/s` | `1.050 s` / **`4,726.6 tok/s`** | **`+11.0%`** | `1.175 s` / **`4,150.9 tok/s`** |
+| `8K` (`8,230`) | `4,245.4 tok/s` | `1.947 s` / **`4,649.3 tok/s`** | **`+9.5%`** | — |
+| `16K` (`16,414`) | `4,127.6 tok/s` | `3.759 s` / **`4,581.6 tok/s`** | **`+11.0%`** | `4.113 s` / **`4,174.3 tok/s`** |
+| `32K` (`32,806`) | `4,166.1 tok/s` | `7.410 s` / **`4,535.5 tok/s`** | **`+8.9%`** | — |
+| `64K` (`65,566`) | `3,982.3 tok/s` | `15.410 s` / **`4,308.6 tok/s`** | **`+8.2%`** | — |
+| `128K` (`131,110`) | `3,734.1 tok/s` | `32.051 s` / **`4,124.2 tok/s`** | **`+10.4%`** (`-3.42 s`) | — |
+
+### Locked-Clock DecodeBench (`PROFILE=fast`, `85734dd`, CPT v3 Sidecar)
+- **12-Cell (`thinking=false`, `C=1,2,4,8`)**: Geomean **`148.23 tok/s` median (`148.00` mean)** (`+1.4%` vs Wave 14 `146.19 tok/s`):
+  - `structured`: `C=1 141.7` / `C=2 247.9` / `C=4 402.1` / `C=8 642.0 tok/s`
+  - `code`: `C=1 80.5` / `C=2 121.8` / `C=4 179.6` / `C=8 261.2 tok/s`
+  - `prose`: `C=1 38.5` / `C=2 57.2` / `C=4 91.0` / `C=8 134.7 tok/s`
+- **Thinking (`thinking=true`, `C=1,4`)**: `structured 88.9 / 144.5`, `code 43.0 / 96.6`, `prose 38.4 / 96.0 tok/s`.
+
+### Quality & Repeatability Gates (`85734dd`)
+- **`PROFILE=fast` TF KLD (`19,574` tok vs Wave 0 BF16)**: Bounded KLD **`0.078106 nats`**, TVD `5.55%`, Top-1 agree **`94.10%`** (improved over Wave 14 `0.078183 nats` / `94.06%`).
+- **`PROFILE=reference` TF KLD (`19,574` tok vs Wave 0 BF16)**: Bounded KLD **`0.059224 nats <= 0.066` PASS**, TVD `4.61%`, Top-1 agree **`94.97%`**.
+- **Tier-3 `167,970`-tok NLL Fidelity (`PROFILE=fast`)**: `overall dNLL = +0.004605 <= +0.035`, `non_finite = 0`; `long_32k` (`26,897` tok) **`0.000000` bit-exact** vs Wave 14 across all 4 position quartiles; `79/80` chunks `0.000000` repeatable (1 chunk `ko_tax_kifrs1115_think` `pt=4181` had `0.000118` discrete upstream `IndexPool` Top-512 tie-break variance starting at `pos=3076`, verified `0.000000` across 5 isolated repeats).
+- **`M < 512` & Decode Bit-Exact Repeatability**: Both `PROFILE=fast` (`pt = 1, 2, 37, 64, 511, 512` + `16`-tok spec decode) and `PROFILE=reference` (`pt = 61, 241` + `16`-tok spec decode) verified **`0.000000` max logprob diff** and `text_eq=True`.
+- **Tier-2 OpenRouter 80-Rollout `T=0` (`PROFILE=fast`, `C=8`)**: `exact=3/80 (3.8%)`, `mean_prefix_agree=10.7%`, `mean_similarity=33.5%`.
