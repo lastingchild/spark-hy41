@@ -3417,8 +3417,8 @@ def test_wave18_phase4_zero_quant_ops(device: torch.device) -> None:
     lat_s = torch.empty((m_d,), dtype=torch.float32, device=device)
     torch.ops.hy41_sm121.roce_add_sys_fp8_quant_bf16_hy41(loc, peer, lat_q, lat_s, eff)
     y = (loc.float() + peer.float()) * eff
-    r_sc = (y.abs().amax(dim=-1, keepdim=True) / 448.0).clamp(min=1e-12)
-    r_q = (y / r_sc).clamp(-448, 448).to(torch.float8_e4m3fn)
+    r_sc = (y.abs().amax(dim=-1, keepdim=True) * (1.0 / 448.0)).clamp(min=1e-12)
+    r_q = (y * (1.0 / r_sc)).clamp(-448, 448).to(torch.float8_e4m3fn)
     assert torch.equal(lat_q.view(torch.uint8), r_q.view(torch.uint8))
     assert torch.equal(lat_s.view(-1), r_sc.view(-1))
     cos = torch.nn.functional.cosine_similarity(

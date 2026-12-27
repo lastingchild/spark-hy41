@@ -782,7 +782,10 @@ int main() {
     # Also compile the literal Phase-3 C++/CUDA block from csrc/hy41_sm121_ops.cu via g++ -fsyntax-only -Wall -Wextra -Werror
     cu_raw = (REPO_ROOT / "csrc/hy41_sm121_ops.cu").read_text(encoding="utf-8")
     p3_idx = cu_raw.index("// Wave 18 Phase 3: Official INT4+FP8 Reference-Aligned")
-    ns_end = cu_raw.index("}  // namespace", p3_idx)
+    p4_marker = "// Wave 18 Phase 4:"
+    ns_end = cu_raw.find(p4_marker, p3_idx)
+    if ns_end < 0:
+        ns_end = cu_raw.index("}  // namespace", p3_idx)
     p3_code = cu_raw[p3_idx:ns_end]
     p3_code = re.sub(
         r"([A-Za-z0-9_]+)\s*<<<(.*?)>>>\s*\(",

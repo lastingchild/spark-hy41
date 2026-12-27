@@ -127,20 +127,20 @@ def test_2_wiring_invariants() -> None:
         assert f'"{flg}",' in sa_text, f"Missing {flg} in startup_accel.py"
         assert f'-e "{flg}=${{{flg}}}"' in tp2_text, f"Missing -e {flg} in tp2.sh"
 
-    # Wave 18.4 defaults & profile gating (fast=ON/384, reference=safe W8A16/8448).
+    # Wave 19 silicon-tuned defaults (MROPE_NORM_PTPC_FP8=1 default; P1/P2b/P3 opt-in 0, WIN_M=8448).
     assert 'SPARK_HY41_SPARSE_EXTEND_WIN_M="${SPARK_HY41_SPARSE_EXTEND_WIN_M:-$_DEF_SPARSE_EXTEND_WIN_M}"' in tp2_text
-    assert '_DEF_SPARSE_EXTEND_WIN_M="384"' in tp2_text and '_DEF_SPARSE_EXTEND_WIN_M="8448"' in tp2_text
+    assert '_DEF_SPARSE_EXTEND_WIN_M="8448"' in tp2_text
     assert 'SPARK_HY41_SPARSE_MLA_BMM_W8A8="${SPARK_HY41_SPARSE_MLA_BMM_W8A8:-$_DEF_SPARSE_MLA_BMM_W8A8}"' in tp2_text
-    assert '_DEF_SPARSE_MLA_BMM_W8A8="1"' in tp2_text and '_DEF_SPARSE_MLA_BMM_W8A8="0"' in tp2_text
+    assert '_DEF_SPARSE_MLA_BMM_W8A8="0"' in tp2_text
     assert 'SPARK_HY41_INDEXER_PROJ_FP8="${SPARK_HY41_INDEXER_PROJ_FP8:-$_DEF_INDEXER_PROJ_FP8}"' in tp2_text
-    assert '_DEF_INDEXER_PROJ_FP8="1"' in tp2_text and '_DEF_INDEXER_PROJ_FP8="0"' in tp2_text
+    assert '_DEF_INDEXER_PROJ_FP8="0"' in tp2_text
     assert 'SPARK_HY41_LATENT_UP_W8A8="${SPARK_HY41_LATENT_UP_W8A8:-$_DEF_LATENT_UP_W8A8}"' in tp2_text
-    assert '_DEF_LATENT_UP_W8A8="0"' in tp2_text and '_DEF_LATENT_UP_W8A8="1"' in tp2_text
+    assert '_DEF_LATENT_UP_W8A8="0"' in tp2_text
     assert 'SPARK_HY41_MROPE_NORM_PTPC_FP8="${SPARK_HY41_MROPE_NORM_PTPC_FP8:-1}"' in tp2_text
-    assert '_parse_int("SPARK_HY41_SPARSE_EXTEND_WIN_M", 384)' in sm_text
+    assert '_parse_int("SPARK_HY41_SPARSE_EXTEND_WIN_M", 8448)' in sm_text
     assert '"SPARK_HY41_MROPE_NORM_PTPC_FP8", "1"' in sm_text
     assert 'SPARK_HY41_MROPE_NORM_PTPC_FP8=1' in env_text
-    assert 'SPARK_HY41_SPARSE_EXTEND_WIN_M=384' in env_text
+    assert 'SPARK_HY41_SPARSE_EXTEND_WIN_M=8448' in env_text
     assert "maybe_quantize_target_lm_head_fp8(self.model)" in hooks_text
     assert "maybe_quantize_indexer_onload_fp8(self.model, self.vllm_config)" in hooks_text
     assert "prepare_hy41_sp_prefill_replicas(self.model)" in hooks_text
@@ -629,7 +629,7 @@ def test_5_slab_colocation_and_rollback() -> None:
                 raise RuntimeError("simulated OOM during indexer on-load FP8")
 
         lin_kern_mod = types.ModuleType("vllm.model_executor.kernels.linear")
-        lin_kern_mod.init_fp8_linear_kernel = lambda **_kw: types.SimpleNamespace(backend="x")
+        lin_kern_mod.init_fp8_linear_kernel = lambda **_kw: types.SimpleNamespace(backend="humming")
         sys.modules["vllm.model_executor.kernels.linear"] = lin_kern_mod
         lin_lay_mod = types.ModuleType("vllm.model_executor.layers.linear")
         lin_lay_mod.LinearBase = LinearBase

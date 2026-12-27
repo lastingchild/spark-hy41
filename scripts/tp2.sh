@@ -76,18 +76,19 @@ case "$PROFILE" in
     if [ "$PROFILE" = "reference" ]; then
       _DEF_PREFILL_MOE_MODE="w4a8"
       _DEF_TARGET_LM_HEAD_FP8="0"
-      _DEF_LATENT_UP_W8A8="0"
-      _DEF_SPARSE_MLA_BMM_W8A8="0"
-      _DEF_INDEXER_PROJ_FP8="0"
-      _DEF_SPARSE_EXTEND_WIN_M="8448"
     else
       _DEF_PREFILL_MOE_MODE="w4a4"
       _DEF_TARGET_LM_HEAD_FP8="1"
-      _DEF_LATENT_UP_W8A8="1"
-      _DEF_SPARSE_MLA_BMM_W8A8="1"
-      _DEF_INDEXER_PROJ_FP8="1"
-      _DEF_SPARSE_EXTEND_WIN_M="384"
     fi
+    # Wave 19 locked-clock GB10 silicon ablation defaults (both profiles):
+    # - MROPE_NORM_PTPC_FP8=1 stays default (0-ULP vs W0 BF16 KLD, -49.6% SWA halo wire, 0 SWA quant launches).
+    # - SPARSE_MLA_BMM_W8A8=0, SPARSE_EXTEND_WIN_M=8448, LATENT_UP_W8A8=0, INDEXER_PROJ_FP8=0 stay opt-in
+    #   (W8A16 beat SMEM W8A8 at all M=384..8192; WIN_M=384 fragmented 128K FlashMLA; LATENT_UP_W8A8 added
+    #   +0.0109 signed dNLL drift; INDEXER_PROJ_FP8 strided qbi_out q_32h net-regressed 16K..64K).
+    _DEF_LATENT_UP_W8A8="0"
+    _DEF_SPARSE_MLA_BMM_W8A8="0"
+    _DEF_INDEXER_PROJ_FP8="0"
+    _DEF_SPARSE_EXTEND_WIN_M="8448"
     _DEF_COPY_DRAFTER="1"
     _DEF_MROPE_NORM="1"
     _DEF_MOE_MUL_SUM="1"
