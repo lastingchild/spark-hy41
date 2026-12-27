@@ -179,6 +179,10 @@ def spark_hy41_ytree_temp_calib_beta() -> float:
     return float(os.environ.get("SPARK_HY41_YTREE_TEMP_BETA", "0.0"))
 
 
+def spark_hy41_ytree_av_boost_scale() -> float:
+    return max(0.0, float(os.environ.get("SPARK_HY41_YTREE_AV_BOOST_SCALE", "0.5")))
+
+
 def sampling_params_disallow_ytree(sampling_params: Any) -> bool:
     if sampling_params is None:
         return False
@@ -312,6 +316,7 @@ def _propose_sparkspec_tree_kernel(
     tau_util_t0,            # float32
     tau_util_t1,            # float32
     temp_beta,              # float32
+    av_boost_scale,         # float32 (c0-calibrated AV survival boost scale; 0 disables)
     HAS_COPY_STATE: tl.constexpr,
     HAS_BUSH_CANDS: tl.constexpr,
     HAS_AV_OUT: tl.constexpr,
@@ -490,7 +495,7 @@ def _propose_sparkspec_tree_kernel(
     tl.store(req_deep_split_ptr + state, deep_d)
     tl.store(req_has_tree_ptr + state, 1)
 
-    if HAS_AV_OUT and (has_conf_head != 0):
+    if HAS_AV_OUT and (has_conf_head != 0) and (av_boost_scale > 0.0):
         c0 = tl.load(conf_in_ptr + req * conf_in_stride + 0)
         c1 = tl.load(conf_in_ptr + req * conf_in_stride + 1)
         c2 = tl.load(conf_in_ptr + req * conf_in_stride + 2)
@@ -499,15 +504,31 @@ def _propose_sparkspec_tree_kernel(
         c5 = tl.load(conf_in_ptr + req * conf_in_stride + 5)
         c6 = tl.load(conf_in_ptr + req * conf_in_stride + 6)
         g0 = tl.minimum(tl.maximum(c0, 0.0), 1.0)
-        g1 = g0 * tl.minimum(tl.maximum(c1, 0.0), 1.0)
+        c1_c = tl.minimum(tl.maximum(c1, 0.0), 1.0)
+        g1 = g0 * c1_c
         g2 = g1 * tl.minimum(tl.maximum(c2, 0.0), 1.0)
         g3 = g2 * tl.minimum(tl.maximum(c3, 0.0), 1.0)
         g4 = g3 * tl.minimum(tl.maximum(c4, 0.0), 1.0)
         g5 = g4 * tl.minimum(tl.maximum(c5, 0.0), 1.0)
         g6 = g5 * tl.minimum(tl.maximum(c6, 0.0), 1.0)
 
-        best_b1 = tl.minimum(g0, tl.maximum(u_a0, u_deep))
-        best_b2 = tl.minimum(g0, tl.maximum(u_a1, u_b0))
+        # Anchor alt-branch marginal gain to calibrated confidence_head g0 = P(target accepts d0)
+        # and conserve total mass <= 1.0 so flat-entropy prose (low g0) does not over-inflate AV q_len.
+        rem0 = tl.maximum(1.0 - g0, 0.0)
+        raw_a0 = tl.where(u_a0 > 0.0, g0 * e_neg_m01, 0.0)
+        raw_b0 = tl.where(u_b0 > 0.0, g0 * e_neg_m02, 0.0)
+        raw_sum0 = raw_a0 + raw_b0
+        cap_scale = tl.where(raw_sum0 > rem0, rem0 / tl.maximum(raw_sum0, 1e-6), 1.0)
+        cal_a0 = raw_a0 * cap_scale
+        cal_b0 = raw_b0 * cap_scale
+        cal_a1 = tl.where(u_a1 > 0.0, cal_a0 * c1_c, 0.0)
+        cal_deep = tl.where(
+            u_deep > 0.0,
+            tl.minimum(rem0, u_deep * g0 / tl.maximum(q0, 1e-4)),
+            0.0,
+        )
+        best_b1 = av_boost_scale * tl.minimum(g0, tl.maximum(cal_a0, cal_deep))
+        best_b2 = av_boost_scale * tl.minimum(g0, tl.maximum(cal_a1, cal_b0))
 
         t1 = best_b1
         n1 = tl.maximum(g1, t1)
@@ -3336,6 +3357,7 @@ class Hy41YTreeManager:
             float(spark_hy41_ytree_min_alt_utility_t0()),
             float(spark_hy41_ytree_min_alt_utility_t1()),
             float(spark_hy41_ytree_temp_calib_beta()),
+            float(spark_hy41_ytree_av_boost_scale()),
             HAS_COPY_STATE=has_copy_state,
             HAS_BUSH_CANDS=has_bush,
             HAS_AV_OUT=has_av_out,
