@@ -37,9 +37,14 @@ TOPO_ROOT_Y: int = 1
 TOPO_ROOT_STAR3: int = 2
 TOPO_BUSH_2X2: int = 3
 TOPO_DEEP_Y: int = 4
+TOPO_BUSH_BIN2_FULL: int = 5
+TOPO_BUSH_ASYM_D2: int = 6
+TOPO_FORK_D0_D1: int = 7
 
 SPARKSPEC_DEFAULT_EMA_DECAY: float = 0.85
 SPARKSPEC_DEFAULT_INIT_ALPHA: float = 0.65
+SPARKSPEC_DEFAULT_T5_MAX_REQS: int = 2
+SPARKSPEC_DEFAULT_T5_MAX_ALPHA: float = 0.55
 
 
 def _env_flag(name: str, default: str = "1") -> bool:
@@ -87,9 +92,21 @@ def spark_hy41_sparkspec_dcs_decay() -> float:
     return min(max(_env_float("SPARK_HY41_SPARKSPEC_DCS_DECAY", SPARKSPEC_DEFAULT_EMA_DECAY), 0.50), 0.98)
 
 
+def spark_hy41_sparkspec_t5_enabled() -> bool:
+    return _env_flag("SPARK_HY41_SPARKSPEC_T5", "1")
+
+
+def spark_hy41_sparkspec_t5_max_reqs() -> int:
+    return max(1, min(4, _env_int("SPARK_HY41_SPARKSPEC_T5_MAX_REQS", SPARKSPEC_DEFAULT_T5_MAX_REQS)))
+
+
+def spark_hy41_sparkspec_t5_max_alpha() -> float:
+    return min(max(_env_float("SPARK_HY41_SPARKSPEC_T5_MAX_ALPHA", SPARKSPEC_DEFAULT_T5_MAX_ALPHA), 0.0), 1.0)
+
+
 @dataclass(frozen=True)
 class SparkSpecConfig:
-    """Model-agnostic runtime parameters for SparkSpec Phase 2."""
+    """Model-agnostic runtime parameters for SparkSpec Phase 2 / Wave 17.3."""
 
     max_reqs: int = 4
     max_q: int = 8
@@ -101,6 +118,9 @@ class SparkSpecConfig:
     enable_dcs: bool = True
     enable_phase_gate: bool = True
     enable_prob_tree: bool = True
+    enable_t5: bool = True
+    t5_max_reqs: int = SPARKSPEC_DEFAULT_T5_MAX_REQS
+    t5_max_alpha: float = SPARKSPEC_DEFAULT_T5_MAX_ALPHA
     dcs_decay: float = SPARKSPEC_DEFAULT_EMA_DECAY
     dcs_init_alpha: float = SPARKSPEC_DEFAULT_INIT_ALPHA
     tau_split: float = 0.80
@@ -123,6 +143,9 @@ class SparkSpecConfig:
             enable_dcs=spark_hy41_sparkspec_dcs_enabled(),
             enable_phase_gate=spark_hy41_sparkspec_phase_gate_enabled(),
             enable_prob_tree=spark_hy41_sparkspec_prob_tree_enabled(),
+            enable_t5=spark_hy41_sparkspec_t5_enabled(),
+            t5_max_reqs=spark_hy41_sparkspec_t5_max_reqs(),
+            t5_max_alpha=spark_hy41_sparkspec_t5_max_alpha(),
             dcs_decay=spark_hy41_sparkspec_dcs_decay(),
             tau_split=_env_float("SPARK_HY41_YTREE_TAU_SPLIT", 0.80),
             min_alt_utility_t0=_env_float("SPARK_HY41_YTREE_MIN_ALT_UTILITY_T0", 0.09),
@@ -217,14 +240,31 @@ class SparkSpecStepStateSchema:
         prefix_len: int,
         deep_d: int = 0,
     ) -> tuple[int, int, int, int, int, int, int, int]:
-        if best_topo == TOPO_LINEAR or q_len <= 2:
+        if best_topo == TOPO_LINEAR or q_len <= 2 or q_len > 8:
             return (0, 0, 0, 0, 0, 0, 0, 0)
-        n_alt = 2 if best_topo in (TOPO_ROOT_STAR3, TOPO_BUSH_2X2) else 1
-        if n_alt == 2 and q_len < 4:
+        if best_topo == TOPO_BUSH_BIN2_FULL:
+            n_alt, min_q = 4, 7
+        elif best_topo == TOPO_BUSH_ASYM_D2:
+            n_alt, min_q = 3, 6
+        elif best_topo == TOPO_FORK_D0_D1:
+            n_alt, min_q = 2, 5
+        elif best_topo in (TOPO_ROOT_STAR3, TOPO_BUSH_2X2):
+            n_alt, min_q = 2, 4
+        elif best_topo == TOPO_DEEP_Y:
+            if deep_d < 1 or deep_d >= q_len - 2:
+                return (0, 0, 0, 0, 0, 0, 0, 0)
+            n_alt, min_q = 1, 4
+        elif best_topo == TOPO_ROOT_Y:
+            n_alt, min_q = 1, 3
+        else:
+            return (0, 0, 0, 0, 0, 0, 0, 0)
+        if q_len < min_q:
             return (0, 0, 0, 0, 0, 0, 0, 0)
         trunk_len = q_len - n_alt
         u1 = trunk_len
         u2 = trunk_len + 1
+        u3 = trunk_len + 2
+        u4 = trunk_len + 3
 
         depth_pack = 0
         parent_pack = 0
@@ -235,7 +275,13 @@ class SparkSpecStepStateSchema:
                     p_u = deep_d if best_topo == TOPO_DEEP_Y else 0
                 elif u == u2 and n_alt >= 2:
                     d_u = 1 if best_topo == TOPO_ROOT_STAR3 else 2
-                    p_u = 0 if best_topo == TOPO_ROOT_STAR3 else u1
+                    p_u = 0 if best_topo == TOPO_ROOT_STAR3 else (1 if best_topo == TOPO_FORK_D0_D1 else u1)
+                elif u == u3 and n_alt >= 3:
+                    d_u = 2
+                    p_u = 1
+                elif u == u4 and n_alt >= 4:
+                    d_u = 2
+                    p_u = u1
                 else:
                     d_u = u
                     p_u = 15 if u == 0 else (u - 1)
@@ -254,7 +300,9 @@ class SparkSpecStepStateSchema:
 
         if best_topo == TOPO_ROOT_STAR3:
             anc_u2 = (u2 & 0xF) << 4
-        elif best_topo == TOPO_BUSH_2X2:
+        elif best_topo == TOPO_FORK_D0_D1:
+            anc_u2 = ((u2 & 0xF) << 8) | (1 << 4)
+        elif best_topo in (TOPO_BUSH_2X2, TOPO_BUSH_ASYM_D2, TOPO_BUSH_BIN2_FULL):
             anc_u2 = ((u2 & 0xF) << 8) | ((u1 & 0xF) << 4)
         else:
             anc_u2 = 0
@@ -280,9 +328,22 @@ class SparkSpecStepStateSchema:
         q_len = int(state_row[2])
         if ydrop <= 0 or local_u < q_len - ydrop:
             return int(rel_depth)
-        u1 = q_len - ydrop
-        anc_word = int(state_row[6] if local_u == u1 else state_row[7]) & 0xFFFFFFFF
-        return int((anc_word >> (4 * rel_depth)) & 0xF)
+        if rel_depth <= 0:
+            return 0
+        dpack = int(state_row[4]) & 0xFFFFFFFF
+        ppack = int(state_row[5]) & 0xFFFFFFFF
+        cur_u = int(local_u) & 0xF
+        cur_d = (dpack >> (4 * cur_u)) & 0xF
+        if rel_depth > cur_d:
+            return 0
+        for _ in range(7):
+            if cur_d == rel_depth:
+                return int(cur_u)
+            if cur_d <= 0 or cur_u >= 8:
+                break
+            cur_u = (ppack >> (4 * cur_u)) & 0xF
+            cur_d -= 1
+        return 0
 
 
 @dataclass(frozen=True)

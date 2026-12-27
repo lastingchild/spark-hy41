@@ -65,6 +65,9 @@ from vllm.models.hy_v4_flash.nvidia.sparkspec_core import (
     spark_hy41_sparkspec_dcs_enabled,
     spark_hy41_sparkspec_phase_gate_enabled,
     spark_hy41_sparkspec_prob_tree_enabled,
+    spark_hy41_sparkspec_t5_enabled,
+    spark_hy41_sparkspec_t5_max_alpha,
+    spark_hy41_sparkspec_t5_max_reqs,
 )
 
 YTREE_MAX_Q: int = 8
@@ -82,6 +85,10 @@ TOPO_ROOT_Y: int = 1
 TOPO_ROOT_STAR3: int = 2
 TOPO_BUSH_2X2: int = 3
 TOPO_DEEP_Y: int = 4
+TOPO_BUSH_BIN2_FULL: int = 5
+TOPO_BUSH_ASYM_D2: int = 6
+TOPO_FORK_D0_D1: int = 7
+SPARKSPEC_CAND_COLS: int = 6
 
 _YTREE_STATE_BY_DEV: dict[int, torch.Tensor] = {}
 
@@ -339,6 +346,10 @@ def _propose_sparkspec_tree_kernel(
     dcs_ema_ptr=None,
     ALLOW_PROB_TREE: tl.constexpr = False,
     ENABLE_DCS: tl.constexpr = False,
+    alt1_top2_id_ptr=None,
+    t5_max_alpha=0.55,
+    HAS_T5_CANDS: tl.constexpr = False,
+    CAND_STRIDE: tl.constexpr = 6,
 ):
     req = tl.program_id(0)
     state = tl.load(idx_mapping_ptr + req)
@@ -401,9 +412,11 @@ def _propose_sparkspec_tree_kernel(
             0.0,
             1.30,
         )
+        t5_dcs_ok = alpha_ema < t5_max_alpha
     else:
         tail_scale = 1.0
         av_boost_eff = av_boost_scale
+        t5_dcs_ok = tl.full((), True, dtype=tl.int1)
 
     m0_raw = tl.load(margins_ptr + req * margin_stride + 0)
     m1_raw = tl.load(margins_ptr + req * margin_stride + 1)
@@ -433,9 +446,11 @@ def _propose_sparkspec_tree_kernel(
         )
         a1 = tl.load(alt1_id_ptr + req)
         m1_alt_raw = tl.load(alt1_margin_ptr + req)
+        e_neg_m1_alt = tl.math.exp(-tl.clamp(m1_alt_raw * inv_t, -20.0, 20.0))
+        sig_1_alt = 1.0 / (1.0 + e_neg_m1_alt)
         q1_alt = tl.where(
             a1 >= 0,
-            step_mass / (1.0 + tl.math.exp(-tl.clamp(m1_alt_raw * inv_t, -20.0, 20.0))),
+            step_mass * sig_1_alt,
             0.0,
         )
     else:
@@ -443,6 +458,9 @@ def _propose_sparkspec_tree_kernel(
         has_b0 = False
         e_neg_m02 = 0.0
         a1 = tl.zeros((), dtype=tl.int64) - 1
+        m1_alt_raw = tl.full((), 1.0e9, dtype=tl.float32)
+        e_neg_m1_alt = tl.zeros((), dtype=tl.float32)
+        sig_1_alt = tl.full((), 1.0, dtype=tl.float32)
         q1_alt = 0.0
 
     denom0 = 1.0 + e_neg_m01 + e_neg_m02
@@ -505,6 +523,44 @@ def _propose_sparkspec_tree_kernel(
         0.0,
     )
 
+    e_neg_m11 = tl.math.exp(-tl.clamp(m1_raw * inv_t, -20.0, 20.0))
+    if HAS_T5_CANDS:
+        zero_t5 = tl.zeros((), dtype=tl.float32)
+        d1_alt = tl.load(runner_up_ptr + req * ru_stride + 1)
+        sig_1 = (1.0 / (1.0 + e_neg_m11)).to(tl.float32)
+        has_d1_alt = (t1 >= 0) & (d1_alt >= 0) & (d1_alt != t1) & (m1_raw < 1.0e8)
+        p2_d1 = tl.where(has_d1_alt, (step_mass * (1.0 - sig_1)).to(tl.float32), zero_t5).to(tl.float32)
+        d1_split_gate = tl.where(use_temp_cal, (step_mass * sig_1) < tau_split, m1_raw < logit_tau_split)
+        u_d1_alt = tl.where(
+            t5_dcs_ok
+            & root_pool_d2_ok
+            & (u_a0 > 0.0)
+            & d1_split_gate
+            & has_d1_alt
+            & ((s0 * p2_d1) >= 0.75 * tau_util),
+            (s0 * p2_d1).to(tl.float32),
+            zero_t5,
+        ).to(tl.float32)
+        a1_alt = tl.load(alt1_top2_id_ptr + req)
+        has_a1_alt = (a1 >= 0) & (a1_alt >= 0) & (a1_alt != a1) & (m1_alt_raw < 1.0e8)
+        p2_a1 = tl.where(has_a1_alt, (step_mass * (1.0 - sig_1_alt)).to(tl.float32), zero_t5).to(tl.float32)
+        a1_split_gate = tl.where(use_temp_cal, q1_alt < tau_split, m1_alt_raw < logit_tau_split)
+        u_a1_alt = tl.where(
+            t5_dcs_ok
+            & root_pool_d2_ok
+            & (u_a1 > 0.0)
+            & a1_split_gate
+            & has_a1_alt
+            & ((u_a0 * p2_a1) >= 0.65 * tau_util),
+            (u_a0 * p2_a1).to(tl.float32),
+            zero_t5,
+        ).to(tl.float32)
+    else:
+        d1_alt = tl.zeros((), dtype=tl.int64) - 1
+        u_d1_alt = tl.zeros((), dtype=tl.float32)
+        a1_alt = tl.zeros((), dtype=tl.int64) - 1
+        u_a1_alt = tl.zeros((), dtype=tl.float32)
+
     deep_d = -1
     u_deep = 0.0
     deep_tok = tl.zeros((), dtype=tl.int64) - 1
@@ -521,6 +577,11 @@ def _propose_sparkspec_tree_kernel(
         ud = s_prev * p2_d
         pool_ok = ((next_prefix_len + d + 1) & 3) != 3
         split_ok = tl.where(use_temp_cal, p1_d < tau_split, md_raw < logit_tau_split)
+        deep_floor = tl.where(
+            HAS_T5_CANDS & t5_dcs_ok & (d == 1) & (~root_pool_d1_ok),
+            0.75 * tau_util,
+            tau_util,
+        )
         cand_ok = (
             (~is_prob_tree)
             & pool_ok
@@ -528,7 +589,7 @@ def _propose_sparkspec_tree_kernel(
             & (tok_d >= 0)
             & (ru_d >= 0)
             & (ru_d != tok_d)
-            & (ud >= tau_util)
+            & (ud >= deep_floor)
             & (ud > u_deep)
         )
         deep_d = tl.where(cand_ok, d, deep_d)
@@ -540,17 +601,23 @@ def _propose_sparkspec_tree_kernel(
         tl.store(req_has_tree_ptr + state, 0)
         return
 
-    c_base = req_cand_tok_ptr + state * 4
-    u_base = req_cand_util_ptr + state * 4
+    c_base = req_cand_tok_ptr + state * CAND_STRIDE
+    u_base = req_cand_util_ptr + state * CAND_STRIDE
     tl.store(c_base + 0, tl.where(u_a0 > 0.0, a0, -1))
     tl.store(c_base + 1, tl.where(u_a1 > 0.0, a1, -1))
     tl.store(c_base + 2, tl.where(u_b0 > 0.0, b0, -1))
     tl.store(c_base + 3, tl.where(u_deep > 0.0, deep_tok, -1))
+    if CAND_STRIDE >= 6:
+        tl.store(c_base + 4, tl.where(u_d1_alt > 0.0, d1_alt, -1))
+        tl.store(c_base + 5, tl.where(u_a1_alt > 0.0, a1_alt, -1))
 
     tl.store(u_base + 0, u_a0)
     tl.store(u_base + 1, u_a1)
     tl.store(u_base + 2, u_b0)
     tl.store(u_base + 3, u_deep)
+    if CAND_STRIDE >= 6:
+        tl.store(u_base + 4, u_d1_alt)
+        tl.store(u_base + 5, u_a1_alt)
     tl.store(req_deep_split_ptr + state, deep_d)
     tl.store(req_has_tree_ptr + state, tl.where(is_prob_tree, 2, 1))
 
@@ -617,6 +684,48 @@ def _propose_sparkspec_tree_kernel(
         n6 = tl.maximum(g6, ins2)
         g1, g2, g3, g4, g5, g6 = n1, n2, n3, n4, n5, n6
 
+        if HAS_T5_CANDS:
+            zero_f = tl.zeros((), dtype=tl.float32)
+            rem_d0 = tl.maximum(g0 - (g0 * c1_c), zero_f)
+            cal_d1_alt = tl.where(
+                (~is_prob_tree) & (u_d1_alt > 0.0),
+                tl.minimum(rem_d0, (g0 * c1_c) * e_neg_m11),
+                zero_f,
+            ).to(tl.float32)
+            rem_a0 = tl.maximum(cal_a0 - cal_a1, zero_f)
+            cal_a1_alt = tl.where(
+                (~is_prob_tree) & (u_a1_alt > 0.0),
+                tl.minimum(rem_a0, cal_a1 * e_neg_m1_alt),
+                zero_f,
+            ).to(tl.float32)
+            ins3 = (av_boost_eff * tl.minimum(g0, cal_d1_alt)).to(tl.float32)
+            n1 = tl.maximum(g1, ins3)
+            ins3 = tl.minimum(g1, ins3)
+            n2 = tl.maximum(g2, ins3)
+            ins3 = tl.minimum(g2, ins3)
+            n3 = tl.maximum(g3, ins3)
+            ins3 = tl.minimum(g3, ins3)
+            n4 = tl.maximum(g4, ins3)
+            ins3 = tl.minimum(g4, ins3)
+            n5 = tl.maximum(g5, ins3)
+            ins3 = tl.minimum(g5, ins3)
+            n6 = tl.maximum(g6, ins3)
+            g1, g2, g3, g4, g5, g6 = n1, n2, n3, n4, n5, n6
+
+            ins4 = (av_boost_eff * tl.minimum(g0, cal_a1_alt)).to(tl.float32)
+            n1 = tl.maximum(g1, ins4)
+            ins4 = tl.minimum(g1, ins4)
+            n2 = tl.maximum(g2, ins4)
+            ins4 = tl.minimum(g2, ins4)
+            n3 = tl.maximum(g3, ins4)
+            ins4 = tl.minimum(g3, ins4)
+            n4 = tl.maximum(g4, ins4)
+            ins4 = tl.minimum(g4, ins4)
+            n5 = tl.maximum(g5, ins4)
+            ins4 = tl.minimum(g5, ins4)
+            n6 = tl.maximum(g6, ins4)
+            g1, g2, g3, g4, g5, g6 = n1, n2, n3, n4, n5, n6
+
         ec0 = g0
         ec1 = tl.where(g0 > 1e-6, tl.minimum(1.0, g1 / tl.maximum(g0, 1e-6)), 0.0)
         ec2 = tl.where(g1 > 1e-6, tl.minimum(1.0, g2 / tl.maximum(g1, 1e-6)), 0.0)
@@ -677,6 +786,9 @@ def _prepare_sparkspec_batch_kernel(
     MAX_Q: tl.constexpr,    # 8
     dcs_ema_ptr=None,
     ENABLE_DCS: tl.constexpr = False,
+    ALLOW_T5: tl.constexpr = False,
+    t5_max_alpha=0.55,
+    CAND_STRIDE: tl.constexpr = 6,
 ):
     req = tl.program_id(0)
     st_base = step_state_ptr + req * 8
@@ -717,17 +829,29 @@ def _prepare_sparkspec_batch_kernel(
         tl.store(st_base + k, 0)
     tl.store(topo_out_ptr + req, 0)
 
-    c_base = req_cand_tok_ptr + state * 4
-    u_base = req_cand_util_ptr + state * 4
+    c_base = req_cand_tok_ptr + state * CAND_STRIDE
+    u_base = req_cand_util_ptr + state * CAND_STRIDE
     a0 = tl.load(c_base + 0).to(tl.int32)
     a1 = tl.load(c_base + 1).to(tl.int32)
     b0 = tl.load(c_base + 2).to(tl.int32)
     deep_tok = tl.load(c_base + 3).to(tl.int32)
+    if ALLOW_T5 and (CAND_STRIDE >= 6):
+        d1_alt = tl.load(c_base + 4).to(tl.int32)
+        a1_alt = tl.load(c_base + 5).to(tl.int32)
+    else:
+        d1_alt = tl.zeros((), dtype=tl.int32) - 1
+        a1_alt = tl.zeros((), dtype=tl.int32) - 1
 
     u_a0 = tl.load(u_base + 0)
     u_a1 = tl.load(u_base + 1)
     u_b0 = tl.load(u_base + 2)
     u_deep = tl.load(u_base + 3)
+    if ALLOW_T5 and (CAND_STRIDE >= 6):
+        u_d1_alt = tl.load(u_base + 4)
+        u_a1_alt = tl.load(u_base + 5)
+    else:
+        u_d1_alt = tl.zeros((), dtype=tl.float32)
+        u_a1_alt = tl.zeros((), dtype=tl.float32)
     deep_d = tl.load(req_deep_split_ptr + state)
 
     ts_base = req_trunk_surv_ptr + state * 7
@@ -801,8 +925,41 @@ def _prepare_sparkspec_batch_kernel(
         a_ema = tl.clamp(tl.load(dcs_ema_ptr + state * 2 + 0, mask=can_eval, other=0.65), 0.0, 1.0)
         dcs_h = tl.clamp((a_ema - 0.72) / 0.28, 0.0, 1.0)
         two_alt_hurdle = 1.0e-4 + 0.14 * dcs_h
+        t5_alpha_ok = a_ema < t5_max_alpha
     else:
         two_alt_hurdle = 1.0e-4
+        t5_alpha_ok = tl.full((), True, dtype=tl.int1)
+
+    safe_d1_idx = q_start + tl.minimum(2, tl.maximum(q_len - 1, 0))
+    d1_tok = tl.load(input_ids_ptr + safe_d1_idx)
+    ok_d1_alt = (
+        ALLOW_BUSH
+        & ALLOW_T5
+        & t5_alpha_ok
+        & ok_t1
+        & pool_d2_ok
+        & (d1_alt >= 0)
+        & (d1_alt != d1_tok)
+        & (u_d1_alt > 0.0)
+    )
+    ok_t7 = ok_d1_alt & (q_len >= 5)
+    e7 = tl.where(
+        ok_t7,
+        _trunk_prefix_sum(s0, s1, s2, s3, s4, s5, s6, q_len - 3) + u_a0 + u_d1_alt,
+        -1.0,
+    )
+    ok_t6 = ok_t3 & ok_d1_alt & (q_len >= 6)
+    e6 = tl.where(
+        ok_t6,
+        _trunk_prefix_sum(s0, s1, s2, s3, s4, s5, s6, q_len - 4) + u_a0 + u_a1 + u_d1_alt,
+        -1.0,
+    )
+    ok_t5 = ok_t6 & (q_len >= 7) & (a1_alt >= 0) & (a1_alt != a1) & (u_a1_alt > 0.0)
+    e5 = tl.where(
+        ok_t5,
+        _trunk_prefix_sum(s0, s1, s2, s3, s4, s5, s6, q_len - 5) + u_a0 + u_a1 + u_d1_alt + u_a1_alt,
+        -1.0,
+    )
 
     best_topo = tl.zeros((), dtype=tl.int32)
     best_e = e0 + 1.0e-4
@@ -821,18 +978,49 @@ def _prepare_sparkspec_batch_kernel(
     best_e = tl.where(take2, e2, best_e)
 
     is_prob_tr = has_tree == 2
+    root_multi_ok = take1 | take2
     raw_take3 = ok_t3 & (e3 >= best_e - 1.0e-6) & (e3 > hurdle_2)
-    # On probabilistic Plackett-Luce trees, T3 (conditioned on C_{0,1}) may only
-    # upgrade an already-selected multi-sibling root (T1 or T2), never T0 (W_0=1),
-    # keeping W_0=1 vs W_0>=2 strictly H_{-1}-measurable (exact KL=0).
-    take3 = tl.where(is_prob_tr, (take1 | take2) & raw_take3, raw_take3)
+    # On probabilistic Plackett-Luce trees, (C_{0,0}, C_{0,1})-conditioned topologies
+    # (T3, T7, T6, T5) may only upgrade an already-selected multi-sibling root (T1 or T2),
+    # never T0 (W_0=1), keeping W_0=1 vs W_0>=2 strictly H_{-1}-measurable (exact KL=0).
+    take3 = tl.where(is_prob_tr, root_multi_ok & raw_take3, raw_take3)
     best_topo = tl.where(take3, 3, best_topo)
+    best_e = tl.where(take3, e3, best_e)
+
+    raw_take7 = ok_t7 & (e7 > best_e) & (e7 > hurdle_2)
+    take7 = tl.where(is_prob_tr, root_multi_ok & raw_take7, raw_take7)
+    best_topo = tl.where(take7, 7, best_topo)
+    best_e = tl.where(take7, e7, best_e)
+
+    raw_take6 = ok_t6 & (e6 > best_e + 1.0e-4) & (e6 > hurdle_2)
+    take6 = tl.where(is_prob_tr, root_multi_ok & raw_take6, raw_take6)
+    best_topo = tl.where(take6, 6, best_topo)
+    best_e = tl.where(take6, e6, best_e)
+
+    raw_take5 = ok_t5 & (e5 > best_e + 1.0e-4) & (e5 > hurdle_2)
+    take5 = tl.where(is_prob_tr, root_multi_ok & raw_take5, raw_take5)
+    best_topo = tl.where(take5, 5, best_topo)
+    best_e = tl.where(take5, e5, best_e)
 
     use_tree = best_topo != 0
-    n_alt = tl.where((best_topo == 2) | (best_topo == 3), 2, tl.where(use_tree, 1, 0))
+    n_alt = tl.where(
+        best_topo == 5,
+        4,
+        tl.where(
+            best_topo == 6,
+            3,
+            tl.where(
+                (best_topo == 2) | (best_topo == 3) | (best_topo == 7),
+                2,
+                tl.where(use_tree, 1, 0),
+            ),
+        ),
+    )
     trunk_len = q_len - n_alt
     u1 = trunk_len
     u2 = trunk_len + 1
+    u3 = trunk_len + 2
+    u4 = trunk_len + 3
 
     for u in tl.static_range(0, MAX_Q):
         in_l = u < l_len
@@ -846,11 +1034,17 @@ def _prepare_sparkspec_batch_kernel(
         dep_u1 = tl.where(best_topo == 4, deep_d + 1, 1)
         tl.store(input_ids_ptr + q_start + u1, tok_u1)
         tl.store(positions_ptr + q_start + u1, (computed + dep_u1).to(tl.int64))
-        if n_alt == 2:
-            tok_u2 = tl.where(best_topo == 2, b0, a1)
+        if n_alt >= 2:
+            tok_u2 = tl.where(best_topo == 2, b0, tl.where(best_topo == 7, d1_alt, a1))
             dep_u2 = tl.where(best_topo == 2, 1, 2)
             tl.store(input_ids_ptr + q_start + u2, tok_u2)
             tl.store(positions_ptr + q_start + u2, (computed + dep_u2).to(tl.int64))
+        if n_alt >= 3:
+            tl.store(input_ids_ptr + q_start + u3, d1_alt)
+            tl.store(positions_ptr + q_start + u3, (computed + 2).to(tl.int64))
+        if n_alt >= 4:
+            tl.store(input_ids_ptr + q_start + u4, a1_alt)
+            tl.store(positions_ptr + q_start + u4, (computed + 2).to(tl.int64))
 
     for u in tl.static_range(0, MAX_Q - 1):
         has_p = is_pure_decode & (u + 1 < trunk_len) & (u < l_len)
@@ -860,22 +1054,27 @@ def _prepare_sparkspec_batch_kernel(
         tl.store(child_row_ptr + (l_start + u) * child_stride0 + 0, u + 1, mask=has_p)
 
     if use_tree:
-        if best_topo == 1:
-            tl.store(child_tok_ptr + (l_start + 0) * child_stride0 + 1, a0)
-            tl.store(child_row_ptr + (l_start + 0) * child_stride0 + 1, u1)
-        elif best_topo == 2:
-            tl.store(child_tok_ptr + (l_start + 0) * child_stride0 + 1, a0)
-            tl.store(child_row_ptr + (l_start + 0) * child_stride0 + 1, u1)
-            tl.store(child_tok_ptr + (l_start + 0) * child_stride0 + 2, b0)
-            tl.store(child_row_ptr + (l_start + 0) * child_stride0 + 2, u2)
-        elif best_topo == 3:
-            tl.store(child_tok_ptr + (l_start + 0) * child_stride0 + 1, a0)
-            tl.store(child_row_ptr + (l_start + 0) * child_stride0 + 1, u1)
-            tl.store(child_tok_ptr + (l_start + u1) * child_stride0 + 0, a1)
-            tl.store(child_row_ptr + (l_start + u1) * child_stride0 + 0, u2)
-        elif best_topo == 4:
+        if best_topo == 4:
             tl.store(child_tok_ptr + (l_start + deep_d) * child_stride0 + 1, deep_tok)
             tl.store(child_row_ptr + (l_start + deep_d) * child_stride0 + 1, u1)
+        else:
+            tl.store(child_tok_ptr + (l_start + 0) * child_stride0 + 1, a0)
+            tl.store(child_row_ptr + (l_start + 0) * child_stride0 + 1, u1)
+            if best_topo == 2:
+                tl.store(child_tok_ptr + (l_start + 0) * child_stride0 + 2, b0)
+                tl.store(child_row_ptr + (l_start + 0) * child_stride0 + 2, u2)
+            elif best_topo == 7:
+                tl.store(child_tok_ptr + (l_start + 1) * child_stride0 + 1, d1_alt)
+                tl.store(child_row_ptr + (l_start + 1) * child_stride0 + 1, u2)
+            elif (best_topo == 3) | (best_topo == 6) | (best_topo == 5):
+                tl.store(child_tok_ptr + (l_start + u1) * child_stride0 + 0, a1)
+                tl.store(child_row_ptr + (l_start + u1) * child_stride0 + 0, u2)
+                if (best_topo == 6) | (best_topo == 5):
+                    tl.store(child_tok_ptr + (l_start + 1) * child_stride0 + 1, d1_alt)
+                    tl.store(child_row_ptr + (l_start + 1) * child_stride0 + 1, u3)
+                if best_topo == 5:
+                    tl.store(child_tok_ptr + (l_start + u1) * child_stride0 + 1, a1_alt)
+                    tl.store(child_row_ptr + (l_start + u1) * child_stride0 + 1, u4)
 
         id_chain = tl.full((), 0x76543210, dtype=tl.uint32)
         one_u32 = tl.full((), 1, dtype=tl.uint32)
@@ -885,10 +1084,16 @@ def _prepare_sparkspec_batch_kernel(
             in_q = u < q_len
             is_u1 = (u == u1) & (n_alt >= 1)
             is_u2 = (u == u2) & (n_alt >= 2)
+            is_u3 = (u == u3) & (n_alt >= 3)
+            is_u4 = (u == u4) & (n_alt >= 4)
             d_u = tl.where(
                 is_u1,
                 tl.where(best_topo == 4, deep_d + 1, 1),
-                tl.where(is_u2, tl.where(best_topo == 2, 1, 2), u),
+                tl.where(
+                    is_u2,
+                    tl.where(best_topo == 2, 1, 2),
+                    tl.where(is_u3 | is_u4, 2, u),
+                ),
             )
             p_u = tl.where(
                 u == 0,
@@ -896,7 +1101,11 @@ def _prepare_sparkspec_batch_kernel(
                 tl.where(
                     is_u1,
                     tl.where(best_topo == 4, deep_d, 0),
-                    tl.where(is_u2, tl.where(best_topo == 2, 0, u1), u - 1),
+                    tl.where(
+                        is_u2,
+                        tl.where(best_topo == 2, 0, tl.where(best_topo == 7, 1, u1)),
+                        tl.where(is_u3, 1, tl.where(is_u4, u1, u - 1)),
+                    ),
                 ),
             )
             d_u_c = tl.where(in_q, d_u, 0).to(tl.uint32)
@@ -911,12 +1120,21 @@ def _prepare_sparkspec_batch_kernel(
         anc_root1 = (u1.to(tl.uint32) & 0xF) << 4
         anc_root2 = (u2.to(tl.uint32) & 0xF) << 4
         anc_bush2 = ((u2.to(tl.uint32) & 0xF) << 8) | ((u1.to(tl.uint32) & 0xF) << 4)
+        anc_fork2 = ((u2.to(tl.uint32) & 0xF) << 8) | (one_u32 << 4)
 
         anc_u1 = tl.where(best_topo == 4, anc_deep, anc_root1)
         anc_u2 = tl.where(
             best_topo == 2,
             anc_root2,
-            tl.where(best_topo == 3, anc_bush2, tl.zeros((), dtype=tl.uint32)),
+            tl.where(
+                best_topo == 7,
+                anc_fork2,
+                tl.where(
+                    (best_topo == 3) | (best_topo == 6) | (best_topo == 5),
+                    anc_bush2,
+                    tl.zeros((), dtype=tl.uint32),
+                ),
+            ),
         )
 
         tl.store(st_base + 0, n_alt)
@@ -4039,10 +4257,10 @@ class Hy41YTreeManager:
 
         self.req_has_tree = torch.zeros(max_num_reqs, dtype=torch.int32, device=device)
         self.req_cand_tok = torch.full(
-            (max_num_reqs, 4), -1, dtype=torch.int64, device=device
+            (max_num_reqs, SPARKSPEC_CAND_COLS), -1, dtype=torch.int64, device=device
         )
         self.req_cand_util = torch.zeros(
-            (max_num_reqs, 4), dtype=torch.float32, device=device
+            (max_num_reqs, SPARKSPEC_CAND_COLS), dtype=torch.float32, device=device
         )
         self.req_deep_split = torch.full(
             (max_num_reqs,), -1, dtype=torch.int32, device=device
@@ -4433,6 +4651,7 @@ class Hy41YTreeManager:
         top3_margins: torch.Tensor | None = None,
         alt1_ids: torch.Tensor | None = None,
         alt1_margins: torch.Tensor | None = None,
+        alt1_top2_ids: torch.Tensor | None = None,
         idx_mapping_np: np.ndarray | None = None,
         has_structured_output_reqs: bool = False,
         copy_override_active: bool = False,
@@ -4481,6 +4700,12 @@ class Hy41YTreeManager:
             and top3_margins is not None
             and alt1_ids is not None
             and alt1_margins is not None
+        )
+        has_t5 = (
+            has_bush
+            and spark_hy41_sparkspec_t5_enabled()
+            and alt1_top2_ids is not None
+            and num_reqs <= spark_hy41_sparkspec_t5_max_reqs()
         )
         has_av_out = bool(
             return_av_conf and has_conf_head and confidence_probs is not None
@@ -4538,6 +4763,10 @@ class Hy41YTreeManager:
             PROB_DRAFT_ACTIVE=prob_draft_active,
             ALLOW_PROB_TREE=prob_tree_ok,
             ENABLE_DCS=dcs_ok,
+            alt1_top2_id_ptr=(alt1_top2_ids if has_t5 else runner_up_tokens[:, 0]),
+            t5_max_alpha=float(spark_hy41_sparkspec_t5_max_alpha()),
+            HAS_T5_CANDS=has_t5,
+            CAND_STRIDE=SPARKSPEC_CAND_COLS,
         )
         block_prob_t = prob_draft_active and (not prob_tree_ok)
         if idx_mapping_np is not None:
@@ -4686,6 +4915,13 @@ class Hy41YTreeManager:
             MAX_Q=YTREE_MAX_Q,
             dcs_ema_ptr=self.req_dcs_ema,
             ENABLE_DCS=spark_hy41_sparkspec_dcs_enabled(),
+            ALLOW_T5=(
+                spark_hy41_sparkspec_bush_enabled()
+                and spark_hy41_sparkspec_t5_enabled()
+                and num_reqs <= spark_hy41_sparkspec_t5_max_reqs()
+            ),
+            t5_max_alpha=float(spark_hy41_sparkspec_t5_max_alpha()),
+            CAND_STRIDE=SPARKSPEC_CAND_COLS,
         )
         if idx_np is not None and self._pending_tree_slots:
             self._pending_tree_slots.difference_update(

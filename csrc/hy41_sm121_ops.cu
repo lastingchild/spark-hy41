@@ -3062,10 +3062,11 @@ __device__ __forceinline__ bool top_better_hy41(
 }
 
 __global__ __launch_bounds__(64) void dfly_extract_alt1_top2_pack_kernel(
-    const float* __restrict__ gathered_ptr,  // [batch, 4 * tp_size]
-    const uint8_t* __restrict__ active_ptr,  // [batch] bool
-    int64_t* __restrict__ alt1_id_out,       // [>=batch] int64
-    float* __restrict__ alt1_margin_out,     // [>=batch] float32
+    const float* __restrict__ gathered_ptr,    // [batch, 4 * tp_size]
+    const uint8_t* __restrict__ active_ptr,    // [batch] bool
+    int64_t* __restrict__ alt1_id_out,         // [>=batch] int64
+    float* __restrict__ alt1_margin_out,       // [>=batch] float32
+    int64_t* __restrict__ alt1_top2_id_out,    // optional [>=batch] int64 (a1_alt)
     int64_t batch,
     int64_t gathered_stride0,
     int32_t tp_size) {
@@ -3093,6 +3094,11 @@ __global__ __launch_bounds__(64) void dfly_extract_alt1_top2_pack_kernel(
   alt1_id_out[row] = is_act ? static_cast<int64_t>(i1) : -1LL;
   const float margin = (isfinite(v1) && isfinite(v2)) ? (v1 - v2) : 1e9f;
   alt1_margin_out[row] = is_act ? margin : -1e9f;
+  if (alt1_top2_id_out != nullptr) {
+    const bool has_win2 =
+        (i2 >= 0) && (i2 < 0x7fffffff) && isfinite(v2) && (i2 != i1);
+    alt1_top2_id_out[row] = (is_act && has_win2) ? static_cast<int64_t>(i2) : -1LL;
+  }
 }
 
 __global__ __launch_bounds__(32) void dfly_combine_top8_bush_step0_pack_kernel(
@@ -6854,7 +6860,8 @@ void dfly_extract_alt1_top2_pack(
     const at::Tensor& gathered_pack,
     const at::Tensor& active,
     at::Tensor& alt1_id_out,
-    at::Tensor& alt1_margin_out) {
+    at::Tensor& alt1_margin_out,
+    const c10::optional<at::Tensor>& alt1_top2_id_out) {
   TORCH_CHECK(gathered_pack.is_cuda() && active.is_cuda() &&
                   alt1_id_out.is_cuda() && alt1_margin_out.is_cuda(),
               "dfly_extract_alt1_top2_pack requires CUDA tensors");
@@ -6874,6 +6881,16 @@ void dfly_extract_alt1_top2_pack(
                   alt1_margin_out.is_contiguous() && alt1_margin_out.numel() >= batch &&
                   alt1_margin_out.scalar_type() == at::kFloat,
               "dfly_extract_alt1_top2_pack invalid alt1 outputs");
+  int64_t* alt1_top2_ptr = nullptr;
+  if (alt1_top2_id_out.has_value() && alt1_top2_id_out->defined()) {
+    TORCH_CHECK(alt1_top2_id_out->is_cuda() &&
+                    alt1_top2_id_out->device() == gathered_pack.device() &&
+                    alt1_top2_id_out->is_contiguous() &&
+                    alt1_top2_id_out->numel() >= batch &&
+                    alt1_top2_id_out->scalar_type() == at::kLong,
+                "dfly_extract_alt1_top2_pack invalid alt1_top2_id_out");
+    alt1_top2_ptr = alt1_top2_id_out->data_ptr<int64_t>();
+  }
   const c10::cuda::CUDAGuard guard(gathered_pack.device());
   cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
   const unsigned int blocks = static_cast<unsigned int>((batch + 63) / 64);
@@ -6882,6 +6899,7 @@ void dfly_extract_alt1_top2_pack(
       static_cast<const uint8_t*>(active.data_ptr()),
       alt1_id_out.data_ptr<int64_t>(),
       alt1_margin_out.data_ptr<float>(),
+      alt1_top2_ptr,
       batch,
       gathered_pack.stride(0),
       tp_size);
@@ -16961,7 +16979,7 @@ TORCH_LIBRARY(hy41_sm121, m) {
   m.def("dfly_out_proj_add_top2_ptpc_bf16(Tensor low, Tensor? slot_scale, int step, Tensor w_fp8, Tensor w_scale, Tensor? bias, Tensor local_base, Tensor? alive_flag, Tensor(a!) cta_scratch, Tensor(b!) done_cnt, int vocab_start, int valid_vocab, Tensor(c!) pack_out) -> ()");
   m.def("dfly_out_proj_add_top8_ptpc_bf16(Tensor low, Tensor? slot_scale, int step, Tensor w_fp8, Tensor w_scale, Tensor? bias, Tensor local_base, Tensor? alive_flag, Tensor(a!) cta_scratch, Tensor(b!) done_cnt, int vocab_start, int valid_vocab, Tensor(c!) pack_out) -> ()");
   m.def("dfly_combine_top8_bush_step0_pack(Tensor gathered_pack, Tensor active, int step, Tensor(a!) previous_out, Tensor(b!) draft_tokens_out, Tensor(c!)? top2_id_out, Tensor(d!)? top2_margin_out, Tensor(e!) top3_id_out, Tensor(f!) top3_margin_out) -> ()");
-  m.def("dfly_extract_alt1_top2_pack(Tensor gathered_pack, Tensor active, Tensor(a!) alt1_id_out, Tensor(b!) alt1_margin_out) -> ()");
+  m.def("dfly_extract_alt1_top2_pack(Tensor gathered_pack, Tensor active, Tensor(a!) alt1_id_out, Tensor(b!) alt1_margin_out, Tensor(c!)? alt1_top2_id_out=None) -> ()");
   m.def("dfly_update_step1_phase_gate(Tensor active, Tensor idx_mapping, Tensor next_prefill_lens, Tensor? alive_in, bool gate_enable, Tensor(a!) flag_out) -> ()");
   m.def("dfly_combine_top8_prob_bush_pack(Tensor gathered_pack, Tensor active, Tensor idx_mapping, Tensor temperatures, Tensor seeds, Tensor anchors, int step, float temp_scale, bool prob_enable, Tensor(a!) previous_out, Tensor(b!) draft_tokens_out, Tensor(c!)? top2_id_out, Tensor(d!)? top2_margin_out, Tensor(e!)? top3_id_out, Tensor(f!)? top3_margin_out, Tensor(g!) sparse_ids_out, Tensor(h!) sparse_probs_out, Tensor(i!) sparse_chosen_prob_out, Tensor(j!) sparse_chosen_id_out) -> ()");
   m.def("moe_prefill_w4a4_hy41(Tensor x, Tensor topk_ids, Tensor topk_weights, Tensor w13_hum, Tensor s13_hum, Tensor gs13, Tensor w2_hum, Tensor s2_hum, Tensor gs2, Tensor(a!) counts, Tensor(b!) pad_starts, Tensor(c!) pair_slots, Tensor(d!) sorted_tok, Tensor(e!) sorted_w, Tensor(f!) tile_exp, Tensor(g!) tile_moff, Tensor(h!) meta, Tensor(i!) a1_fp4, Tensor(j!) a1_sf, Tensor(k!) a1_gs, Tensor(l!) a2_fp4, Tensor(m!) a2_sf, Tensor(n!) a2_gs, Tensor(o!) buf1536, Tensor(p!) out, float swiglu_limit) -> ()");

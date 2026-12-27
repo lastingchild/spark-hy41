@@ -3029,7 +3029,41 @@ def test_wave17_2_sparkspec_phase2_ops(device: torch.device) -> None:
     assert int(t2_id[0, 0].item()) == 15  # T=0 still emits det_w2
     assert int(t2_id[1, 0].item()) == -1 and float(t2_mg[1, 0].item()) >= 1e8
 
-    print("[PASS] Wave 17.2 TC Top-8 (B=1..64, odd V), Phase-Gate alive==2, & Prob-Bush Pack / Sample Pack C2")
+    # 5. Wave 17.3 dfly_extract_alt1_top2_pack 4-arg backward compatibility & 5-arg (alt1_top2_id_out / a1_alt) parity
+    g_alt = torch.tensor(
+        [
+            [2.4, 0.0, 1.8, 0.0, 2.9, 0.0, 2.1, 0.0],
+            [1.5, 0.0, -float("inf"), 0.0, -float("inf"), 0.0, -float("inf"), 0.0],
+            [3.2, 0.0, 2.5, 0.0, 2.7, 0.0, 1.9, 0.0],
+        ],
+        dtype=torch.float32,
+        device=device,
+    )
+    alt_i32 = torch.tensor(
+        [
+            [101, 102, 205, 208],
+            [333, 0x7FFFFFFF, 0x7FFFFFFF, 0x7FFFFFFF],
+            [401, 402, 501, 502],
+        ],
+        dtype=torch.int32,
+        device=device,
+    )
+    g_alt[:, 1::2] = alt_i32.view(torch.float32)
+    act_alt = torch.tensor([True, True, False], dtype=torch.bool, device=device)
+    a1_id4 = torch.full((3,), -9, dtype=torch.int64, device=device)
+    a1_mg4 = torch.zeros((3,), dtype=torch.float32, device=device)
+    torch.ops.hy41_sm121.dfly_extract_alt1_top2_pack(g_alt, act_alt, a1_id4, a1_mg4)
+    assert a1_id4.tolist() == [205, 333, -1]
+    assert abs(float(a1_mg4[0].item()) - 0.5) < 1e-5 and float(a1_mg4[1].item()) >= 1e8 and float(a1_mg4[2].item()) <= -1e8
+
+    a1_id5 = torch.full((3,), -9, dtype=torch.int64, device=device)
+    a1_mg5 = torch.zeros((3,), dtype=torch.float32, device=device)
+    a1_t2 = torch.full((3,), -9, dtype=torch.int64, device=device)
+    torch.ops.hy41_sm121.dfly_extract_alt1_top2_pack(g_alt, act_alt, a1_id5, a1_mg5, a1_t2)
+    assert torch.equal(a1_id5, a1_id4) and torch.equal(a1_mg5, a1_mg4)
+    assert a1_t2.tolist() == [101, -1, -1]
+
+    print("[PASS] Wave 17.2/17.3 TC Top-8, Phase-Gate alive==2, Prob-Bush Pack, & 4/5-arg alt1 Top-2 extract")
 
 
 def main() -> None:
