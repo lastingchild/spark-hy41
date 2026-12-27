@@ -2637,7 +2637,9 @@ def patch_sm121_layer_kernels(vllm_root: Path) -> None:
         "        from vllm.models.hy_v4_flash.nvidia.sm121_ops import (\n"
         "            sp_reducescatter_rmsnorm_bf16,\n"
         "        )\n"
-        "        return sp_reducescatter_rmsnorm_bf16(x, norm)\n"
+        "        return sp_reducescatter_rmsnorm_bf16(\n"
+        "            x, norm, launch_engram_prefetch=True\n"
+        "        )\n"
         "    if norm is None:\n"
         "        return x\n"
         "    if reduce:\n"
@@ -3850,7 +3852,9 @@ def patch_sm121_layer_kernels(vllm_root: Path) -> None:
         "        _hy41_set_eng(\n"
         "            self,\n"
         "            hashes,\n"
-        "            sequence_parallel=bool(sequence_parallel and local.tp_size == 2),\n"
+        "            sequence_parallel=bool(\n"
+        "                sequence_parallel and self.multi_head_embedding.tp_size == 2\n"
+        "            ),\n"
         "        )",
     )
     _patch_once(

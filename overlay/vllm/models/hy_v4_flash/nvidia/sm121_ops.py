@@ -1078,6 +1078,17 @@ def launch_armed_engram_lookup_prefetch() -> bool:
     main_stream = torch.cuda.current_stream(dev)
     m_pad = (num_tokens + 1) & ~1
     out_slice = buf[:num_tokens]
+    if not torch.cuda.is_current_stream_capturing():
+        if hasattr(local_hashes, "record_stream"):
+            try:
+                local_hashes.record_stream(aux_stream)
+            except Exception:
+                pass
+        if hasattr(out_slice, "record_stream"):
+            try:
+                out_slice.record_stream(aux_stream)
+            except Exception:
+                pass
     fork_ev.record(main_stream)
     with torch.cuda.stream(aux_stream):
         aux_stream.wait_event(fork_ev)
@@ -1101,6 +1112,7 @@ def launch_armed_engram_lookup_prefetch() -> bool:
         tuple(int(x) for x in local_hashes.stride()),
         buf[:m_pad] if is_prefill_overlap else out_slice,
         join_ev,
+        local_hashes,
     )
     return True
 
@@ -1208,7 +1220,11 @@ def try_engram_lookup_norm_bf16(
                 cand_off = byte_off >> 2
                 if cand_off + heads <= int(full_h.shape[1]):
                     head_col_offset = cand_off
-        elif int(hashes.shape[1]) == heads:
+        elif (
+            isinstance(full_h, torch.Tensor)
+            and full_h.ndim == 2
+            and int(full_h.shape[1]) == heads
+        ):
             head_col_offset = 0
 
         cur_meta = getattr(active_eng, "_hy41_lookup_meta", None)
@@ -1236,7 +1252,7 @@ def try_engram_lookup_norm_bf16(
         inflight = _INFLIGHT_ENGRAM_PREFETCH
         if inflight is not None:
             _INFLIGHT_ENGRAM_PREFETCH = None
-            eng_obj, h_ptr, h_shape, h_stride, pref_buf, join_ev = inflight
+            eng_obj, h_ptr, h_shape, h_stride, pref_buf, join_ev = inflight[:6]
             torch.cuda.current_stream(hashes.device).wait_event(join_ev)
             if (
                 eng_obj is active_eng
@@ -3193,11 +3209,13 @@ def try_linear_prefill_w8a8_bf16(
         and _LATENT_UP_DIRECT_W8A16_MAX_M > 0
         and rows <= _LATENT_UP_DIRECT_W8A16_MAX_M
         and n_dim * k_dim <= 3072 * 1536
+        and k_dim >= 64
         and (k_dim & 63) == 0
         and w_col.stride() == (1, k_dim)
         and (int(x_2d.stride(0)) & 7) == 0
         and (int(x_2d.data_ptr()) & 15) == 0
         and (int(residual.data_ptr()) & 15) == 0
+        and (bias is None or (int(bias.data_ptr()) & 3) == 0)
         and has_sm121_op("linear_w8a16_bf16round_res_hy41")
     ):
         w_row_c = w_col.t()
@@ -3805,7 +3823,15 @@ def sp_allgather_bf16(x_half: torch.Tensor) -> torch.Tensor:
             return roce_comm.all_gather(x_in, 0)
         if x_in.ndim >= 2:
             row_bytes = int(x_in[0].nbytes)
-            chunk_rows = max(8, ((64 * 1024 * 1024) // max(row_bytes, 2)) & ~7)
+            max_ag_half = min(
+                64 * 1024 * 1024,
+                max(
+                    1024 * 1024,
+                    int(os.environ.get("SPARKNET_ROCE_ALLGATHER_MAX_BYTES", "16777216"))
+                    // 2,
+                ),
+            )
+            chunk_rows = max(8, (max_ag_half // max(row_bytes, 2)) & ~7)
             if chunk_rows < half_rows:
                 sample_chunk = x_in[:chunk_rows].contiguous()
                 if roce_comm.should_all_gather(sample_chunk, 0):
@@ -3979,10 +4005,13 @@ def sp_allgather_async_finish_bf16(
 def sp_reducescatter_rmsnorm_bf16(
     x_full: torch.Tensor,
     norm: Any | None = None,
+    *,
+    launch_engram_prefetch: bool = False,
 ) -> torch.Tensor:
     """3-phase SparkNet ABI v10 TP=2 ReduceScatter + optional fused H=3072 Sandwich RMSNorm."""
     assert x_full.ndim == 2
-    launch_armed_engram_lookup_prefetch()
+    if launch_engram_prefetch:
+        launch_armed_engram_lookup_prefetch()
     rows, cols = x_full.shape
     if (rows & 1) != 0:
         x_even = torch.empty((rows + 1, cols), dtype=x_full.dtype, device=x_full.device)
@@ -4338,7 +4367,15 @@ def sp_p2p_swap_bf16(to_peer: torch.Tensor) -> torch.Tensor:
                     return rx_views[0]
                 if tx.ndim >= 2:
                     row_bytes = int(tx[0].nbytes)
-                    chunk_rows = max(8, ((64 * 1024 * 1024) // max(row_bytes, 2)) & ~7)
+                    p2p_half_cap = 64 * 1024 * 1024
+                    if hasattr(dm, "_p2p_arena_half_cap"):
+                        try:
+                            cap_b = int(dm._p2p_arena_half_cap())
+                            if cap_b > 0:
+                                p2p_half_cap = min(p2p_half_cap, max(1024 * 1024, cap_b // 2))
+                        except Exception:
+                            pass
+                    chunk_rows = max(8, (p2p_half_cap // max(row_bytes, 2)) & ~7)
                     if (
                         chunk_rows < rows
                         and (row_bytes & 15) == 0
@@ -5094,7 +5131,7 @@ def _detect_vllm_fp8_ds_mla_scale_mode(device: torch.device) -> int:
         kv_lora = (
             torch.randn((4, 576), generator=g, dtype=torch.float32) * 3.7
         ).to(device=device, dtype=torch.bfloat16)
-        kv_lora[1, :512].mul_(1e-5)
+        kv_lora[1, :512].mul_(1e-7)
         kv_lora[2, :512].zero_()
         q_nw = torch.ones((1024,), dtype=torch.bfloat16, device=device)
         kv_nw = torch.linspace(0.5, 1.5, 512, dtype=torch.float32).to(
@@ -5114,7 +5151,11 @@ def _detect_vllm_fp8_ds_mla_scale_mode(device: torch.device) -> int:
         kv_cache_ref = torch.zeros((1, 64, 656), dtype=torch.uint8, device=device)
         slots = torch.tensor([0, 1, 2, 3], dtype=torch.int64, device=device)
         one_scale = torch.ones((1,), dtype=torch.float32, device=device)
-        concat_fn(kv_ref, kpe_ref, kv_cache_ref, slots, "fp8_ds_mla", one_scale)
+        kpe_2d = kpe_ref.squeeze(1)
+        try:
+            concat_fn(kv_ref, kpe_2d, kv_cache_ref, slots, "fp8_ds_mla", one_scale, False)
+        except TypeError:
+            concat_fn(kv_ref, kpe_2d, kv_cache_ref, slots, "fp8_ds_mla", one_scale)
         target_u8 = kv_cache_ref[0, :4]
 
         q_cand = torch.empty_like(q_ref)
@@ -5139,8 +5180,22 @@ def _detect_vllm_fp8_ds_mla_scale_mode(device: torch.device) -> int:
             ):
                 _FP8_DS_MLA_SCALE_MODE_CACHE[dev_idx] = cand_mode
                 return cand_mode
-    except Exception:
-        pass
+        import logging
+
+        logging.getLogger(__name__).warning(
+            "HY41 direct fp8_ds_mla KV boot probe did not match byte-for-byte on dev=%d; "
+            "falling back to legacy update_kv_cache.",
+            dev_idx,
+        )
+    except Exception as exc:
+        import logging
+
+        logging.getLogger(__name__).warning(
+            "HY41 direct fp8_ds_mla KV boot probe failed on dev=%d (%s); "
+            "falling back to legacy update_kv_cache.",
+            dev_idx,
+            exc,
+        )
 
     _FP8_DS_MLA_SCALE_MODE_CACHE[dev_idx] = -1
     return -1
@@ -5169,6 +5224,9 @@ def _resolve_direct_fp8_ds_mla_kv_target(
         or not has_sm121_op("fused_mrope_norm_kv_fp8_ds_mla_hy41")
         or not has_sm121_op("scatter_fp8_ds_mla_2half_slots_hy41")
     ):
+        return None
+    k_scale_f = getattr(mla_attn, "_k_scale_float", None)
+    if k_scale_f is not None and float(k_scale_f) != 1.0:
         return None
     q_lora_rank = int(getattr(attn_layer, "q_lora_rank", 0))
     q_nw = getattr(getattr(attn_layer, "q_a_layernorm", None), "weight", None)
@@ -7708,12 +7766,19 @@ def run_moe_sp_local_latent_bf16(
             if (
                 _ENABLE_LATENT_UP_RS_OVERLAP
                 and rs_state is not None
-                and m_half > _LATENT_UP_DIRECT_W8A16_MAX_M
+                and not (
+                    _LATENT_UP_DIRECT_W8A16_MAX_M > 0
+                    and _PREFILL_W8A8_MIN_M <= m_half <= _LATENT_UP_DIRECT_W8A16_MAX_M
+                )
                 and isinstance(up_w_col, torch.Tensor)
                 and isinstance(up_ws_row, torch.Tensor)
                 and up_w_col.is_cuda
                 and up_w_col.dtype == torch.float8_e4m3fn
                 and up_w_col.ndim == 2
+                and (int(up_w_col.data_ptr()) & 15) == 0
+                and int(up_w_col.shape[0]) == int(routed_lat_even.shape[1])
+                and int(up_w_col.shape[1]) == int(shared_half.shape[1])
+                and (int(up_w_col.shape[0]) & 7) == 0
                 and up_w_col.stride() == (1, int(up_w_col.shape[0]))
                 and int(up_w_col.shape[0]) * int(up_w_col.shape[1]) <= 3072 * 1536
                 and up_ws_row.is_cuda
@@ -8392,6 +8457,36 @@ def prepare_hy41_sp_prefill_replicas(model: torch.nn.Module) -> None:
             dense_mlp_layers += 1
 
     setattr(model, "_hy41_sp_replicas_ready", True)
+    if _ENABLE_DIRECT_KV_FP8_DS_MLA and (swa_layers or sparse_layers):
+        probe_dev = next(
+            (p.device for p in model.parameters() if p.is_cuda),
+            torch.device("cuda", torch.cuda.current_device()),
+        )
+        local_mode = int(_detect_vllm_fp8_ds_mla_scale_mode(probe_dev))
+        try:
+            mode_t = torch.full((1, 8), local_mode, dtype=torch.int16, device=probe_dev)
+            both_modes = _tp2_allgather_dim0(mode_t)
+            r0_m, r1_m = int(both_modes[0, 0].item()), int(both_modes[1, 0].item())
+            dev_idx = -1 if probe_dev.index is None else int(probe_dev.index)
+            if r0_m != r1_m or r0_m < 0 or r1_m < 0:
+                _FP8_DS_MLA_SCALE_MODE_CACHE[dev_idx] = -1
+                logging.getLogger(__name__).warning(
+                    "HY41 direct fp8_ds_mla KV disabled across TP=2 (rank0=%d, rank1=%d).",
+                    r0_m,
+                    r1_m,
+                )
+            else:
+                _FP8_DS_MLA_SCALE_MODE_CACHE[dev_idx] = r0_m
+                logging.getLogger(__name__).info(
+                    "HY41 direct fp8_ds_mla KV boot probe verified byte-exact across TP=2 (scale_mode=%d).",
+                    r0_m,
+                )
+        except Exception as exc:
+            logging.getLogger(__name__).warning(
+                "HY41 direct fp8_ds_mla TP=2 boot-probe sync skipped (%s); local_mode=%d.",
+                exc,
+                local_mode,
+            )
     gc.collect()
     torch.cuda.empty_cache()
     if swa_layers or sparse_layers or moe_layers or dense_mlp_layers or engram_layers:

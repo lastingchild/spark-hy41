@@ -826,10 +826,15 @@ def test_2_swa_sp_causal_halo_and_boot_probe_0ulp() -> None:
                 slots: torch.Tensor,
                 _dt: str,
                 _sc: torch.Tensor,
+                _skip_scale: bool = False,
                 pm: int = probe_mode,
             ) -> None:
+                assert k_pe.ndim == 2 and tuple(k_pe.shape) == (4, 64), (
+                    f"concat_and_cache_mla requires 2D k_pe (4, 64), got {tuple(k_pe.shape)}"
+                )
+                assert _skip_scale is False
                 packed = _ref_pack_fp8_ds_mla(
-                    kv_c, k_pe.squeeze(1), pow2_scale=(pm == 1)
+                    kv_c, k_pe, pow2_scale=(pm == 1)
                 )
                 if pm == -1:
                     packed[:, 0] ^= 0xFF
@@ -1519,7 +1524,6 @@ def test_4_engram_o5a_o5b_z4_0ulp_and_stale_arm_guard() -> None:
                 ),
                 (sm121_ops, "_ENGRAM_PREFETCH_BUF_CACHE", {}),
                 (sm121_ops, "_ENGRAM_PREFILL_PREFETCH_BUF_CACHE", {}),
-                (sm121_ops, "has_sm121_op", lambda _n: True),
                 (sm121_ops, "_PREFILL_SP_MIN_M", 256),
                 (sm121_ops, "_PREFILL_W8A8_MIN_M", 64),
             ]
@@ -1934,7 +1938,9 @@ def test_6_wiring_zero_korean_and_wave17_merge_tree() -> None:
     assert 'SPARK_HY41_ENGRAM_PREFILL_OVERLAP="${SPARK_HY41_ENGRAM_PREFILL_OVERLAP:-1}"' in tp2_text
     assert 'SPARK_HY41_LATENT_UP_RS_OVERLAP="${SPARK_HY41_LATENT_UP_RS_OVERLAP:-1}"' in tp2_text
     assert "use_sp=use_sp" in hooks_text
-    assert "sequence_parallel=bool(sequence_parallel and local.tp_size == 2)" in hooks_text
+    assert "self.multi_head_embedding.tp_size == 2" in hooks_text
+    assert "sequence_parallel and local.tp_size == 2)," not in hooks_text
+    assert "launch_engram_prefetch=True" in hooks_text
 
     # Zero-Korean character scan across all tracked + untracked repo text files
     hangul_re = re.compile(r"[\u1100-\u11ff\u3130-\u318f\uac00-\ud7af]")
