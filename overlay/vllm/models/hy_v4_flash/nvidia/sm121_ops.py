@@ -4293,6 +4293,8 @@ def can_sparse_sp_full_heads(attn_layer: Any, full_num_tokens: int) -> bool:
             int(block_stride_rows) < block_size
             or (int(block_stride_rows) & 63) != 0
             or kv_u8_rows.ndim != 2
+            or (int(kv_u8_rows.shape[0]) & 63) != 0
+            or int(kv_u8_rows.shape[0]) < 64
             or int(kv_u8_rows.shape[1]) != 656
             or int(kv_u8_rows.stride(1)) != 1
             or int(kv_u8_rows.stride(0)) != 656
@@ -4882,8 +4884,7 @@ def run_sparse_sp_full_heads_bf16(
             )
             assert q_cat_32h is not None
             kv_u8_rows = kv_rows_cache.view(torch.uint8)
-            num_blocks = int(mla_attn.kv_cache.shape[0])
-            total_strided_pages = (num_blocks * int(block_stride_rows)) // 64
+            total_strided_pages = int(kv_u8_rows.shape[0]) // 64
             kv_flat_u8 = kv_u8_rows.as_strided(
                 (total_strided_pages, 64 * 656), (64 * 656, 1)
             )

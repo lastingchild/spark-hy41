@@ -359,6 +359,21 @@ def test_bottleneck2_complementary_quarter_split_and_snapshots() -> None:
     assert torch.equal(snap_short[33, :599], torch.arange(599, dtype=torch.int32))
     assert (snap_short[33, 599:] == -1).all()
 
+    # 5. Interleaved multi-layer KV storage view bounds check (storage_offset > 0 on last block)
+    num_blocks, block_size, block_stride_rows = 16, 256, 3264
+    raw_pool = torch.zeros((num_blocks * block_stride_rows * 656,), dtype=torch.uint8)
+    layer_byte_off = 101376  # non-zero layer offset inside each interleaved 2.1 MiB block
+    layer_kv = raw_pool.as_strided(
+        (num_blocks, block_size, 656),
+        (block_stride_rows * 656, 656, 1),
+        storage_offset=layer_byte_off,
+    )
+    num_flat_rows = (num_blocks - 1) * block_stride_rows + block_size
+    kv_u8_rows = layer_kv.as_strided((num_flat_rows, 656), (656, 1))
+    total_strided_pages = int(kv_u8_rows.shape[0]) // 64
+    kv_flat_u8 = kv_u8_rows.as_strided((total_strided_pages, 64 * 656), (64 * 656, 1))
+    assert kv_flat_u8.shape == (total_strided_pages, 41984)
+
     print(
         "[PASS] Bottleneck #2: 50%/50% Complementary Quarter-Split & rank-identical topk_snapshot"
     )
