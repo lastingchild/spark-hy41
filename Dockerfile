@@ -387,6 +387,8 @@ for op_name in (
     "dfly_conf_survival_gate_f32",
     "dfly_out_proj_add_top2_ptpc_bf16",
     "dfly_out_proj_add_top8_ptpc_bf16",
+    "dfly_combine_top8_bush_step0_pack",
+    "dfly_extract_alt1_top2_pack",
     "set_stream_l2_persisting_hy41",
 ):
     assert hasattr(torch.ops.hy41_sm121, op_name), f"missing op {op_name}"

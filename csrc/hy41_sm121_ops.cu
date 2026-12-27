@@ -3061,6 +3061,141 @@ __device__ __forceinline__ bool top_better_hy41(
   return (va > vb) || ((va == vb) && (ia < ib));
 }
 
+__global__ __launch_bounds__(64) void dfly_extract_alt1_top2_pack_kernel(
+    const float* __restrict__ gathered_ptr,  // [batch, 4 * tp_size]
+    const uint8_t* __restrict__ active_ptr,  // [batch] bool
+    int64_t* __restrict__ alt1_id_out,       // [>=batch] int64
+    float* __restrict__ alt1_margin_out,     // [>=batch] float32
+    int64_t batch,
+    int64_t gathered_stride0,
+    int32_t tp_size) {
+  const int64_t row = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (row >= batch) {
+    return;
+  }
+  float v1 = -INFINITY, v2 = -INFINITY;
+  int32_t i1 = 0x7fffffff, i2 = 0x7fffffff;
+  const float* row_g = gathered_ptr + row * gathered_stride0;
+  for (int r = 0; r < tp_size; ++r) {
+    const float va = row_g[r * 4 + 0];
+    const int32_t ia = __float_as_int(row_g[r * 4 + 1]);
+    const float vb = row_g[r * 4 + 2];
+    const int32_t ib = __float_as_int(row_g[r * 4 + 3]);
+    if (ia < 0x7fffffff) {
+      top2_insert(v1, i1, v2, i2, va, ia);
+    }
+    if (ib < 0x7fffffff) {
+      top2_insert(v1, i1, v2, i2, vb, ib);
+    }
+  }
+  const bool has_win1 = (i1 >= 0) && (i1 < 0x7fffffff) && isfinite(v1);
+  const bool is_act = (active_ptr[row] != 0) && has_win1;
+  alt1_id_out[row] = is_act ? static_cast<int64_t>(i1) : -1LL;
+  const float margin = (isfinite(v1) && isfinite(v2)) ? (v1 - v2) : 1e9f;
+  alt1_margin_out[row] = is_act ? margin : -1e9f;
+}
+
+__global__ __launch_bounds__(32) void dfly_combine_top8_bush_step0_pack_kernel(
+    const float* __restrict__ gathered_ptr,  // [batch, 16 * tp_size]
+    const uint8_t* __restrict__ active_ptr,  // [batch] bool
+    int64_t* __restrict__ previous_out,      // [batch] int64
+    int64_t* __restrict__ draft_tokens_out,  // [max_reqs, num_steps] int64
+    int64_t* __restrict__ top2_id_out,       // [max_reqs, num_steps] int64
+    float* __restrict__ top2_margin_out,     // [max_reqs, num_steps] float32
+    int64_t* __restrict__ top3_id_out,       // [max_reqs] int64
+    float* __restrict__ top3_margin_out,     // [max_reqs] float32
+    int64_t gathered_stride0,
+    int64_t draft_stride0,
+    int64_t top2_stride0,
+    int32_t tp_size,
+    int32_t step) {
+  __shared__ float smTopV[3];
+  __shared__ int32_t smTopI[3];
+
+  const int64_t row = static_cast<int64_t>(blockIdx.x);
+  const int lane = static_cast<int>(threadIdx.x);
+  const float* row_g = gathered_ptr + row * gathered_stride0;
+  const int total_cands = 8 * tp_size;
+
+  float cand_v = -INFINITY;
+  int32_t cand_i = 0x7fffffff;
+  for (int idx = lane; idx < total_cands; idx += 32) {
+    const float v = row_g[2 * idx + 0];
+    const int32_t id = __float_as_int(row_g[2 * idx + 1]);
+    if (id >= 0 && id < 0x7fffffff && isfinite(v) && top_better_hy41(v, id, cand_v, cand_i)) {
+      cand_v = v;
+      cand_i = id;
+    }
+  }
+
+#pragma unroll
+  for (int k = 0; k < 3; ++k) {
+    float bv = cand_v;
+    int32_t bi = cand_i;
+#pragma unroll
+    for (int mask = 16; mask >= 1; mask >>= 1) {
+      const float ov = __shfl_xor_sync(0xffffffffu, bv, mask);
+      const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, mask);
+      if (top_better_hy41(ov, oi, bv, bi)) {
+        bv = ov;
+        bi = oi;
+      }
+    }
+    if (lane == 0) {
+      smTopV[k] = bv;
+      smTopI[k] = bi;
+    }
+    __syncwarp();
+    if (k < 2 && bi < 0x7fffffff && cand_i == bi) {
+      cand_v = -INFINITY;
+      cand_i = 0x7fffffff;
+      for (int idx = lane; idx < total_cands; idx += 32) {
+        const float v = row_g[2 * idx + 0];
+        const int32_t id = __float_as_int(row_g[2 * idx + 1]);
+        bool already = false;
+        for (int p = 0; p <= k; ++p) {
+          already = already || (id == smTopI[p]);
+        }
+        if (!already && id >= 0 && id < 0x7fffffff && isfinite(v) &&
+            top_better_hy41(v, id, cand_v, cand_i)) {
+          cand_v = v;
+          cand_i = id;
+        }
+      }
+    }
+    __syncwarp();
+  }
+
+  if (lane == 0) {
+    const int32_t id0 = smTopI[0];
+    const int32_t id1 = smTopI[1];
+    const int32_t id2 = smTopI[2];
+    const float z0 = smTopV[0];
+    const float z1 = smTopV[1];
+    const float z2 = smTopV[2];
+    const bool has_win1 = (id0 >= 0) && (id0 < 0x7fffffff) && isfinite(z0);
+    const bool has_win2 = (id1 >= 0) && (id1 < 0x7fffffff) && isfinite(z1);
+    const bool has_win3 = (id2 >= 0) && (id2 < 0x7fffffff) && isfinite(z2);
+    const int64_t win1 = has_win1 ? static_cast<int64_t>(id0) : 0LL;
+    const int64_t win2 = has_win2 ? static_cast<int64_t>(id1) : win1;
+    const int64_t win3 = has_win3 ? static_cast<int64_t>(id2) : -1LL;
+    const bool is_act = (active_ptr[row] != 0) && has_win1;
+    previous_out[row] = win1;
+    draft_tokens_out[row * draft_stride0 + step] = is_act ? win1 : -1LL;
+    if (top2_id_out != nullptr) {
+      top2_id_out[row * top2_stride0 + step] = is_act ? win2 : -1LL;
+    }
+    if (top2_margin_out != nullptr) {
+      const float m12 = (isfinite(z0) && isfinite(z1)) ? (z0 - z1) : 1e9f;
+      top2_margin_out[row * top2_stride0 + step] = is_act ? m12 : -1e9f;
+    }
+    const bool valid3 = is_act && has_win3 && (win3 != win1) && (win3 != win2);
+    top3_id_out[row] = valid3 ? win3 : -1LL;
+    const float m13 = (isfinite(z0) && isfinite(z2)) ? (z0 - z2) : 1e9f;
+    top3_margin_out[row] = valid3 ? m13 : 1e9f;
+  }
+}
+
 __device__ __forceinline__ void top8_insert_hy41(
     float& v0, int32_t& i0,
     float& v1, int32_t& i1,
@@ -6392,6 +6527,127 @@ void dfly_combine_top2_pack(
       top2_id_ptr,
       top2_margin_ptr,
       batch,
+      gathered_pack.stride(0),
+      draft_tokens_out.stride(0),
+      top2_stride0,
+      tp_size,
+      static_cast<int32_t>(step));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void dfly_extract_alt1_top2_pack(
+    const at::Tensor& gathered_pack,
+    const at::Tensor& active,
+    at::Tensor& alt1_id_out,
+    at::Tensor& alt1_margin_out) {
+  TORCH_CHECK(gathered_pack.is_cuda() && active.is_cuda() &&
+                  alt1_id_out.is_cuda() && alt1_margin_out.is_cuda(),
+              "dfly_extract_alt1_top2_pack requires CUDA tensors");
+  TORCH_CHECK(gathered_pack.dim() == 2 && gathered_pack.stride(1) == 1 &&
+                  gathered_pack.scalar_type() == at::kFloat &&
+                  (gathered_pack.size(1) % 4 == 0),
+              "dfly_extract_alt1_top2_pack expects [B, 4*TP] FP32 gathered_pack");
+  const int64_t batch = gathered_pack.size(0);
+  if (batch <= 0) {
+    return;
+  }
+  const int32_t tp_size = static_cast<int32_t>(gathered_pack.size(1) / 4);
+  TORCH_CHECK(active.is_contiguous() && active.numel() >= batch && active.element_size() == 1,
+              "dfly_extract_alt1_top2_pack expects contiguous bool/uint8 active [B]");
+  TORCH_CHECK(alt1_id_out.is_contiguous() && alt1_id_out.numel() >= batch &&
+                  alt1_id_out.scalar_type() == at::kLong &&
+                  alt1_margin_out.is_contiguous() && alt1_margin_out.numel() >= batch &&
+                  alt1_margin_out.scalar_type() == at::kFloat,
+              "dfly_extract_alt1_top2_pack invalid alt1 outputs");
+  const c10::cuda::CUDAGuard guard(gathered_pack.device());
+  cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
+  const unsigned int blocks = static_cast<unsigned int>((batch + 63) / 64);
+  dfly_extract_alt1_top2_pack_kernel<<<blocks, 64, 0, stream>>>(
+      gathered_pack.data_ptr<float>(),
+      static_cast<const uint8_t*>(active.data_ptr()),
+      alt1_id_out.data_ptr<int64_t>(),
+      alt1_margin_out.data_ptr<float>(),
+      batch,
+      gathered_pack.stride(0),
+      tp_size);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void dfly_combine_top8_bush_step0_pack(
+    const at::Tensor& gathered_pack,
+    const at::Tensor& active,
+    int64_t step,
+    at::Tensor& previous_out,
+    at::Tensor& draft_tokens_out,
+    const c10::optional<at::Tensor>& top2_id_out,
+    const c10::optional<at::Tensor>& top2_margin_out,
+    at::Tensor& top3_id_out,
+    at::Tensor& top3_margin_out) {
+  TORCH_CHECK(gathered_pack.is_cuda() && active.is_cuda() &&
+                  previous_out.is_cuda() && draft_tokens_out.is_cuda() &&
+                  top3_id_out.is_cuda() && top3_margin_out.is_cuda(),
+              "dfly_combine_top8_bush_step0_pack requires CUDA tensors");
+  TORCH_CHECK(gathered_pack.dim() == 2 && gathered_pack.stride(1) == 1 &&
+                  gathered_pack.scalar_type() == at::kFloat &&
+                  (gathered_pack.size(1) % 16 == 0),
+              "dfly_combine_top8_bush_step0_pack expects [B, 16*TP] FP32 gathered_pack");
+  const int64_t batch = gathered_pack.size(0);
+  if (batch <= 0) {
+    return;
+  }
+  const int32_t tp_size = static_cast<int32_t>(gathered_pack.size(1) / 16);
+  TORCH_CHECK(active.is_contiguous() && active.numel() >= batch && active.element_size() == 1,
+              "dfly_combine_top8_bush_step0_pack invalid active");
+  TORCH_CHECK(previous_out.is_contiguous() && previous_out.numel() == batch &&
+                  previous_out.scalar_type() == at::kLong &&
+                  draft_tokens_out.dim() == 2 && draft_tokens_out.stride(1) == 1 &&
+                  draft_tokens_out.size(0) >= batch && step >= 0 &&
+                  step < draft_tokens_out.size(1) &&
+                  draft_tokens_out.scalar_type() == at::kLong,
+              "dfly_combine_top8_bush_step0_pack invalid previous/draft_tokens");
+  TORCH_CHECK(top3_id_out.is_contiguous() && top3_id_out.numel() >= batch &&
+                  top3_id_out.scalar_type() == at::kLong &&
+                  top3_margin_out.is_contiguous() && top3_margin_out.numel() >= batch &&
+                  top3_margin_out.scalar_type() == at::kFloat,
+              "dfly_combine_top8_bush_step0_pack invalid top3 outputs");
+
+  int64_t* top2_id_ptr = nullptr;
+  int64_t top2_stride0 = 0;
+  if (top2_id_out.has_value() && top2_id_out->defined()) {
+    TORCH_CHECK(top2_id_out->is_cuda() && top2_id_out->dim() == 2 &&
+                    top2_id_out->stride(1) == 1 && top2_id_out->size(0) >= batch &&
+                    step < top2_id_out->size(1) && top2_id_out->scalar_type() == at::kLong,
+                "dfly_combine_top8_bush_step0_pack invalid top2_id_out");
+    top2_id_ptr = top2_id_out->data_ptr<int64_t>();
+    top2_stride0 = top2_id_out->stride(0);
+  }
+  float* top2_margin_ptr = nullptr;
+  if (top2_margin_out.has_value() && top2_margin_out->defined()) {
+    TORCH_CHECK(top2_margin_out->is_cuda() && top2_margin_out->dim() == 2 &&
+                    top2_margin_out->stride(1) == 1 && top2_margin_out->size(0) >= batch &&
+                    step < top2_margin_out->size(1) &&
+                    top2_margin_out->scalar_type() == at::kFloat,
+                "dfly_combine_top8_bush_step0_pack invalid top2_margin_out");
+    top2_margin_ptr = top2_margin_out->data_ptr<float>();
+    if (top2_stride0 == 0) {
+      top2_stride0 = top2_margin_out->stride(0);
+    } else {
+      TORCH_CHECK(top2_margin_out->stride(0) == top2_stride0,
+                  "dfly_combine_top8_bush_step0_pack top2 stride mismatch");
+    }
+  }
+
+  const c10::cuda::CUDAGuard guard(gathered_pack.device());
+  cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
+  dfly_combine_top8_bush_step0_pack_kernel<<<static_cast<unsigned int>(batch), 32, 0, stream>>>(
+      gathered_pack.data_ptr<float>(),
+      static_cast<const uint8_t*>(active.data_ptr()),
+      previous_out.data_ptr<int64_t>(),
+      draft_tokens_out.data_ptr<int64_t>(),
+      top2_id_ptr,
+      top2_margin_ptr,
+      top3_id_out.data_ptr<int64_t>(),
+      top3_margin_out.data_ptr<float>(),
       gathered_pack.stride(0),
       draft_tokens_out.stride(0),
       top2_stride0,
@@ -13787,6 +14043,7 @@ __global__ void __launch_bounds__(256, 2) dfly_out_proj_add_top2_tc_ptpc_k128_bf
     int64_t low_stride0,
     int64_t base_stride0,
     int32_t batch,
+    int32_t base_rows,
     int32_t step,
     int32_t slot_scale_mode,  // 0 = none, 1 = BF16, 2 = FP32
     int32_t vocab_start,
@@ -13879,10 +14136,14 @@ __global__ void __launch_bounds__(256, 2) dfly_out_proj_add_top2_tc_ptpc_k128_bf
 
   const bool lo_valid = (grp < b_cnt);
   const bool hi_valid = (grp + 8 < b_cnt);
+  const int lo_row = b_base + grp;
+  const int hi_row = b_base + grp + 8;
+  const int lo_base_idx = (lo_row < base_rows) ? lo_row : (lo_row - base_rows);
+  const int hi_base_idx = (hi_row < base_rows) ? hi_row : (hi_row - base_rows);
   const __nv_bfloat16* base_lo_row =
-      lo_valid ? (base_ptr + static_cast<int64_t>(b_base + grp) * base_stride0) : base_ptr;
+      lo_valid ? (base_ptr + static_cast<int64_t>(lo_base_idx) * base_stride0) : base_ptr;
   const __nv_bfloat16* base_hi_row =
-      hi_valid ? (base_ptr + static_cast<int64_t>(b_base + grp + 8) * base_stride0) : base_ptr;
+      hi_valid ? (base_ptr + static_cast<int64_t>(hi_base_idx) * base_stride0) : base_ptr;
 
   float v1_lo = -INFINITY, v2_lo = -INFINITY;
   int32_t i1_lo = 0x7fffffff, i2_lo = 0x7fffffff;
@@ -14111,10 +14372,12 @@ void dfly_out_proj_add_top2_ptpc_bf16(
   TORCH_CHECK(w_scale.is_contiguous() && w_scale.numel() == local_vocab &&
                   w_scale.scalar_type() == at::kFloat,
               "dfly_out_proj_add_top2_ptpc_bf16 expects contiguous FP32 w_scale [V_local]");
-  TORCH_CHECK(local_base.dim() == 2 && local_base.size(0) == batch &&
+  const int64_t base_rows = local_base.size(0);
+  TORCH_CHECK(local_base.dim() == 2 &&
+                  (base_rows == batch || (base_rows > 0 && 2 * base_rows == batch)) &&
                   local_base.size(1) >= valid_vocab && local_base.stride(1) == 1 &&
                   local_base.scalar_type() == at::kBFloat16,
-              "dfly_out_proj_add_top2_ptpc_bf16 expects BF16 local_base [B, V_local]");
+              "dfly_out_proj_add_top2_ptpc_bf16 expects BF16 local_base [B or B/2, V_local]");
   const int64_t tiles_b16 = (batch + 15) / 16;
   const int64_t req_cnt = (batch == 1) ? 1 : tiles_b16;
   TORCH_CHECK(cta_scratch.is_contiguous() && cta_scratch.scalar_type() == at::kFloat &&
@@ -14202,6 +14465,7 @@ void dfly_out_proj_add_top2_ptpc_bf16(
         low.stride(0),
         local_base.stride(0),
         static_cast<int32_t>(batch),
+        static_cast<int32_t>(base_rows),
         static_cast<int32_t>(step),
         slot_sc_mode,
         static_cast<int32_t>(vocab_start),
@@ -16086,6 +16350,8 @@ TORCH_LIBRARY(hy41_sm121, m) {
   m.def("dfly_conf_survival_gate_f32(Tensor conf_probs, Tensor active, Tensor(a!) cum_surv_buf, Tensor(b!) alive_flag_out, int step, int min_keep_steps, float min_survival) -> ()");
   m.def("dfly_out_proj_add_top2_ptpc_bf16(Tensor low, Tensor? slot_scale, int step, Tensor w_fp8, Tensor w_scale, Tensor? bias, Tensor local_base, Tensor? alive_flag, Tensor(a!) cta_scratch, Tensor(b!) done_cnt, int vocab_start, int valid_vocab, Tensor(c!) pack_out) -> ()");
   m.def("dfly_out_proj_add_top8_ptpc_bf16(Tensor low, Tensor? slot_scale, int step, Tensor w_fp8, Tensor w_scale, Tensor? bias, Tensor local_base, Tensor? alive_flag, Tensor(a!) cta_scratch, Tensor(b!) done_cnt, int vocab_start, int valid_vocab, Tensor(c!) pack_out) -> ()");
+  m.def("dfly_combine_top8_bush_step0_pack(Tensor gathered_pack, Tensor active, int step, Tensor(a!) previous_out, Tensor(b!) draft_tokens_out, Tensor(c!)? top2_id_out, Tensor(d!)? top2_margin_out, Tensor(e!) top3_id_out, Tensor(f!) top3_margin_out) -> ()");
+  m.def("dfly_extract_alt1_top2_pack(Tensor gathered_pack, Tensor active, Tensor(a!) alt1_id_out, Tensor(b!) alt1_margin_out) -> ()");
   m.def("moe_prefill_w4a4_hy41(Tensor x, Tensor topk_ids, Tensor topk_weights, Tensor w13_hum, Tensor s13_hum, Tensor gs13, Tensor w2_hum, Tensor s2_hum, Tensor gs2, Tensor(a!) counts, Tensor(b!) pad_starts, Tensor(c!) pair_slots, Tensor(d!) sorted_tok, Tensor(e!) sorted_w, Tensor(f!) tile_exp, Tensor(g!) tile_moff, Tensor(h!) meta, Tensor(i!) a1_fp4, Tensor(j!) a1_sf, Tensor(k!) a1_gs, Tensor(l!) a2_fp4, Tensor(m!) a2_sf, Tensor(n!) a2_gs, Tensor(o!) buf1536, Tensor(p!) out, float swiglu_limit) -> ()");
   m.def("moe_prefill_w4a8_hy41(Tensor x, Tensor topk_ids, Tensor topk_weights, Tensor w13_hum, Tensor s13_hum, Tensor gs13, Tensor w2_hum, Tensor s2_hum, Tensor gs2, Tensor(a!) counts, Tensor(b!) pad_starts, Tensor(c!) pair_slots, Tensor(d!) sorted_tok, Tensor(e!) sorted_w, Tensor(f!) tile_exp, Tensor(g!) tile_moff, Tensor(h!) meta, Tensor(i!) a1_fp8, Tensor(j!) a1_sfa32, Tensor(k!) a2_fp8, Tensor(l!) a2_sfa32, Tensor(m!) buf1536, Tensor(n!) out, float swiglu_limit) -> ()");
   m.def("sink_mla_extend_logical_bf16(Tensor q, Tensor kv_rows, Tensor logical_indices, Tensor req_ids, Tensor block_table, Tensor? sinks, Tensor(a!) out, float sm_scale, int block_size, int block_stride_rows) -> ()");
@@ -16153,6 +16419,8 @@ TORCH_LIBRARY_IMPL(hy41_sm121, CUDA, m) {
   m.impl("dfly_conf_survival_gate_f32", &dfly_conf_survival_gate_f32);
   m.impl("dfly_out_proj_add_top2_ptpc_bf16", &dfly_out_proj_add_top2_ptpc_bf16);
   m.impl("dfly_out_proj_add_top8_ptpc_bf16", &dfly_out_proj_add_top8_ptpc_bf16);
+  m.impl("dfly_combine_top8_bush_step0_pack", &dfly_combine_top8_bush_step0_pack);
+  m.impl("dfly_extract_alt1_top2_pack", &dfly_extract_alt1_top2_pack);
   m.impl("moe_prefill_w4a4_hy41", &moe_prefill_w4a4_hy41);
   m.impl("moe_prefill_w4a8_hy41", &moe_prefill_w4a8_hy41);
   m.impl("sink_mla_extend_logical_bf16", &sink_mla_extend_logical_bf16);

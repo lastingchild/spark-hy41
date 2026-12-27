@@ -7590,7 +7590,7 @@ def try_dfly_out_proj_add_top2_ptpc_bf16(
         or not local_base_step.is_cuda
         or local_base_step.dtype != torch.bfloat16
         or local_base_step.ndim != 2
-        or local_base_step.shape[0] != low.shape[0]
+        or (local_base_step.shape[0] != b_rows and 2 * local_base_step.shape[0] != b_rows)
         or local_base_step.shape[1] < valid_vocab
         or local_base_step.stride(1) != 1
         or not pack_out.is_cuda
