@@ -4129,6 +4129,7 @@ def arm_sp_final_gather_plan(
     if num_reqs <= 0 or num_reqs > 64:
         return
     req_ids = getattr(input_batch, "req_ids", None)
+    idx_map_np = getattr(input_batch, "idx_mapping_np", None)
     prompt_lp_ids = getattr(model_state, "_prompt_lp_req_ids", None)
     if req_ids is not None and prompt_lp_ids:
         if any(rid in prompt_lp_ids for rid in req_ids[:num_reqs]):
@@ -4136,7 +4137,29 @@ def arm_sp_final_gather_plan(
     if bool(getattr(input_batch, "has_prompt_logprobs", False)):
         return
     if prompt_logprob_worker is not None:
+        import numpy as _np
+
+        uses_arr = getattr(prompt_logprob_worker, "uses_prompt_logprobs", None)
+        if isinstance(uses_arr, _np.ndarray):
+            if idx_map_np is not None and len(idx_map_np) >= num_reqs:
+                valid_slots = idx_map_np[:num_reqs]
+                valid_slots = valid_slots[valid_slots >= 0]
+                if valid_slots.size > 0 and bool(_np.any(uses_arr[valid_slots])):
+                    return
+            elif bool(_np.any(uses_arr)):
+                return
+        num_lp_arr = getattr(prompt_logprob_worker, "num_prompt_logprobs", None)
+        if isinstance(num_lp_arr, _np.ndarray):
+            if idx_map_np is not None and len(idx_map_np) >= num_reqs:
+                valid_slots = idx_map_np[:num_reqs]
+                valid_slots = valid_slots[valid_slots >= 0]
+                if valid_slots.size > 0 and bool(_np.any(num_lp_arr[valid_slots] > 0)):
+                    return
+            elif bool(_np.any(num_lp_arr > 0)):
+                return
         for attr in (
+            "in_progress_prompt_logprobs",
+            "token_id_scores",
             "requests",
             "in_progress",
             "req_ids",
@@ -4144,6 +4167,12 @@ def arm_sp_final_gather_plan(
             "num_prompt_logprobs",
         ):
             active_lps = getattr(prompt_logprob_worker, attr, None)
+            if active_lps is None or isinstance(active_lps, _np.ndarray):
+                continue
+            if isinstance(active_lps, torch.Tensor):
+                if int(active_lps.numel()) > 0:
+                    return
+                continue
             if active_lps:
                 if (
                     req_ids is None
@@ -7595,8 +7624,18 @@ def try_dfly_out_proj_add_top2_ptpc_bf16(
         or local_base_step.stride(1) != 1
         or not pack_out.is_cuda
         or not pack_out.is_contiguous()
+        or pack_out.dtype != torch.float32
         or pack_out.shape != (b_rows, 4)
         or (pack_out.data_ptr() & 15) != 0
+        or (
+            alive_flag is not None
+            and (
+                not alive_flag.is_cuda
+                or not alive_flag.is_contiguous()
+                or alive_flag.dtype != torch.int32
+                or alive_flag.numel() < 1
+            )
+        )
         or not cta_scratch.is_cuda
         or not cta_scratch.is_contiguous()
         or cta_scratch.dtype != torch.float32
@@ -7697,8 +7736,18 @@ def try_dfly_out_proj_add_top8_ptpc_bf16(
         or local_base_step.stride(1) != 1
         or not pack_out.is_cuda
         or not pack_out.is_contiguous()
+        or pack_out.dtype != torch.float32
         or pack_out.shape != (b_rows, 16)
         or (pack_out.data_ptr() & 15) != 0
+        or (
+            alive_flag is not None
+            and (
+                not alive_flag.is_cuda
+                or not alive_flag.is_contiguous()
+                or alive_flag.dtype != torch.int32
+                or alive_flag.numel() < 1
+            )
+        )
         or not cta_scratch.is_cuda
         or not cta_scratch.is_contiguous()
         or cta_scratch.dtype != torch.float32

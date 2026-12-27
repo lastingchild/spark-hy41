@@ -220,6 +220,8 @@ class SparkSpecStepStateSchema:
         if best_topo == TOPO_LINEAR or q_len <= 2:
             return (0, 0, 0, 0, 0, 0, 0, 0)
         n_alt = 2 if best_topo in (TOPO_ROOT_STAR3, TOPO_BUSH_2X2) else 1
+        if n_alt == 2 and q_len < 4:
+            return (0, 0, 0, 0, 0, 0, 0, 0)
         trunk_len = q_len - n_alt
         u1 = trunk_len
         u2 = trunk_len + 1
@@ -318,6 +320,9 @@ class SparkSpecDCSController:
             (self.max_num_reqs, 2), dtype=torch.float32, device=device
         )
         self.ema_state[:, 0].fill_(self.init_alpha)
+        self._init_row = torch.tensor(
+            [[self.init_alpha, 0.0]], dtype=torch.float32, device=device
+        )
 
     def reset_slot_staging(self) -> tuple[float, float]:
         return (self.init_alpha, 0.0)
@@ -325,10 +330,8 @@ class SparkSpecDCSController:
     def reset_slots(self, slot_indices: torch.Tensor) -> None:
         if slot_indices.numel() <= 0:
             return
-        init_row = torch.tensor(
-            [self.init_alpha, 0.0], dtype=torch.float32, device=self.device
-        ).unsqueeze(0).expand(int(slot_indices.numel()), 2)
-        self.ema_state.index_copy_(0, slot_indices.long(), init_row)
+        init_rows = self._init_row.expand(int(slot_indices.numel()), 2)
+        self.ema_state.index_copy_(0, slot_indices.long(), init_rows)
 
     @staticmethod
     def modulate_thresholds(

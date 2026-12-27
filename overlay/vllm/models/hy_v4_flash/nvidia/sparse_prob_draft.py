@@ -98,10 +98,25 @@ class HY41SparseProbDraftState:
             dtype=torch.int32,
             device=device,
         )
+        self._pending_clears: list[int] = []
+
+    def add_request(self, req_idx: int) -> None:
+        if 0 <= int(req_idx) < self.max_num_reqs:
+            self._pending_clears.append(int(req_idx))
+
+    def apply_staged_writes(self) -> None:
+        if not self._pending_clears:
+            return
+        uniq = list(dict.fromkeys(self._pending_clears))
+        self._pending_clears.clear()
+        idx = torch.tensor(uniq, dtype=torch.int64, device=self.device)
+        self.sparse_chosen_prob.index_fill_(0, idx, 0.0)
+        self.sparse_chosen_id.index_fill_(0, idx, -1)
 
     def clear_all(self) -> None:
         self.sparse_chosen_prob.zero_()
         self.sparse_chosen_id.fill_(-1)
+        self._pending_clears.clear()
 
     def clear_batch_slots(
         self,

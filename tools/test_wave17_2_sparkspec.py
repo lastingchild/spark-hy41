@@ -328,6 +328,8 @@ def _simulate_combine_top8_prob_bush_pack(
                     (z0 - z2) if (valid3 and math.isfinite(z0) and math.isfinite(z2)) else 1e9
                 )
             if valid_state:
+                sparse_ids[slot, step_idx].fill_(-1)
+                sparse_probs[slot, step_idx].zero_()
                 sparse_cprob[slot, step_idx] = 0.0
                 sparse_cid[slot, step_idx] = -1
             continue
@@ -388,8 +390,8 @@ def _simulate_combine_top8_prob_bush_pack(
         sparse_cid[slot, step_idx] = p_win1
         top2_id_out[r, step_idx] = p_win2
         top2_margin_out[r, step_idx] = (
-            min(max((z_c0 - z_c1) * inv_td, -20.0), 20.0)
-            if (has_p2 and math.isfinite(z_c0) and math.isfinite(z_c1))
+            (z0 - z1)
+            if (has_p2 and has_w2 and math.isfinite(z0) and math.isfinite(z1))
             else 1e9
         )
         if step_idx == 0:
@@ -402,8 +404,8 @@ def _simulate_combine_top8_prob_bush_pack(
             )
             top3_id_out[r] = c2_i32 if has_p3 else -1
             top3_margin_out[r] = (
-                min(max((z_c0 - z_c2) * inv_td, -20.0), 20.0)
-                if (has_p3 and math.isfinite(z_c0) and math.isfinite(z_c2))
+                (z0 - z2)
+                if (has_p3 and has_w3 and math.isfinite(z0) and math.isfinite(z2))
                 else 1e9
             )
 
@@ -516,18 +518,18 @@ def test_gate1_sm121_tc_top8_phase_gate_and_prob_bush_pack() -> None:
     for r in range(4):
         assert tie_i[r].tolist() == tie_cols[:8]
 
-    # Exact replica of `dfly_update_step1_phase_gate_kernel` + `alive_val == 2` `[B..2B)` skip
+    # Exact replica of `dfly_update_step1_phase_gate_kernel` (2-elem flag_out) + `alive_val == 2` `[B..2B)` skip
     def _sim_phase_gate(
         active: list[int],
         idx_map: list[int],
         next_pref: list[int],
         gate_enable: bool,
         alive_in: int = 1,
-    ) -> int:
+    ) -> tuple[int, int]:
         if alive_in == 0:
-            return 0
+            return (0, 0)
         if not gate_enable:
-            return 1
+            return (1, 1)
         any_need_2b = False
         for r, act in enumerate(active):
             if act != 0:
@@ -540,16 +542,23 @@ def test_gate1_sm121_tc_top8_phase_gate_and_prob_bush_pack() -> None:
                     any_need_2b = any_need_2b or d2_ok
                 else:
                     any_need_2b = True
-        return 1 if any_need_2b else 2
+        f0 = 1 if any_need_2b else 2
+        return (f0, 1 if f0 == 1 else 0)
 
-    assert _sim_phase_gate([1], [0], [8], True) == 1   # pref=8 (phase 0) -> full 2B (1)
-    assert _sim_phase_gate([1], [0], [9], True) == 2   # pref=9 (phase 1) -> primary-only 1B (2)!
-    assert _sim_phase_gate([1], [0], [10], True) == 2  # pref=10 (phase 2) -> primary-only 1B (2)!
-    assert _sim_phase_gate([1], [0], [11], True) == 1  # pref=11 (phase 3) -> full 2B (1)
-    assert _sim_phase_gate([1, 1], [0, 1], [9, 10], True) == 2  # both in {1,2} -> skip [B..2B)!
-    assert _sim_phase_gate([1, 1], [0, 1], [9, 11], True) == 1  # req 1 needs 2B -> run full 2B!
-    assert _sim_phase_gate([1], [0], [9], True, alive_in=0) == 0  # upstream survival gate dead -> 0!
-    assert _sim_phase_gate([1], [0], [9], False) == 1  # disabled -> 1
+    assert _sim_phase_gate([1], [0], [8], True) == (1, 1)   # pref=8 (phase 0) -> full 2B (1, 1)
+    assert _sim_phase_gate([1], [0], [9], True) == (2, 0)   # pref=9 (phase 1) -> primary-only 1B (2, 0)!
+    assert _sim_phase_gate([1], [0], [10], True) == (2, 0)  # pref=10 (phase 2) -> primary-only 1B (2, 0)!
+    assert _sim_phase_gate([1], [0], [11], True) == (1, 1)  # pref=11 (phase 3) -> full 2B (1, 1)
+    assert _sim_phase_gate([1, 1], [0, 1], [9, 10], True) == (2, 0)  # both in {1,2} -> skip [B..2B)!
+    assert _sim_phase_gate([1, 1], [0, 1], [9, 11], True) == (1, 1)  # req 1 needs 2B -> run full 2B!
+    assert _sim_phase_gate([1], [0], [9], True, alive_in=0) == (0, 0)  # upstream survival gate dead -> (0, 0)!
+    assert _sim_phase_gate([1], [0], [9], False) == (1, 1)  # disabled -> (1, 1)
+
+    phase_gate_body = _extract_cu_function_body(cu_src, "dfly_update_step1_phase_gate_kernel")
+    assert "flag_out_numel" in phase_gate_body and "flag_out_ptr[1]" in phase_gate_body
+    prob_bush_body = _extract_cu_function_body(cu_src, "dfly_combine_top8_prob_bush_pack_kernel")
+    assert "z0 - z1" in prob_bush_body and "z0 - z2" in prob_bush_body
+    assert "k < 7 &&" in prob_bush_body
 
     top2_tc_body = _extract_cu_function_body(cu_src, "dfly_out_proj_add_top2_tc_ptpc_k128_bf16_kernel")
     assert "alive_val == 2" in top2_tc_body and "eff_batch" in top2_tc_body
@@ -935,18 +944,116 @@ def test_gate3_online_dcs_dynamic_shaping_and_zero_sync_ema() -> None:
             PAIR_WIDTH=4,
             TP_SIZE=1,
             UPDATE_DCS=True,
+            step_state_ptr=mgr.step_state,
+            HAS_STEP_STATE=True,
         )
 
         assert int(nsamp_g[0].item()) == 8 and int(moves_g[0].item()) == 0
         assert int(nsamp_g[1].item()) == exp_acc1 + 1 and int(moves_g[1].item()) >= 1
+        # Slot 0: linear T0 (ydrop=0, n_moves=0, acc=7/7) -> alpha_ema rises, rescue_ema held at old_r
         exp_a0 = decay * float(old_ema[0, 0].item()) + (1.0 - decay) * 1.0
-        exp_r0 = decay * float(old_ema[0, 1].item()) + (1.0 - decay) * 0.0
-        exp_a1 = decay * float(old_ema[1, 0].item()) + (1.0 - decay) * (exp_acc1 / 7.0)
+        exp_r0 = float(old_ema[0, 1].item())
+        # Slot 1: branch rescue (ydrop=2, n_moves>=1) -> alpha_ema held at old_a (no rescue penalty!), rescue_ema rises
+        exp_a1 = float(old_ema[1, 0].item())
         exp_r1 = decay * float(old_ema[1, 1].item()) + (1.0 - decay) * 1.0
         assert abs(float(mgr.req_dcs_ema[0, 0].item()) - exp_a0) < 1e-6
         assert abs(float(mgr.req_dcs_ema[0, 1].item()) - exp_r0) < 1e-6
         assert abs(float(mgr.req_dcs_ema[1, 0].item()) - exp_a1) < 1e-6
         assert abs(float(mgr.req_dcs_ema[1, 1].item()) - exp_r1) < 1e-6
+
+        # H1 regression (a): T2/T3 full trunk acceptance (acc=5 out of trunk_drafts=8-2-1=5, n_moves=0)
+        # must yield step_alpha = 1.0 (not 5/7 = 0.7143!) so alpha_ema escapes above 0.72 (dcs_high > 0).
+        mgr.req_dcs_ema[1] = torch.tensor([0.70, 0.20], dtype=torch.float32)
+        logits_trunk = torch.zeros((16, v_tot), dtype=torch.float32)
+        for d, tok in enumerate([11, 12, 13, 14, 15, 16, 17, 99]):
+            logits_trunk[d, tok] = 6.0
+        for d, tok in enumerate([21, 22, 23, 24, 25, 99]):
+            logits_trunk[8 + d, tok] = 6.0
+        pack_tr = torch.empty((16, 4), dtype=torch.float32)
+        for r in range(16):
+            row_v = logits_trunk[r]
+            best_i = int(torch.argmax(row_v).item())
+            best_v = float(row_v[best_i].item())
+            tmp = row_v.clone()
+            tmp[best_i] = -float("inf")
+            sec_i = int(torch.argmax(tmp).item())
+            sec_v = float(tmp[sec_i].item())
+            pack_tr[r] = torch.tensor([best_v, float(best_i), sec_v, float(sec_i)], dtype=torch.float32)
+        ytree._greedy_multisib_tp_local_verify_kernel[(2,)](
+            samp_g,
+            samp_g.stride(0),
+            nsamp_g,
+            nodes_g,
+            nodes_g.stride(0),
+            moves_g,
+            msrc_g,
+            mdst_g,
+            pack_tr,
+            pack_tr.stride(0),
+            b_dcs.input_ids,
+            b_dcs.positions,
+            b_dcs.query_start_loc,
+            b_dcs.cu_num_logits,
+            b_dcs.idx_mapping,
+            pref_dcs,
+            mgr.child_tok,
+            mgr.child_row,
+            mgr.child_tok.stride(0),
+            mgr.req_dcs_ema,
+            decay,
+            IS_TREE_STEP=True,
+            MAX_DEPTH=7,
+            PAIR_WIDTH=4,
+            TP_SIZE=1,
+            UPDATE_DCS=True,
+            step_state_ptr=mgr.step_state,
+            HAS_STEP_STATE=True,
+        )
+        assert int(nsamp_g[1].item()) == 6 and int(moves_g[1].item()) == 0
+        exp_a1_escape = decay * 0.70 + (1.0 - decay) * 1.0  # 0.745 > 0.72!
+        exp_r1_decay = decay * 0.20
+        assert abs(float(mgr.req_dcs_ema[1, 0].item()) - exp_a1_escape) < 1e-6 and exp_a1_escape > 0.72
+        assert abs(float(mgr.req_dcs_ema[1, 1].item()) - exp_r1_decay) < 1e-6
+
+        # H1 regression (b): CopyDrafter step (n_nodes=32 > 8) must NOT bleed into DFly DCS EMA
+        ema_before_copy = mgr.req_dcs_ema[0].clone()
+        b_copy_dcs, pref_copy_dcs = w17._make_mock_input_batch([32], [50], [list(range(10, 42))], [0])
+        pack_copy = torch.zeros((32, 4), dtype=torch.float32)
+        pack_copy[:, 0] = 6.0
+        pack_copy[:, 1] = torch.tensor(list(range(11, 42)) + [99], dtype=torch.float32)
+        samp_c32 = torch.empty((1, 32), dtype=torch.int64)
+        nsamp_c32 = torch.empty((1,), dtype=torch.int32)
+        ytree._greedy_multisib_tp_local_verify_kernel[(1,)](
+            samp_c32,
+            samp_c32.stride(0),
+            nsamp_c32,
+            nodes_g[:1],
+            nodes_g.stride(0),
+            moves_g[:1],
+            msrc_g[:1],
+            mdst_g[:1],
+            pack_copy,
+            pack_copy.stride(0),
+            b_copy_dcs.input_ids,
+            b_copy_dcs.positions,
+            b_copy_dcs.query_start_loc,
+            b_copy_dcs.cu_num_logits,
+            b_copy_dcs.idx_mapping,
+            pref_copy_dcs,
+            mgr.child_tok,
+            mgr.child_row,
+            mgr.child_tok.stride(0),
+            mgr.req_dcs_ema,
+            decay,
+            IS_TREE_STEP=False,
+            MAX_DEPTH=31,
+            PAIR_WIDTH=4,
+            TP_SIZE=1,
+            UPDATE_DCS=True,
+            step_state_ptr=mgr.step_state,
+            HAS_STEP_STATE=True,
+        )
+        assert torch.equal(mgr.req_dcs_ema[0], ema_before_copy), "CopyDrafter (n_nodes=32) bled into DCS EMA!"
 
         mgr.add_request(1, types.SimpleNamespace(temperature=0.0))
         mgr.apply_staged_writes()
@@ -1189,6 +1296,7 @@ def _run_tp2_prob_multisib_step(
             mgr.child_tok.stride(0),
             spd.sparse_ids,
             spd.sparse_chosen_prob,
+            spd.sparse_chosen_id,
             num_reqs,
             v_start,
             v_half,
@@ -1217,6 +1325,7 @@ def _run_tp2_prob_multisib_step(
             mgr.child_tok.stride(0),
             spd.sparse_ids,
             spd.sparse_chosen_prob,
+            spd.sparse_chosen_id,
             num_reqs,
             v_start,
             v_half,
@@ -1261,6 +1370,7 @@ def _run_tp2_prob_multisib_step(
         spd.sparse_ids,
         spd.sparse_probs,
         spd.sparse_chosen_prob,
+        spd.sparse_chosen_id,
         mgr.req_dcs_ema,
         0.85,
         MAX_DEPTH=mgr.num_draft_steps,
@@ -1356,21 +1466,32 @@ def test_gate5_tp2_64b_prob_multisib_tree_e2e_verify() -> None:
     next_pref_gpu = torch.tensor([16, 16, 16, 0, 0, 0, 0, 0], dtype=torch.int32)
     temp_gpu = torch.tensor([0.9, 0.9, 0.0, 0.9, 0.9, 0.9, 0.9, 0.9], dtype=torch.float32)
 
-    mgr.propose_from_dfly(
-        draft_tokens=draft_tokens,
-        runner_up_tokens=runner_up,
-        top2_margins=margins,
-        confidence_probs=conf_probs,
-        has_conf_head=True,
-        idx_mapping=idx_map,
-        next_prefix_len_gpu=next_pref_gpu,
-        temperature_gpu=temp_gpu,
-        top3_ids=top3_ids,
-        top3_margins=top3_margins,
-        alt1_ids=alt1_ids,
-        alt1_margins=alt1_margins,
-        idx_mapping_np=np.array([0, 1, 2], dtype=np.int32),
+    from vllm.models.hy_v4_flash.nvidia.sparse_prob_draft import (
+        get_active_sparse_prob_draft_state,
+        set_active_sparse_prob_draft_state,
     )
+
+    prev_spd = get_active_sparse_prob_draft_state()
+    set_active_sparse_prob_draft_state(spd)
+    try:
+        mgr.propose_from_dfly(
+            draft_tokens=draft_tokens,
+            runner_up_tokens=runner_up,
+            top2_margins=margins,
+            confidence_probs=conf_probs,
+            has_conf_head=True,
+            idx_mapping=idx_map,
+            next_prefix_len_gpu=next_pref_gpu,
+            temperature_gpu=temp_gpu,
+            top3_ids=top3_ids,
+            top3_margins=top3_margins,
+            alt1_ids=alt1_ids,
+            alt1_margins=alt1_margins,
+            idx_mapping_np=np.array([0, 1, 2], dtype=np.int32),
+        )
+        assert mgr.req_has_tree[:3].tolist() == [2, 2, 1], f"Expected prob-tree codes [2,2,1], got {mgr.req_has_tree[:3].tolist()}"
+    finally:
+        set_active_sparse_prob_draft_state(prev_spd)
 
     b_mix, pref_mix = w17._make_mock_input_batch(
         [8, 8, 8],
@@ -1462,60 +1583,65 @@ def test_gate5_tp2_64b_prob_multisib_tree_e2e_verify() -> None:
     dp_base = torch.full((4, 7), 0.55, dtype=torch.float32)
 
     root_hist = np.zeros(v_small, dtype=np.int64)
-    n_batches = 400  # 500 * 4 = 2,000 E2E draws
-    for b_it in range(n_batches):
-        seeds_b = torch.tensor([90001 + b_it * 4 + j for j in range(4)], dtype=torch.int64)
-        # Keep DCS neutral so `T2` 3-way star is consistently selected across all 500 batches
-        mgr_mc.req_dcs_ema[:, 0] = 0.65
-        mgr_mc.req_dcs_ema[:, 1] = 0.0
-        comb = _simulate_combine_top8_prob_bush_pack(
-            vals0_mc, idxs0_mc, vals1_mc, idxs1_mc, idx_mc, seeds_b, temps_mc, anchors_mc, prob_enable=True
-        )
-        dt_b = dt_base.clone()
-        dt_b[:, 0] = comb["draft_tokens_out"][:, 0]
-        ru_b = ru_base.clone()
-        ru_b[:, 0] = comb["top2_id_out"][:, 0]
-        mg_b = mg_base.clone()
-        mg_b[:, 0] = 0.15  # Force root split on every draw so all 3 Plackett-Luce siblings `(c0, c1, c2)` are placed!
-        t3_id = comb["top3_id_out"]
-        t3_mg = torch.full((4,), 0.25, dtype=torch.float32)
+    n_batches = 400  # 400 * 4 = 1,600 E2E draws using REAL deterministic margins from comb!
+    prev_spd2 = get_active_sparse_prob_draft_state()
+    set_active_sparse_prob_draft_state(spd_mc)
+    try:
+        for b_it in range(n_batches):
+            seeds_b = torch.tensor([90001 + b_it * 4 + j for j in range(4)], dtype=torch.int64)
+            # Keep DCS neutral so `T2` 3-way star is consistently selected from real comb margins
+            mgr_mc.req_dcs_ema[:, 0] = 0.65
+            mgr_mc.req_dcs_ema[:, 1] = 0.0
+            comb = _simulate_combine_top8_prob_bush_pack(
+                vals0_mc, idxs0_mc, vals1_mc, idxs1_mc, idx_mc, seeds_b, temps_mc, anchors_mc, prob_enable=True
+            )
+            dt_b = dt_base.clone()
+            dt_b[:, 0] = comb["draft_tokens_out"][:, 0]
+            ru_b = ru_base.clone()
+            ru_b[:, 0] = comb["top2_id_out"][:, 0]
+            mg_b = mg_base.clone()
+            mg_b[:, 0] = comb["top2_margin_out"][:, 0]
+            t3_id = comb["top3_id_out"]
+            t3_mg = comb["top3_margin_out"]
 
-        for st in range(7):
-            spd_mc.sparse_ids[:, st] = comb["sparse_ids"][:, 0]
-            spd_mc.sparse_probs[:, st] = comb["sparse_probs"][:, 0]
-            spd_mc.sparse_chosen_prob[:, st] = comb["sparse_cprob"][:, 0]
-            spd_mc.sparse_chosen_id[:, st] = comb["sparse_cid"][:, 0]
+            for st in range(7):
+                spd_mc.sparse_ids[:, st] = comb["sparse_ids"][:, 0]
+                spd_mc.sparse_probs[:, st] = comb["sparse_probs"][:, 0]
+                spd_mc.sparse_chosen_prob[:, st] = comb["sparse_cprob"][:, 0]
+                spd_mc.sparse_chosen_id[:, st] = comb["sparse_cid"][:, 0]
 
-        mgr_mc.propose_from_dfly(
-            draft_tokens=dt_b,
-            runner_up_tokens=ru_b,
-            top2_margins=mg_b,
-            confidence_probs=dp_base,
-            has_conf_head=True,
-            idx_mapping=idx_mc,
-            next_prefix_len_gpu=next_pref_mc,
-            temperature_gpu=temps_mc,
-            top3_ids=t3_id,
-            top3_margins=t3_mg,
-            alt1_ids=alt1_none,
-            alt1_margins=alt1_m_zero,
-            idx_mapping_np=idx_mc_np,
-        )
-        q_seqs = [[9] + dt_b[r].tolist() for r in range(4)]
-        b_step, pref_step = w17._make_mock_input_batch([8, 8, 8, 8], [16, 16, 16, 16], q_seqs, [0, 1, 2, 3])
-        mgr_mc.prepare_batch(
-            b_step,
-            prefill_len_gpu=pref_step,
-            dummy_run=False,
-        )
-        assert mgr_mc.step_topos.tolist() == [ytree.TOPO_ROOT_STAR3] * 4
-        samp_b, ns_b = _run_tp2_prob_multisib_step(
-            ytree, mgr_mc, logits_32, b_step, pref_step, seeds_b, temps_mc, spd_mc
-        )
-        for r in range(4):
-            tok0 = int(samp_b[r, 0].item())
-            assert 0 <= tok0 < v_small and int(ns_b[r].item()) >= 1
-            root_hist[tok0] += 1
+            mgr_mc.propose_from_dfly(
+                draft_tokens=dt_b,
+                runner_up_tokens=ru_b,
+                top2_margins=mg_b,
+                confidence_probs=dp_base,
+                has_conf_head=True,
+                idx_mapping=idx_mc,
+                next_prefix_len_gpu=next_pref_mc,
+                temperature_gpu=temps_mc,
+                top3_ids=t3_id,
+                top3_margins=t3_mg,
+                alt1_ids=alt1_none,
+                alt1_margins=alt1_m_zero,
+                idx_mapping_np=idx_mc_np,
+            )
+            q_seqs = [[9] + dt_b[r].tolist() for r in range(4)]
+            b_step, pref_step = w17._make_mock_input_batch([8, 8, 8, 8], [16, 16, 16, 16], q_seqs, [0, 1, 2, 3])
+            mgr_mc.prepare_batch(
+                b_step,
+                prefill_len_gpu=pref_step,
+                dummy_run=False,
+            )
+            assert mgr_mc.step_topos.tolist() == [ytree.TOPO_ROOT_STAR3] * 4
+            samp_b, ns_b = _run_tp2_prob_multisib_step(
+                ytree, mgr_mc, logits_32, b_step, pref_step, seeds_b, temps_mc, spd_mc
+            )
+            for r in range(4):
+                tok0 = int(samp_b[r, 0].item())
+                assert 0 <= tok0 < v_small and int(ns_b[r].item()) >= 1
+                root_hist[tok0] += 1
+    finally:
+        set_active_sparse_prob_draft_state(prev_spd2)
 
     emp_p = root_hist / float(n_batches * 4)
     tvd_e2e = 0.5 * float(np.sum(np.abs(emp_p - p_target_exact)))
@@ -1582,66 +1708,79 @@ def test_gate6_full_vocab_top_p_prob_tree_verify() -> None:
     dp_base = torch.full((4, 7), 0.55, dtype=torch.float32)
     logits_32 = z_nuc.unsqueeze(0).expand(32, -1).contiguous()
 
+    from vllm.models.hy_v4_flash.nvidia.sparse_prob_draft import (
+        get_active_sparse_prob_draft_state,
+        set_active_sparse_prob_draft_state,
+    )
+
     hist_nuc = np.zeros(v_tot, dtype=np.int64)
-    n_iters = 250  # 600 * 3 stochastic slots = 1,800 draws + 600 greedy checks
-    for it in range(n_iters):
-        seeds_b = torch.tensor([550001 + it * 4 + j for j in range(4)], dtype=torch.int64)
-        mgr.req_dcs_ema[:, 0] = 0.65
-        mgr.req_dcs_ema[:, 1] = 0.0
-        comb = _simulate_combine_top8_prob_bush_pack(
-            vals0, idxs0, vals1, idxs1, idx_4, seeds_b, temps_4, anchors_4, prob_enable=True
-        )
-        dt_b = dt_base.clone()
-        dt_b[:, 0] = comb["draft_tokens_out"][:, 0]
-        ru_b = ru_base.clone()
-        ru_b[:, 0] = comb["top2_id_out"][:, 0]
-        t3_id = comb["top3_id_out"]
-        t3_mg = torch.tensor([0.25, 0.25, 0.25, 0.25], dtype=torch.float32)
+    n_iters = 250  # 250 * 3 stochastic slots = 750 draws + 250 greedy checks
+    prev_spd_g6 = get_active_sparse_prob_draft_state()
+    set_active_sparse_prob_draft_state(spd)
+    try:
+        for it in range(n_iters):
+            seeds_b = torch.tensor([550001 + it * 4 + j for j in range(4)], dtype=torch.int64)
+            mgr.req_dcs_ema[:, 0] = 0.65
+            mgr.req_dcs_ema[:, 1] = 0.0
+            comb = _simulate_combine_top8_prob_bush_pack(
+                vals0, idxs0, vals1, idxs1, idx_4, seeds_b, temps_4, anchors_4, prob_enable=True
+            )
+            dt_b = dt_base.clone()
+            dt_b[:, 0] = comb["draft_tokens_out"][:, 0]
+            ru_b = ru_base.clone()
+            ru_b[:, 0] = comb["top2_id_out"][:, 0]
+            mg_b = mg_base.clone()
+            mg_b[:, 0] = comb["top2_margin_out"][:, 0]
+            t3_id = comb["top3_id_out"]
+            t3_mg = comb["top3_margin_out"]
 
-        for st in range(7):
-            spd.sparse_ids[:, st] = comb["sparse_ids"][:, 0]
-            spd.sparse_probs[:, st] = comb["sparse_probs"][:, 0]
-            spd.sparse_chosen_prob[:, st] = comb["sparse_cprob"][:, 0]
-            spd.sparse_chosen_id[:, st] = comb["sparse_cid"][:, 0]
+            for st in range(7):
+                spd.sparse_ids[:, st] = comb["sparse_ids"][:, 0]
+                spd.sparse_probs[:, st] = comb["sparse_probs"][:, 0]
+                spd.sparse_chosen_prob[:, st] = comb["sparse_cprob"][:, 0]
+                spd.sparse_chosen_id[:, st] = comb["sparse_cid"][:, 0]
 
-        mgr.propose_from_dfly(
-            draft_tokens=dt_b,
-            runner_up_tokens=ru_b,
-            top2_margins=mg_base,
-            confidence_probs=dp_base,
-            has_conf_head=True,
-            idx_mapping=idx_4,
-            next_prefix_len_gpu=next_pref_4,
-            temperature_gpu=temps_4,
-            top3_ids=t3_id,
-            top3_margins=t3_mg,
-            alt1_ids=alt1_none,
-            alt1_margins=alt1_m_z,
-            idx_mapping_np=idx_4_np,
-        )
-        q_seqs = [[9] + dt_b[r].tolist() for r in range(4)]
-        b_step, pref_step = w17._make_mock_input_batch([8, 8, 8, 8], [16, 16, 16, 16], q_seqs, [0, 1, 2, 3])
-        mgr.prepare_batch(
-            b_step,
-            prefill_len_gpu=pref_step,
-            dummy_run=False,
-        )
-        samp, nsamp = mgr.verify_stochastic_ytree(
-            processed_logits=logits_32,
-            input_batch=b_step,
-            seeds_gpu=seeds_b,
-            temperature_gpu=temps_4,
-            apply_temperature=False,
-            sparse_state=spd,
-        )
-        assert int(samp[3, 0].item()) == 2
-        for r in range(3):
-            n_em = int(nsamp[r].item())
-            assert n_em >= 1
-            for col in range(n_em):
-                tok = int(samp[r, col].item())
-                assert tok in nucleus_keep, f"Out-of-nucleus token {tok} emitted at req={r}, col={col}!"
-            hist_nuc[int(samp[r, 0].item())] += 1
+            mgr.propose_from_dfly(
+                draft_tokens=dt_b,
+                runner_up_tokens=ru_b,
+                top2_margins=mg_b,
+                confidence_probs=dp_base,
+                has_conf_head=True,
+                idx_mapping=idx_4,
+                next_prefix_len_gpu=next_pref_4,
+                temperature_gpu=temps_4,
+                top3_ids=t3_id,
+                top3_margins=t3_mg,
+                alt1_ids=alt1_none,
+                alt1_margins=alt1_m_z,
+                idx_mapping_np=idx_4_np,
+            )
+            q_seqs = [[9] + dt_b[r].tolist() for r in range(4)]
+            b_step, pref_step = w17._make_mock_input_batch([8, 8, 8, 8], [16, 16, 16, 16], q_seqs, [0, 1, 2, 3])
+            mgr.prepare_batch(
+                b_step,
+                prefill_len_gpu=pref_step,
+                dummy_run=False,
+            )
+            samp, nsamp = mgr.verify_stochastic_ytree(
+                processed_logits=logits_32,
+                input_batch=b_step,
+                seeds_gpu=seeds_b,
+                temperature_gpu=temps_4,
+                apply_temperature=False,
+                sparse_state=spd,
+                prefill_len_gpu=pref_step,
+            )
+            assert int(samp[3, 0].item()) == 2
+            for r in range(3):
+                n_em = int(nsamp[r].item())
+                assert n_em >= 1
+                for col in range(n_em):
+                    tok = int(samp[r, col].item())
+                    assert tok in nucleus_keep, f"Out-of-nucleus token {tok} emitted at req={r}, col={col}!"
+                hist_nuc[int(samp[r, 0].item())] += 1
+    finally:
+        set_active_sparse_prob_draft_state(prev_spd_g6)
 
     emp_nuc = hist_nuc / float(n_iters * 3)
     max_nuc_err = float(np.max(np.abs(emp_nuc - p_nuc_exact)))
@@ -1654,13 +1793,275 @@ def test_gate6_full_vocab_top_p_prob_tree_verify() -> None:
 
 
 # =============================================================================
-# Gate 7: Chained Wave 17 Phase 1 + Wave 16.1 + Wave 15 + Wave 14 Regressions
+# Gate 7: Wave 17.2 Bug-Hunt Non-Mocked Regressions (C1..C4, H1..H2, M1..M3)
 # =============================================================================
 
 
-def test_gate7_full_wave17_16_15_14_regression_chain() -> None:
+def test_gate7_bug_hunt_regressions() -> None:
+    w17._install_cpu_vllm_and_triton_shims()
+    from vllm.models.hy_v4_flash.nvidia import sparkspec_core as sscore
+    from vllm.models.hy_v4_flash.nvidia import ytree_hy41 as ytree
+    from vllm.models.hy_v4_flash.nvidia.sparse_prob_draft import (
+        HY41SparseProbDraftState,
+        get_active_sparse_prob_draft_state,
+        set_active_sparse_prob_draft_state,
+    )
+
+    # 1. H2: logprob_token_ids disallow guard & StepStateSchema q_len=3 guard
+    assert ytree.sampling_params_disallow_ytree(types.SimpleNamespace(logprob_token_ids=[10, 20])) is True
+    assert ytree.sampling_params_disallow_ytree(types.SimpleNamespace(logprob_token_ids=None)) is False
+    assert sscore.SparkSpecStepStateSchema.encode_row(
+        best_topo=sscore.TOPO_ROOT_STAR3, q_start=0, q_len=3, prefix_len=16
+    ) == (0,) * 8
+    assert sscore.SparkSpecStepStateSchema.encode_row(
+        best_topo=sscore.TOPO_BUSH_2X2, q_start=0, q_len=3, prefix_len=16
+    ) == (0,) * 8
+
+    # 2. C1: Exact analytical filtration KL==0 proof through REAL propose_from_dfly + prepare_batch
+    #    with adversarial C_{0,1}-correlated alt1_margins and C_{0,0}-correlated step-1..6 margins.
+    v_sz = 12
+    s_ids = [1, 2, 3, 4, 5, 6, 7, 8]
+    p_target = np.array([0.04, 0.22, 0.16, 0.12, 0.10, 0.08, 0.07, 0.06, 0.05, 0.04, 0.03, 0.03], dtype=np.float64)
+    p_target /= p_target.sum()
+
+    spd_reg = HY41SparseProbDraftState(max_num_reqs=4, num_steps=7, device=torch.device("cpu"))
+    spd_reg.enabled = True
+    prev_spd = get_active_sparse_prob_draft_state()
+    set_active_sparse_prob_draft_state(spd_reg)
+    saved_beta = os.environ.get("SPARK_HY41_YTREE_TEMP_BETA")
+    try:
+        mgr_c1 = ytree.Hy41YTreeManager(
+            max_num_reqs=4,
+            max_num_tokens=32,
+            num_draft_steps=7,
+            max_verify_steps=7,
+            vocab_start=0,
+            valid_vocab=v_sz // 2,
+            tp_size=2,
+            device=torch.device("cpu"),
+        )
+        mgr_c1.add_request(0, types.SimpleNamespace(temperature=0.9))
+        mgr_c1.apply_staged_writes()
+
+        for regime_name, z_draft in (
+            ("borderline_T0_vs_T3", [2.60, 1.00, 0.20, -0.3, -0.8, -1.2, -1.6, -2.0]),
+            ("active_T2_vs_T3_upgrade", [1.90, 1.65, 1.35, 0.9, 0.5, 0.1, -0.3, -0.7]),
+        ):
+            z_arr = np.array(z_draft, dtype=np.float64)
+            q_s = np.exp((z_arr - z_arr[0]) / 0.9)
+            q_s /= q_s.sum()
+            raw_m01 = float(z_arr[0] - z_arr[1])
+            raw_m02 = float(z_arr[0] - z_arr[2])
+
+            s_set = set(s_ids)
+            p_non_s = np.array([0.0 if v in s_set else p_target[v] for v in range(v_sz)], dtype=np.float64)
+            emit_tot = np.zeros(v_sz, dtype=np.float64)
+            seen_topos: set[int] = set()
+            av_confs: list[torch.Tensor] = []
+
+            for i0, i1, i2 in itertools.permutations(range(8), 3):
+                p_draw = q_s[i0] * (q_s[i1] / (1.0 - q_s[i0])) * (q_s[i2] / (1.0 - q_s[i0] - q_s[i1]))
+                c0, c1, c2 = s_ids[i0], s_ids[i1], s_ids[i2]
+                # Adversarially correlate m1..m6 with c0 and alt1_margin with c1!
+                adv_m_tail = 0.05 if i0 == 0 else 4.0
+                adv_alt1_m = 4.5 if i1 in (0, 1) else -2.0
+                dt = torch.tensor([[c0, 2, 3, 4, 5, 6, 7]], dtype=torch.int64)
+                ru = torch.tensor([[c1, 1, 1, 1, 1, 1, 1]], dtype=torch.int64)
+                mg = torch.tensor([[raw_m01, adv_m_tail, adv_m_tail, adv_m_tail, adv_m_tail, adv_m_tail, adv_m_tail]], dtype=torch.float32)
+                cp = torch.full((1, 7), 0.65, dtype=torch.float32)
+                t3_i = torch.tensor([c2], dtype=torch.int64)
+                t3_m = torch.tensor([raw_m02], dtype=torch.float32)
+                a1_i = torch.tensor([9], dtype=torch.int64)
+                a1_m = torch.tensor([adv_alt1_m], dtype=torch.float32)
+
+                av_o = mgr_c1.propose_from_dfly(
+                    draft_tokens=dt,
+                    runner_up_tokens=ru,
+                    top2_margins=mg,
+                    confidence_probs=cp,
+                    has_conf_head=True,
+                    idx_mapping=torch.tensor([0], dtype=torch.int32),
+                    next_prefix_len_gpu=torch.tensor([16, 0, 0, 0], dtype=torch.int32),
+                    temperature_gpu=torch.tensor([0.9, 0.9, 0.9, 0.9], dtype=torch.float32),
+                    top3_ids=t3_i,
+                    top3_margins=t3_m,
+                    alt1_ids=a1_i,
+                    alt1_margins=a1_m,
+                    idx_mapping_np=np.array([0], dtype=np.int32),
+                    return_av_conf=True,
+                )
+                if i0 == 0 and i2 == 2:
+                    av_confs.append(av_o.clone())
+                b_c1, pref_c1 = w17._make_mock_input_batch([8], [16], [[0] + dt[0].tolist()], [0])
+                mgr_c1.prepare_batch(b_c1, prefill_len_gpu=pref_c1, dummy_run=False)
+                topo = int(mgr_c1.step_topos[0].item())
+                seen_topos.add(topo)
+                assert topo != ytree.TOPO_DEEP_Y, "T4 must never be selected on probabilistic tree!"
+                w_root = 1 if topo == ytree.TOPO_LINEAR else (3 if topo == ytree.TOPO_ROOT_STAR3 else 2)
+
+                # Exact Plackett-Luce emission conditioned on (c0, c1, c2) with realized root width w_root
+                tp_s = np.array([p_target[tok] for tok in s_ids], dtype=np.float64)
+                non_s_sc = 1.0
+                rem_m = np.ones(8, dtype=bool)
+                prob_reach = 1.0
+                tup = (i0, i1, i2)
+                for r_idx in range(w_root):
+                    kc = tup[r_idx]
+                    tc = s_ids[kc]
+                    qr = float(q_s[rem_m].sum())
+                    qb = np.where(rem_m & (qr > 0.0), q_s / max(qr, 1e-30), 0.0)
+                    acc_p = min(1.0, float(tp_s[kc]) / float(qb[kc])) if qb[kc] > 0.0 else 0.0
+                    emit_tot[tc] += p_draw * prob_reach * acc_p
+                    rej_p = 1.0 - acc_p
+                    if rej_p <= 1e-15:
+                        prob_reach = 0.0
+                        break
+                    omb = 1.0 - float(np.minimum(tp_s, qb).sum())
+                    if omb <= 1e-15:
+                        prob_reach = 0.0
+                        break
+                    prob_reach *= rej_p
+                    tp_s = np.maximum(0.0, tp_s - qb) / omb
+                    non_s_sc /= omb
+                    rem_m[kc] = False
+                if prob_reach > 0.0:
+                    rv = p_non_s * non_s_sc
+                    for ki, ti in enumerate(s_ids):
+                        rv[ti] = tp_s[ki]
+                    emit_tot += p_draw * prob_reach * rv
+
+            max_err_c1 = float(np.max(np.abs(emit_tot - p_target)))
+            kl_c1 = float(np.sum(np.where(emit_tot > 0.0, emit_tot * np.log(np.maximum(emit_tot, 1e-30) / np.maximum(p_target, 1e-30)), 0.0)))
+            assert max_err_c1 < 1e-12 and abs(kl_c1) < 1e-13, f"C1 KL violation in {regime_name}: err={max_err_c1}, KL={kl_c1}"
+            if regime_name == "borderline_T0_vs_T3":
+                assert seen_topos == {ytree.TOPO_LINEAR}, f"T3 leaked against T0! seen={seen_topos}"
+            else:
+                assert ytree.TOPO_BUSH_2X2 in seen_topos and ytree.TOPO_ROOT_STAR3 in seen_topos, (
+                    f"Expected T2/T3 dynamic upgrade in active regime, got {seen_topos}"
+                )
+            for ac in av_confs[1:]:
+                assert torch.equal(ac, av_confs[0]), "av_conf_out leaked C_{0,1}-dependent cal_a1!"
+
+        # Verify W18-P3 t0 < 0 AV guard (av_conf_out must be 1.0, never 0.0)
+        av_neg = mgr_c1.propose_from_dfly(
+            draft_tokens=torch.tensor([[-1, -1, -1, -1, -1, -1, -1]], dtype=torch.int64),
+            runner_up_tokens=torch.tensor([[-1] * 7], dtype=torch.int64),
+            top2_margins=torch.zeros((1, 7), dtype=torch.float32),
+            confidence_probs=torch.zeros((1, 7), dtype=torch.float32),
+            has_conf_head=True,
+            idx_mapping=torch.tensor([0], dtype=torch.int32),
+            next_prefix_len_gpu=torch.tensor([16, 0, 0, 0], dtype=torch.int32),
+            temperature_gpu=torch.tensor([0.0, 0.0, 0.0, 0.0], dtype=torch.float32),
+            idx_mapping_np=np.array([0], dtype=np.int32),
+            return_av_conf=True,
+        )
+        assert torch.all(av_neg[0, :7] == 1.0), f"t0<0 AV guard failed: {av_neg[0, :7]}"
+
+        # Verify TEMP_BETA > 0 scales raw margins once (no double division)
+        os.environ["SPARK_HY41_YTREE_TEMP_BETA"] = "0.5"
+        mgr_c1.propose_from_dfly(
+            draft_tokens=torch.tensor([[1, 2, 3, 4, 5, 6, 7]], dtype=torch.int64),
+            runner_up_tokens=torch.tensor([[2, 1, 1, 1, 1, 1, 1]], dtype=torch.int64),
+            top2_margins=torch.tensor([[0.45, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]], dtype=torch.float32),
+            confidence_probs=torch.full((1, 7), 0.6, dtype=torch.float32),
+            has_conf_head=True,
+            idx_mapping=torch.tensor([0], dtype=torch.int32),
+            next_prefix_len_gpu=torch.tensor([16, 0, 0, 0], dtype=torch.int32),
+            temperature_gpu=torch.tensor([0.5, 0.5, 0.5, 0.5], dtype=torch.float32),
+            idx_mapping_np=np.array([0], dtype=np.int32),
+        )
+        # Expected q0 = (1/(1+0.5*0.5)) / (1 + exp(-0.45/0.5)) = 0.8 / (1 + exp(-0.9)) = 0.56878
+        exp_q0_beta = (1.0 / 1.25) / (1.0 + math.exp(-0.9))
+        assert abs(float(mgr_c1.req_trunk_surv[0, 0].item()) - exp_q0_beta) < 1e-4
+
+        # 3. C3: Stale sparse_chosen_prob with c0 != sparse_chosen_id must fall back cleanly + slot reset
+        spd_reg.sparse_ids[0, 0] = torch.tensor([1, 2, 3, 4, 5, 6, 7, 8], dtype=torch.int32)
+        spd_reg.sparse_probs[0, 0] = torch.tensor([0.3, 0.2, 0.15, 0.1, 0.1, 0.05, 0.05, 0.05], dtype=torch.float32)
+        spd_reg.sparse_chosen_prob[0, 0] = 0.3
+        spd_reg.sparse_chosen_id[0, 0] = 99  # stale ID != c0=1!
+        b_c3, pref_c3 = w17._make_mock_input_batch([8], [16], [[0, 1, 2, 3, 4, 5, 6, 7]], [0])
+        mgr_c1.child_tok[0, 0] = 1
+        mgr_c1.child_row[0, 0] = 1
+        mgr_c1.child_tok[0, 1:] = -1
+        mgr_c1.child_row[0, 1:] = -1
+        mgr_c1.step_state.zero_()
+        # Target strongly prefers token 5 (inside S_8, NOT c0=1). If stale S_8 slashed token 5, it would emit wrong token!
+        logits_c3 = torch.full((8, v_sz), -30.0, dtype=torch.float32)
+        logits_c3[:, 5] = 25.0
+        samp_c3, _ = _run_tp2_prob_multisib_step(
+            ytree, mgr_c1, logits_c3, b_c3, pref_c3,
+            torch.tensor([12345, 1, 1, 1], dtype=torch.int64),
+            torch.tensor([1.0, 1.0, 1.0, 1.0], dtype=torch.float32),
+            spd_reg,
+        )
+        assert int(samp_c3[0, 0].item()) == 5, f"C3 stale sparse_chosen_id corrupted output: {samp_c3[0, 0]}"
+        spd_reg.add_request(0)
+        spd_reg.apply_staged_writes()
+        assert float(spd_reg.sparse_chosen_prob[0].abs().max().item()) == 0.0
+        assert int((spd_reg.sparse_chosen_id[0] == -1).all().item()) == 1
+
+        # 4. C4: Residual exhaustion (p == q inside S_8, token 0 = -inf outside nucleus!) must NEVER emit 0 or NaN
+        nuc_toks = [2, 3, 4, 5]
+        z_exh = torch.full((v_sz,), -float("inf"), dtype=torch.float32)
+        for ti, tv in zip(nuc_toks, [2.0, 1.7, 1.4, 1.1]):
+            z_exh[ti] = tv
+        p_exh = torch.softmax(z_exh, dim=-1)
+        spd_exh = HY41SparseProbDraftState(max_num_reqs=4, num_steps=7, device=torch.device("cpu"))
+        spd_exh.enabled = True
+        spd_exh.sparse_ids[0, 0, :4] = torch.tensor(nuc_toks, dtype=torch.int32)
+        spd_exh.sparse_probs[0, 0, :4] = p_exh[nuc_toks]
+        spd_exh.sparse_chosen_prob[0, 0] = p_exh[2]
+        spd_exh.sparse_chosen_id[0, 0] = 2
+        b_c4, pref_c4 = w17._make_mock_input_batch([8], [16], [[9, 2, 3, 4, 5, 2, 3, 4]], [0])
+        mgr_c1.child_tok.fill_(-1)
+        mgr_c1.child_row.fill_(-1)
+        mgr_c1.child_tok[0, :3] = torch.tensor([2, 3, 4], dtype=torch.int32)
+        mgr_c1.child_row[0, :3] = torch.tensor([1, 6, 7], dtype=torch.int32)
+        mgr_c1.prefix_lens[0] = 16
+        logits_exh = z_exh.unsqueeze(0).expand(8, -1).contiguous()
+        for s_it in range(80):
+            s_vec = torch.tensor([800001 + s_it * 97, 1, 1, 1], dtype=torch.int64)
+            t_vec = torch.tensor([1.0, 1.0, 1.0, 1.0], dtype=torch.float32)
+            s_tp2, _ = _run_tp2_prob_multisib_step(ytree, mgr_c1, logits_exh, b_c4, pref_c4, s_vec, t_vec, spd_exh)
+            s_fv, _ = mgr_c1.verify_stochastic_ytree(
+                logits_exh, b_c4, s_vec, t_vec, apply_temperature=False, sparse_state=spd_exh, prefill_len_gpu=pref_c4
+            )
+            assert int(s_tp2[0, 0].item()) in nuc_toks, f"C4 TP=2 emitted out-of-nucleus {s_tp2[0, 0]}"
+            assert int(s_fv[0, 0].item()) in nuc_toks, f"C4 full-vocab emitted out-of-nucleus {s_fv[0, 0]}"
+
+        # 5. H1: verify_stochastic_ytree past_prefill guard skips DCS when prefix_len < prefill_len
+        mgr_c1.req_dcs_ema[0] = torch.tensor([0.50, 0.25], dtype=torch.float32)
+        pref_future = torch.tensor([999, 0, 0, 0], dtype=torch.int32)
+        mgr_c1.verify_stochastic_ytree(
+            logits_exh, b_c4,
+            torch.tensor([123, 1, 1, 1], dtype=torch.int64),
+            torch.tensor([1.0, 1.0, 1.0, 1.0], dtype=torch.float32),
+            apply_temperature=False,
+            sparse_state=spd_exh,
+            prefill_len_gpu=pref_future,
+        )
+        assert torch.allclose(mgr_c1.req_dcs_ema[0], torch.tensor([0.50, 0.25]))
+    finally:
+        set_active_sparse_prob_draft_state(prev_spd)
+        if saved_beta is None:
+            os.environ.pop("SPARK_HY41_YTREE_TEMP_BETA", None)
+        else:
+            os.environ["SPARK_HY41_YTREE_TEMP_BETA"] = saved_beta
+
+    print(
+        "[PASS] Gate 7: Wave 17.2 bug-hunt regressions (C1 real filtration KL<1e-13, C3 stale ID guard + slot reset, "
+        "C4 residual-exhaustion zero-leak, H1 full-walk past_prefill, H2 logprob_token_ids & W18-P3 t0<0 AV guard)"
+    )
+
+
+# =============================================================================
+# Gate 8: Chained Wave 17 Phase 1 + Wave 16.1 + Wave 15 + Wave 14 Regressions
+# =============================================================================
+
+
+def test_gate8_full_wave17_16_15_14_regression_chain() -> None:
     w17.main()
-    print("[PASS] Gate 7: Chained Wave 17 (7/7), Wave 16.1 (6/6), Wave 15 (4/4) & Wave 14 (5/5) passed 100%")
+    print("[PASS] Gate 8: Chained Wave 17 (7/7), Wave 16.1 (6/6), Wave 15 (4/4) & Wave 14 (5/5) passed 100%")
 
 
 def main() -> None:
@@ -1670,8 +2071,9 @@ def main() -> None:
     test_gate4_analytical_plackett_luce_multisib_kl_zero()
     test_gate5_tp2_64b_prob_multisib_tree_e2e_verify()
     test_gate6_full_vocab_top_p_prob_tree_verify()
-    test_gate7_full_wave17_16_15_14_regression_chain()
-    print("ALL WAVE 17.2 SPARKSPEC PHASE 2 + WAVE 14..17.0 REGRESSION GATES PASSED (7/7).")
+    test_gate7_bug_hunt_regressions()
+    test_gate8_full_wave17_16_15_14_regression_chain()
+    print("ALL WAVE 17.2 SPARKSPEC PHASE 2 + BUG-HUNT + WAVE 14..17.0 REGRESSION GATES PASSED (8/8).")
 
 
 if __name__ == "__main__":

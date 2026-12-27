@@ -2882,6 +2882,156 @@ def test_wave16_unified_ops(device: torch.device) -> None:
     print("[PASS] Wave 16 logical MLA extend, fused iHC+FP8, SwiGLU+FP8, add_rmsnorm, & Tensor-Core DFly Top-2 (B=2..64)")
 
 
+def test_wave17_2_sparkspec_phase2_ops(device: torch.device) -> None:
+    torch.manual_seed(17200)
+
+    # 1. dfly_out_proj_add_top8_ptpc_bf16 (TC Top-8 across B=1..64, odd valid_vocab=325, tie-breaks, slot_scale=None/fp32, alive=0)
+    v_loc = 4112
+    w_fp8 = (torch.randn((v_loc, 128), device=device) * 3.0).clamp(-448, 448).to(torch.float8_e4m3fn)
+    w_sc = (torch.rand((v_loc,), dtype=torch.float32, device=device) * 0.05 + 0.01).contiguous()
+    bias = (torch.randn((v_loc,), device=device) * 0.1).to(torch.bfloat16)
+    slot_sc_bf16 = torch.tensor([1.0, 0.875], dtype=torch.bfloat16, device=device)
+    slot_sc_fp32 = torch.tensor([1.0, 0.875], dtype=torch.float32, device=device)
+    alive_on = torch.ones((1,), dtype=torch.int32, device=device)
+    alive_off = torch.zeros((1,), dtype=torch.int32, device=device)
+    alive_skip_hi = torch.tensor([2], dtype=torch.int32, device=device)
+    cta_scratch8 = torch.empty((64, 64, 16), dtype=torch.float32, device=device)
+    done_cnt = torch.zeros((64,), dtype=torch.int32, device=device)
+    w_bf16_f = w_fp8.to(torch.bfloat16).float()
+
+    for b_sz in (1, 2, 4, 8, 15, 16, 17, 32, 64):
+        low = torch.randn((b_sz, 128), dtype=torch.bfloat16, device=device)
+        base = torch.randn((b_sz, v_loc), dtype=torch.bfloat16, device=device)
+        pack8_tc = torch.empty((b_sz, 16), dtype=torch.float32, device=device)
+        sc_arg = slot_sc_fp32 if b_sz == 17 else (None if b_sz == 15 else slot_sc_bf16)
+        b_arg = None if b_sz == 15 else bias
+        torch.ops.hy41_sm121.dfly_out_proj_add_top8_ptpc_bf16(
+            low, sc_arg, 1 if sc_arg is not None else 0, w_fp8, w_sc, b_arg, base, alive_on,
+            cta_scratch8[:b_sz], done_cnt[:b_sz], 60416, v_loc, pack8_tc,
+        )
+        assert int(done_cnt[:b_sz].abs().max().item()) == 0
+        low_s = (low.float() * sc_arg[1].float()).to(torch.bfloat16).float() if sc_arg is not None else low.float()
+        delta_ref = torch.matmul(low_s, w_bf16_f.t()) * w_sc.unsqueeze(0)
+        if b_arg is not None:
+            delta_ref = delta_ref + b_arg.float().unsqueeze(0)
+        delta_ref = delta_ref.to(torch.bfloat16)
+        pack8_ref = torch.empty_like(pack8_tc)
+        torch.ops.hy41_sm121.dfly_local_add_top8_bf16(base, delta_ref, 1.0, 60416, v_loc, pack8_ref)
+        # Top-8 pack uses interleaved layout [v0, id0, v1, id1, ..., v7, id7]
+        assert (pack8_tc[:, 0::2] - pack8_ref[:, 0::2]).abs().max().item() <= 2e-2
+
+        if b_sz in (2, 15, 17):
+            v_sm = 325
+            low_t = torch.zeros((b_sz, 128), dtype=torch.bfloat16, device=device)
+            base_t = torch.full((b_sz, v_sm), -5.0, dtype=torch.bfloat16, device=device)
+            tie_cols = [3, 19, 65, 129, 193, 257, 300, 320, 324]
+            for ci in tie_cols:
+                base_t[:, ci] = 4.25
+            pack8_t = torch.empty((b_sz, 16), dtype=torch.float32, device=device)
+            torch.ops.hy41_sm121.dfly_out_proj_add_top8_ptpc_bf16(
+                low_t, None, 0, w_fp8[:v_sm].contiguous(), w_sc[:v_sm].contiguous(), None, base_t, alive_on,
+                cta_scratch8[:b_sz], done_cnt[:b_sz], 60416, v_sm, pack8_t,
+            )
+            assert int(done_cnt[:b_sz].abs().max().item()) == 0
+            exp_ids = [60416 + c for c in tie_cols[:8]]
+            assert pack8_t[0, 1::2].contiguous().view(torch.int32).tolist() == exp_ids
+
+        pack8_dead = torch.zeros_like(pack8_tc)
+        torch.ops.hy41_sm121.dfly_out_proj_add_top8_ptpc_bf16(
+            low, slot_sc_bf16, 1, w_fp8, w_sc, bias, base, alive_off,
+            cta_scratch8[:b_sz], done_cnt[:b_sz], 60416, v_loc, pack8_dead,
+        )
+        assert torch.isneginf(pack8_dead[:, 0::2]).all()
+        assert (pack8_dead[:, 1::2].contiguous().view(torch.int32) == 0x7FFFFFFF).all()
+
+    # 2. dfly_out_proj_add_top2_ptpc_bf16 alive_val==2 ([B..2B) skip) across B_2b in (2, 4, 8, 16, 32)
+    cta_scratch2 = torch.empty((64, 64, 4), dtype=torch.float32, device=device)
+    for b_2b in (2, 4, 8, 16, 32):
+        half_b = b_2b // 2
+        low_2b = torch.randn((b_2b, 128), dtype=torch.bfloat16, device=device)
+        base_1b = torch.randn((half_b, v_loc), dtype=torch.bfloat16, device=device)
+        pack_full = torch.empty((b_2b, 4), dtype=torch.float32, device=device)
+        pack_skip = torch.zeros((b_2b, 4), dtype=torch.float32, device=device)
+        torch.ops.hy41_sm121.dfly_out_proj_add_top2_ptpc_bf16(
+            low_2b, slot_sc_bf16, 1, w_fp8, w_sc, bias, base_1b, alive_on,
+            cta_scratch2[:b_2b], done_cnt[:b_2b], 60416, v_loc, pack_full,
+        )
+        torch.ops.hy41_sm121.dfly_out_proj_add_top2_ptpc_bf16(
+            low_2b, slot_sc_bf16, 1, w_fp8, w_sc, bias, base_1b, alive_skip_hi,
+            cta_scratch2[:b_2b], done_cnt[:b_2b], 60416, v_loc, pack_skip,
+        )
+        assert int(done_cnt[:b_2b].abs().max().item()) == 0
+        assert torch.equal(pack_skip[:half_b], pack_full[:half_b])
+        assert torch.isneginf(pack_skip[half_b:, 0]).all() and torch.isneginf(pack_skip[half_b:, 2]).all()
+        assert (pack_skip[half_b:, 1].view(torch.int32) == 0x7FFFFFFF).all()
+
+    # 3. dfly_update_step1_phase_gate (2-elem flag_out, int32 & int64 next_prefill_lens/idx_mapping, alive_in=0, gate=False)
+    for idx_dt, pref_dt in ((torch.int32, torch.int32), (torch.int64, torch.int64)):
+        flag2 = torch.zeros((2,), dtype=torch.int32, device=device)
+        act_t = torch.tensor([True, True], dtype=torch.bool, device=device)
+        idx_t = torch.tensor([0, 1], dtype=idx_dt, device=device)
+        pref_skip = torch.tensor([9, 10], dtype=pref_dt, device=device)
+        torch.ops.hy41_sm121.dfly_update_step1_phase_gate(act_t, idx_t, pref_skip, alive_on, True, flag2)
+        assert flag2.tolist() == [2, 0]
+        pref_need = torch.tensor([9, 11], dtype=pref_dt, device=device)
+        torch.ops.hy41_sm121.dfly_update_step1_phase_gate(act_t, idx_t, pref_need, alive_on, True, flag2)
+        assert flag2.tolist() == [1, 1]
+        torch.ops.hy41_sm121.dfly_update_step1_phase_gate(act_t, idx_t, pref_need, alive_off, True, flag2)
+        assert flag2.tolist() == [0, 0]
+        torch.ops.hy41_sm121.dfly_update_step1_phase_gate(act_t, idx_t, pref_skip, alive_on, False, flag2)
+        assert flag2.tolist() == [1, 1]
+
+    # 4. dfly_combine_top8_prob_bush_pack (TP=2 cross-shard, raw margins z0-z1/z0-z2, !do_prob stale clear)
+    #    & dfly_combine_top8_sample_pack (do_prob=True top2_id == -1); interleaved layout [v0, id0, ..., v7, id7]
+    g8 = torch.full((2, 32), -float("inf"), dtype=torch.float32, device=device)
+    g8[:, 1::2] = torch.tensor(0x7FFFFFFF, dtype=torch.int32, device=device).view(torch.float32)
+    v0 = torch.tensor([3.0, 2.2, 1.5, 0.8, 0.2, -0.3, -0.7, -1.1], dtype=torch.float32, device=device)
+    i0 = torch.tensor([10, 20, 30, 40, 50, 60, 70, 80], dtype=torch.int32, device=device)
+    v1 = torch.tensor([2.7, 1.9, 1.1, 0.5, 0.0, -0.5, -0.9, -1.4], dtype=torch.float32, device=device)
+    i1 = torch.tensor([15, 25, 35, 45, 55, 65, 75, 85], dtype=torch.int32, device=device)
+    for r in range(2):
+        g8[r, 0:16:2] = v0
+        g8[r, 1:16:2] = i0.view(torch.float32)
+        g8[r, 16:32:2] = v1
+        g8[r, 17:32:2] = i1.view(torch.float32)
+    act2 = torch.tensor([True, True], dtype=torch.bool, device=device)
+    imap2 = torch.tensor([0, 1], dtype=torch.int32, device=device)
+    temps2 = torch.tensor([0.0, 0.85], dtype=torch.float32, device=device)
+    seeds2 = torch.tensor([1111, 2222], dtype=torch.int64, device=device)
+    anch2 = torch.tensor([16, 16], dtype=torch.int64, device=device)
+    prev_out = torch.empty((2,), dtype=torch.int64, device=device)
+    dt_out = torch.full((2, 7), -1, dtype=torch.int64, device=device)
+    t2_id = torch.full((2, 7), -1, dtype=torch.int64, device=device)
+    t2_mg = torch.zeros((2, 7), dtype=torch.float32, device=device)
+    t3_id = torch.full((2,), -1, dtype=torch.int64, device=device)
+    t3_mg = torch.zeros((2,), dtype=torch.float32, device=device)
+    sp_ids = torch.full((2, 7, 8), 99, dtype=torch.int32, device=device)
+    sp_pr = torch.full((2, 7, 8), 0.5, dtype=torch.float32, device=device)
+    sp_cp = torch.full((2, 7), 0.5, dtype=torch.float32, device=device)
+    sp_ci = torch.full((2, 7), 99, dtype=torch.int32, device=device)
+    torch.ops.hy41_sm121.dfly_combine_top8_prob_bush_pack(
+        g8, act2, imap2, temps2, seeds2, anch2, 0, 1.0, True,
+        prev_out, dt_out, t2_id, t2_mg, t3_id, t3_mg, sp_ids, sp_pr, sp_cp, sp_ci,
+    )
+    # Row 0 (T=0): deterministic top3 (10, 15, 20), stale sparse cleared
+    assert int(dt_out[0, 0].item()) == 10 and int(t2_id[0, 0].item()) == 15 and int(t3_id[0].item()) == 20
+    assert (sp_ids[0, 0] == -1).all() and (sp_pr[0, 0] == 0.0).all()
+    assert float(sp_cp[0, 0].item()) == 0.0 and int(sp_ci[0, 0].item()) == -1
+    # Row 1 (T=0.85): distinct Plackett-Luce triple & deterministic raw margins z0-z1=0.3, z0-z2=0.8!
+    assert len({int(dt_out[1, 0].item()), int(t2_id[1, 0].item()), int(t3_id[1].item())}) == 3
+    assert abs(float(t2_mg[1, 0].item()) - 0.3) < 1e-5 and abs(float(t3_mg[1].item()) - 0.8) < 1e-5
+
+    # C2 check on dfly_combine_top8_sample_pack: do_prob=True must emit top2_id == -1, top2_margin == 1e9
+    torch.ops.hy41_sm121.dfly_combine_top8_sample_pack(
+        g8, act2, imap2, temps2, seeds2, anch2, 0, 1.0, True,
+        prev_out, dt_out, t2_id, t2_mg, sp_ids, sp_pr, sp_cp, sp_ci,
+    )
+    assert int(t2_id[0, 0].item()) == 15  # T=0 still emits det_w2
+    assert int(t2_id[1, 0].item()) == -1 and float(t2_mg[1, 0].item()) >= 1e8
+
+    print("[PASS] Wave 17.2 TC Top-8 (B=1..64, odd V), Phase-Gate alive==2, & Prob-Bush Pack / Sample Pack C2")
+
+
 def main() -> None:
     so_arg = sys.argv[1] if len(sys.argv) > 1 else None
     _load_ops(so_arg)
@@ -2912,7 +3062,8 @@ def main() -> None:
     test_wave13_direct_humming_prefill_moe_w4a8_w4a4(dev)
     test_wave15_prefill_overhaul_ops(dev)
     test_wave16_unified_ops(dev)
-    print("All 29 SM121 CUDA kernel numerical parity tests PASSED.")
+    test_wave17_2_sparkspec_phase2_ops(dev)
+    print("All 30 SM121 CUDA kernel numerical parity tests PASSED.")
 
 
 if __name__ == "__main__":
