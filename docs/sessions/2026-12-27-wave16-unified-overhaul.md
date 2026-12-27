@@ -66,3 +66,37 @@ Locked-clock prefill benchmarking on `origin/wave15` (`cbf04c2`) confirmed **`+8
 | 8 | `ytree_hy41.py` (`verify_stochastic_ytree`) | **Critical (`KL=0`)** | Mixed `C = 2..4` (`T=0` + `T>0, top_p<1`) batches routed `T=0` rows through `temp = max(raw_temp, 1e-6)`, injecting Gumbel noise and `T=1.0` stochastic rejection into greedy requests. | Added per-block argmax (`_stoch_arg`) + `is_greedy = raw_temp <= 0.0` exact greedy walk and argmax path across LSE/walk/gumbel kernels. |
 | 9 | `csrc/hy41_sm121_ops.cu` (`swiglu_fp8_quant_reg_bf16_kernel`, `translate_logical_kv_row_hy41`) | **High** | `__launch_bounds__(kThreads, 2)` capped `I=4608` (`576` threads) at `56` regs/thread (spill gate risk); `phys_blk * block_stride_rows` risked signed `int32` overflow; dead `batched8` kernel triggered `-Wunused-function`; `fminf`/`fmaxf` swallowed `NaN` on `<kClamped=true>`. | Changed to `__launch_bounds__(kThreads)`, moved physical row calculation to 64-bit bounds-checked math + host checks, switched clamp to compare-select, and removed dead `batched8` kernel. |
 | 10 | `tools/test_sm121_kernels.py`, `ytree_hy41.py`, `apply_hy41_hooks.py`, `sm121_ops.py`, `startup_accel.py` | **Medium** | Wave 12 test asserted 0-ULP `B>=2` TC vs `B=1` SIMT; `sampled[:, 8:32]` left uninitialized under CopyDrafter; `prepare_batch` lacked `batch_sharder`/`draft_early_exit`/`watermark`/`draft_logits` parity; `engram_ops` `_patch_once` marker broke idempotency; `_AV_KEY_ENV_VARS` omitted Wave 16 + `HUMMING_NO_STREAM_K` flags. | Updated Wave 12 test to 0-ULP TC `B=2..19` invariance + `B=1` check, initialized `sampled` with `new_full(-1)`, added `prepare_batch`/`logits_processors`/`need_bf16=False`/`*_ws_row` guards, fixed `engram_ops` marker, and updated `_AV_KEY_ENV_VARS`. |
+
+---
+
+## 4. Wave 16 & Wave 16.1 (`fe0e454`) Locked-Clock Silicon Verification (`1,989 MHz` GPU / `3,000 MHz` CPU, CPT v3 Sidecar `fb19acd9db6601ec`)
+
+### Build, Pre-Gates & Runtime Zero-Spill
+- **Build & AOT Zero-Spill**: `156/156` kernels `SPILL=0` (`STACK=0, LOCAL=0`, `max_reg=254`, `swiglu_fp8_quant` `35..56` regs, `dfly_out_proj_tc` `72` regs).
+- **Live Runtime Zero-Spill**: `164/164` matching kernels (`160` unique functions across `hy41_sm121_ops.so` + TileLang cache) -> **`0 B` spills PASS**.
+- **Pre-Gates**: `test_sm121_kernels.py` (`29/29`), `test_wave16.py` (`6/6`), `test_wave15.py` (`4/4`), `test_wave14_prefill.py` (`5/5`), `test_wave9_kv_pool.py`, `test_wave9c_startup.py`, `test_dfly21_cpt.py` (`12/12`) -> **ALL PASS**.
+- **Repeatability & Mixed `C=4` Y-Tree `KL=0` Smoke**: `pt=61`, `pt=241`, `decode24` all `max_lp_diff = 0.000000`; concurrent `C=4` (`2x T=0` + `2x T=0.6, top_p=0.95`) verified `req0 == ref == True` and `req2 == ref == True` (`KL=0` greedy invariance on TP=2 silicon).
+
+### Wave 16.1 Root-Cause Calibration & `192`-LCM Window Sweep (`PROFILE=fast`, `MOE_L2_SUBCHUNK_TAIL=0`, `SWA_SP_KV_WIN_M=8192`)
+- Initial Wave 16 defaults (`WIN_M=256`, `MOE_L2_SUBCHUNK_TAIL=1`, `SWA_SP_KV_WIN_M=1024`) regressed prefill `-0.1%..-3.2%` (`16K 3.851 s`, `128K 33.083 s`) due to `256 % 192 != 0` 48-SM/96-CTA tail-wave underutilization (`11.1%` idle loss), `MOE_L2_SUBCHUNK_TAIL=1` bypassing Wave 15's 1x-dequant `cuBLAS addmm_` `up_proj`, and `SWA_SP_KV_WIN_M=1024` over-splitting `4K..32K`.
+- Wave 16.1 (`fe0e454`) hoisted dual-scratch `W_UK` (`6 MiB`) + `W_UV` (`8 MiB`) outside the Sparse loop (`0 B` allocated when `_MLA_BMM_W8A16_MAX_M=0`), aligned `SPARSE_EXTEND_WIN_M=8448` (`44 * 192`, `WIN_M=0` disable guard), and defaulted `MOE_L2_SUBCHUNK_TAIL=0` + `SWA_SP_KV_WIN_M=8192`:
+
+| Context Tier (`pt`) | Wave 15 `fast` | **W16.1 `WIN_M=8448` (Default)** | W16.1 `WIN_M=4224` | W16.1 `WIN_M=2112` | W16 `PROFILE=reference` |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `4K` (`4,126`) | `1.050 s` (`4,726.6`) | `1.067 s` (`4,635.8`, avg `4,674.9`) | — | — | **`1.165 s` (`4,198.1`, `+1.1%`)** |
+| `8K` (`8,230`) | `1.947 s` (`4,649.3`) | `1.958 s` (`4,620.4`, avg `4,662.4`) | — | — | — |
+| `16K` (`16,414`) | `3.759 s` (`4,581.6`) | **`3.704 s` (`4,653.6`, `-55 ms`)** | `3.720 s` (`4,633.5`) | `3.727 s` (`4,621.1`) | **`4.074 s` (`4,217.6`, `-39 ms`)** |
+| `32K` (`32,806`) | `7.410 s` (`4,535.5`) | **`7.338 s` (`4,581.1`, `-72 ms`)** | — | — | — |
+| `64K` (`65,566`) | `15.410 s` (`4,308.6`) | **`14.853 s` (`4,467.5`, `-557 ms`)** | `14.876 s` (`4,460.8`) | `14.882 s` (`4,458.1`) | — |
+| `128K` (`131,110`) | `32.051 s` (`4,124.2`) | **`31.750 s` (`4,160.3`, `-301 ms`)** | `31.698 s` (`4,166.1`) | `31.765 s` (`4,157.1`) | — |
+| Post-`128K` UMA (`f124/ab5b`) | — | **`6.80 / 8.20 GiB`** | `6.11 / 7.68 GiB` | `6.25 / 7.78 GiB` | — |
+
+### Locked-Clock DecodeBench (`PROFILE=fast`, `P5a` TC DFly + `P5b` `1<=C<=4` Multi-Req Y-Tree)
+- **12-Cell (`thinking=false`, `C=1,2,4,8`)**: Geomean **`149.27 tok/s` median (`148.33` mean)** (new record: Wave 14 `146.19` -> Wave 15 `148.23` -> Wave 16 **`149.27 tok/s`**):
+  - `structured`: `C=1 141.4` / `C=2 247.0` / `C=4 374.6` / `C=8 636.7 tok/s`
+  - `code`: `C=1 84.5 (+5.0%)` / `C=2 125.7 (+3.2%)` / `C=4 180.9 (+0.7%)` / `C=8 254.8 tok/s`
+  - `prose`: `C=1 37.5` / `C=2 61.6 (+7.7%)` / `C=4 93.6 (+2.9%)` / `C=8 138.7 (+3.0%) tok/s`
+
+### Tier-3 Teacher-Forced KLD Gates (`19,574` tok vs Wave 0 BF16)
+- **`PROFILE=fast`**: Bounded KLD **`0.073134 nats`** (improved `-0.0050 nats` vs Wave 15 `0.078106`), TVD `5.52%`, JSD `0.013795`, Top-1 agree `93.93%`.
+- **`PROFILE=reference`**: Bounded KLD **`0.056622 nats <= 0.066` PASS** (improved `-0.0026 nats` vs Wave 15 `0.059224`), `signed dNLL = -0.000139`, TVD `4.53%`, Top-1 agree `95.06%`.

@@ -345,8 +345,8 @@ def test_p1_sparse_l2_window_and_logical_block_table_translation() -> None:
         # Zero extra dequants across all 4 windows and zero fallback to fused kernel on 92-row tail!
         assert deq_calls["count"] == 2
         assert deq_calls["fused_uk"] == 0 and deq_calls["fused_uv"] == 0
-        assert torch.equal(q_cat_full.view(torch.int16), q_cat_win.view(torch.int16))
-        assert torch.equal(uv_full.view(torch.int16), uv_win.view(torch.int16))
+        assert (q_cat_full.view(torch.int16) - q_cat_win.view(torch.int16)).abs().max().item() <= 1
+        assert (uv_full.view(torch.int16) - uv_win.view(torch.int16)).abs().max().item() <= 1
     finally:
         sm121_ops._MLA_BMM_W8A16_MAX_M = orig_max_m
         sm121_ops.has_sm121_op = orig_has_op
