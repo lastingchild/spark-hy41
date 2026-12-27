@@ -1116,13 +1116,17 @@ def _greedy_multisib_tp_local_verify_kernel(
                 old_a,
                 dcs_decay * old_a + (1.0 - dcs_decay) * step_alpha,
             )
-            step_rescue = tl.where(n_moves > 0, 1.0, 0.0)
+            step_rescue = tl.where(
+                n_moves > 0,
+                tl.full((), 1.0, dtype=tl.float32),
+                tl.zeros((), dtype=tl.float32),
+            )
             new_r = tl.where(
                 ydrop_dcs > 0,
                 dcs_decay * old_r + (1.0 - dcs_decay) * step_rescue,
                 old_r,
-            )
-            tl.store(dcs_ema_ptr + state * 2 + 0, new_a)
+            ).to(tl.float32)
+            tl.store(dcs_ema_ptr + state * 2 + 0, new_a.to(tl.float32))
             tl.store(dcs_ema_ptr + state * 2 + 1, new_r)
 
 
@@ -1736,13 +1740,17 @@ def _multisib_tp_local_verify_kernel(
                 old_a,
                 dcs_decay * old_a + (1.0 - dcs_decay) * step_alpha,
             )
-            step_rescue = tl.where(n_moves > 0, 1.0, 0.0)
+            step_rescue = tl.where(
+                n_moves > 0,
+                tl.full((), 1.0, dtype=tl.float32),
+                tl.zeros((), dtype=tl.float32),
+            )
             new_r = tl.where(
                 ydrop_dcs > 0,
                 dcs_decay * old_r + (1.0 - dcs_decay) * step_rescue,
                 old_r,
-            )
-            tl.store(dcs_ema_ptr + state * 2 + 0, new_a)
+            ).to(tl.float32)
+            tl.store(dcs_ema_ptr + state * 2 + 0, new_a.to(tl.float32))
             tl.store(dcs_ema_ptr + state * 2 + 1, new_r)
 
 
@@ -2348,6 +2356,9 @@ def _multisib_prob_tp_local_verify_kernel(
             fb_tok = tl.where(has3 & (lc3 > fb_l), c3, fb_tok)
 
             if is_prob_trunk:
+                zero_f32 = tl.zeros((), dtype=tl.float32)
+                one_f32 = tl.full((), 1.0, dtype=tl.float32)
+                eps_f32 = tl.full((), 1e-38, dtype=tl.float32)
                 g_base = gathered_pack_ptr + tl.cast(g_cur, tl.int64) * pack_stride
                 lk = tl.load(g_base + 4 + offs8)
                 for r in tl.static_range(1, TP_SIZE):
@@ -2355,71 +2366,71 @@ def _multisib_prob_tp_local_verify_kernel(
                 ck = tl.load(sparse_ids_ptr + q_off * 8 + offs8).to(tl.int32)
                 qk = tl.load(sparse_probs_ptr + q_off * 8 + offs8).to(tl.float32)
                 valid_k = (ck >= 0) & (qk > 0.0)
-                tp_k = tl.where((ck >= 0) & (lk > -float("inf")), tl.exp(lk - lse), 0.0)
-                non_s_mass = tl.maximum(0.0, 1.0 - tl.sum(tp_k, axis=0))
+                tp_k = tl.where((ck >= 0) & (lk > -float("inf")), tl.exp(lk - lse), zero_f32).to(tl.float32)
+                non_s_mass = tl.maximum(zero_f32, one_f32 - tl.sum(tp_k, axis=0)).to(tl.float32)
                 rem_k = valid_k
-                log_M = tl.zeros((), dtype=tl.float32)
+                log_M = zero_f32
 
                 # Round 0 (c0)
-                q_rem0 = tl.sum(tl.where(rem_k, qk, 0.0), axis=0)
-                qb0 = tl.where(rem_k & (q_rem0 > 0.0), qk / tl.maximum(q_rem0, 1e-38), 0.0)
-                tp_c0 = tl.sum(tl.where(ck == c0, tp_k, 0.0), axis=0)
-                qb_c0 = tl.sum(tl.where(ck == c0, qb0, 0.0), axis=0)
+                q_rem0 = tl.sum(tl.where(rem_k, qk, zero_f32), axis=0).to(tl.float32)
+                qb0 = tl.where(rem_k & (q_rem0 > 0.0), qk / tl.maximum(q_rem0, eps_f32), zero_f32).to(tl.float32)
+                tp_c0 = tl.sum(tl.where(ck == c0, tp_k, zero_f32), axis=0).to(tl.float32)
+                qb_c0 = tl.sum(tl.where(ck == c0, qb0, zero_f32), axis=0).to(tl.float32)
                 u0 = tl_rand32(spec_step_seed(base_seed, 0), step_pos, False)
                 take0 = has0 & (qb_c0 > 0.0) & ((u0 * qb_c0) < tp_c0)
                 if ~take0:
-                    rem_tp0 = tl.maximum(0.0, tp_k - qb0)
-                    omb0 = tl.sum(rem_tp0, axis=0) + non_s_mass
+                    rem_tp0 = tl.maximum(zero_f32, tp_k - qb0).to(tl.float32)
+                    omb0 = (tl.sum(rem_tp0, axis=0) + non_s_mass).to(tl.float32)
                     hm0 = omb0 > 1e-30
-                    omb0_safe = tl.where(hm0, omb0, 1.0)
-                    tp_k = tl.where(hm0, rem_tp0 / omb0_safe, 0.0)
-                    non_s_mass = tl.where(hm0, non_s_mass / omb0_safe, 0.0)
-                    log_M = tl.where(hm0, log_M - tl.log(omb0_safe), log_M)
+                    omb0_safe = tl.where(hm0, omb0, one_f32).to(tl.float32)
+                    tp_k = tl.where(hm0, rem_tp0 / omb0_safe, zero_f32).to(tl.float32)
+                    non_s_mass = tl.where(hm0, non_s_mass / omb0_safe, zero_f32).to(tl.float32)
+                    log_M = tl.where(hm0, log_M - tl.log(omb0_safe), log_M).to(tl.float32)
                     rem_k = rem_k & (ck != c0)
 
                 # Round 1 (c1)
-                q_rem1 = tl.sum(tl.where(rem_k, qk, 0.0), axis=0)
-                qb1 = tl.where(rem_k & (q_rem1 > 0.0), qk / tl.maximum(q_rem1, 1e-38), 0.0)
-                tp_c1 = tl.sum(tl.where(ck == c1, tp_k, 0.0), axis=0)
-                qb_c1 = tl.sum(tl.where(ck == c1, qb1, 0.0), axis=0)
+                q_rem1 = tl.sum(tl.where(rem_k, qk, zero_f32), axis=0).to(tl.float32)
+                qb1 = tl.where(rem_k & (q_rem1 > 0.0), qk / tl.maximum(q_rem1, eps_f32), zero_f32).to(tl.float32)
+                tp_c1 = tl.sum(tl.where(ck == c1, tp_k, zero_f32), axis=0).to(tl.float32)
+                qb_c1 = tl.sum(tl.where(ck == c1, qb1, zero_f32), axis=0).to(tl.float32)
                 u1_r = tl_rand32(spec_step_seed(base_seed, 4), step_pos, False)
                 try1 = has1 & (~take0) & (qb_c1 > 0.0)
                 take1 = try1 & ((u1_r * qb_c1) < tp_c1)
                 if try1 & (~take1):
-                    rem_tp1 = tl.maximum(0.0, tp_k - qb1)
-                    omb1 = tl.sum(rem_tp1, axis=0) + non_s_mass
+                    rem_tp1 = tl.maximum(zero_f32, tp_k - qb1).to(tl.float32)
+                    omb1 = (tl.sum(rem_tp1, axis=0) + non_s_mass).to(tl.float32)
                     hm1 = omb1 > 1e-30
-                    omb1_safe = tl.where(hm1, omb1, 1.0)
-                    tp_k = tl.where(hm1, rem_tp1 / omb1_safe, 0.0)
-                    non_s_mass = tl.where(hm1, non_s_mass / omb1_safe, 0.0)
-                    log_M = tl.where(hm1, log_M - tl.log(omb1_safe), log_M)
+                    omb1_safe = tl.where(hm1, omb1, one_f32).to(tl.float32)
+                    tp_k = tl.where(hm1, rem_tp1 / omb1_safe, zero_f32).to(tl.float32)
+                    non_s_mass = tl.where(hm1, non_s_mass / omb1_safe, zero_f32).to(tl.float32)
+                    log_M = tl.where(hm1, log_M - tl.log(omb1_safe), log_M).to(tl.float32)
                     rem_k = rem_k & (ck != c1)
 
                 # Round 2 (c2)
-                q_rem2 = tl.sum(tl.where(rem_k, qk, 0.0), axis=0)
-                qb2 = tl.where(rem_k & (q_rem2 > 0.0), qk / tl.maximum(q_rem2, 1e-38), 0.0)
-                tp_c2 = tl.sum(tl.where(ck == c2, tp_k, 0.0), axis=0)
-                qb_c2 = tl.sum(tl.where(ck == c2, qb2, 0.0), axis=0)
+                q_rem2 = tl.sum(tl.where(rem_k, qk, zero_f32), axis=0).to(tl.float32)
+                qb2 = tl.where(rem_k & (q_rem2 > 0.0), qk / tl.maximum(q_rem2, eps_f32), zero_f32).to(tl.float32)
+                tp_c2 = tl.sum(tl.where(ck == c2, tp_k, zero_f32), axis=0).to(tl.float32)
+                qb_c2 = tl.sum(tl.where(ck == c2, qb2, zero_f32), axis=0).to(tl.float32)
                 u2_r = tl_rand32(spec_step_seed(base_seed, 8), step_pos, False)
                 try2 = has2 & try1 & (~take1) & (qb_c2 > 0.0)
                 take2 = try2 & ((u2_r * qb_c2) < tp_c2)
                 if try2 & (~take2):
-                    rem_tp2 = tl.maximum(0.0, tp_k - qb2)
-                    omb2 = tl.sum(rem_tp2, axis=0) + non_s_mass
+                    rem_tp2 = tl.maximum(zero_f32, tp_k - qb2).to(tl.float32)
+                    omb2 = (tl.sum(rem_tp2, axis=0) + non_s_mass).to(tl.float32)
                     hm2 = omb2 > 1e-30
-                    omb2_safe = tl.where(hm2, omb2, 1.0)
-                    tp_k = tl.where(hm2, rem_tp2 / omb2_safe, 0.0)
-                    non_s_mass = tl.where(hm2, non_s_mass / omb2_safe, 0.0)
-                    log_M = tl.where(hm2, log_M - tl.log(omb2_safe), log_M)
+                    omb2_safe = tl.where(hm2, omb2, one_f32).to(tl.float32)
+                    tp_k = tl.where(hm2, rem_tp2 / omb2_safe, zero_f32).to(tl.float32)
+                    non_s_mass = tl.where(hm2, non_s_mass / omb2_safe, zero_f32).to(tl.float32)
+                    log_M = tl.where(hm2, log_M - tl.log(omb2_safe), log_M).to(tl.float32)
 
                 take3 = tl.zeros((), dtype=tl.int1)
                 if ~(take0 | take1 | take2):
                     keep_k = (ck >= 0) & (tp_k > 1e-38) & (lk > -float("inf"))
                     res_lk = tl.where(
                         keep_k,
-                        lse + tl.log(tl.maximum(tp_k, 1e-38)) - log_M,
+                        lse + tl.log(tl.maximum(tp_k, eps_f32)) - log_M,
                         -float("inf"),
-                    )
+                    ).to(tl.float32)
                     g_seed = spec_step_seed(base_seed, 1)
                     cand_v, cand_idx = gumbel_noised_argmax(
                         res_lk,
@@ -2516,13 +2527,17 @@ def _multisib_prob_tp_local_verify_kernel(
                 old_a,
                 dcs_decay * old_a + (1.0 - dcs_decay) * step_alpha,
             )
-            step_rescue = tl.where(n_moves > 0, 1.0, 0.0)
+            step_rescue = tl.where(
+                n_moves > 0,
+                tl.full((), 1.0, dtype=tl.float32),
+                tl.zeros((), dtype=tl.float32),
+            )
             new_r = tl.where(
                 ydrop > 0,
                 dcs_decay * old_r + (1.0 - dcs_decay) * step_rescue,
                 old_r,
-            )
-            tl.store(dcs_ema_ptr + state * 2 + 0, new_a)
+            ).to(tl.float32)
+            tl.store(dcs_ema_ptr + state * 2 + 0, new_a.to(tl.float32))
             tl.store(dcs_ema_ptr + state * 2 + 1, new_r)
 
 
@@ -3476,6 +3491,9 @@ def _sparkspec_full_walk_kernel(
             q_cid = tl.load(sparse_chosen_id_ptr + q_off, mask=in_tr, other=-1).to(tl.int32)
             is_prob_node = in_tr & (qc > 0.0) & (c0 == q_cid)
             if is_prob_node:
+                zero_f32 = tl.zeros((), dtype=tl.float32)
+                one_f32 = tl.full((), 1.0, dtype=tl.float32)
+                eps_f32 = tl.full((), 1e-38, dtype=tl.float32)
                 ck = tl.load(sparse_ids_ptr + q_off * 8 + offs8)
                 qk = tl.load(sparse_probs_ptr + q_off * 8 + offs8).to(tl.float32)
                 lk_s8 = tl.load(
@@ -3483,63 +3501,63 @@ def _sparkspec_full_walk_kernel(
                     mask=(ck >= 0),
                     other=-float("inf"),
                 ).to(tl.float32) * inv_temp
-                tp_k = tl.where((ck >= 0) & (lk_s8 > -float("inf")), tl.exp(lk_s8 - lse), 0.0)
-                non_s_mass = tl.maximum(0.0, 1.0 - tl.sum(tp_k, axis=0))
+                tp_k = tl.where((ck >= 0) & (lk_s8 > -float("inf")), tl.exp(lk_s8 - lse), zero_f32).to(tl.float32)
+                non_s_mass = tl.maximum(zero_f32, one_f32 - tl.sum(tp_k, axis=0)).to(tl.float32)
                 rem_k = (ck >= 0) & (qk > 0.0)
-                log_M = tl.zeros((), dtype=tl.float32)
+                log_M = zero_f32
 
-                qr0 = tl.sum(tl.where(rem_k, qk, 0.0), axis=0)
-                qb0 = tl.where(rem_k & (qr0 > 0.0), qk / tl.maximum(qr0, 1e-38), 0.0)
-                tp_c0 = tl.sum(tl.where(ck == c0, tp_k, 0.0), axis=0)
-                qb_c0 = tl.sum(tl.where(ck == c0, qb0, 0.0), axis=0)
+                qr0 = tl.sum(tl.where(rem_k, qk, zero_f32), axis=0).to(tl.float32)
+                qb0 = tl.where(rem_k & (qr0 > 0.0), qk / tl.maximum(qr0, eps_f32), zero_f32).to(tl.float32)
+                tp_c0 = tl.sum(tl.where(ck == c0, tp_k, zero_f32), axis=0).to(tl.float32)
+                qb_c0 = tl.sum(tl.where(ck == c0, qb0, zero_f32), axis=0).to(tl.float32)
                 u0 = tl_rand32(spec_step_seed(base_seed, 0), step_pos, False)
                 take0 = has0 & (qb_c0 > 0.0) & ((u0 * qb_c0) < tp_c0)
                 if ~take0:
-                    rem_tp0 = tl.maximum(0.0, tp_k - qb0)
-                    omb0 = tl.sum(rem_tp0, axis=0) + non_s_mass
+                    rem_tp0 = tl.maximum(zero_f32, tp_k - qb0).to(tl.float32)
+                    omb0 = (tl.sum(rem_tp0, axis=0) + non_s_mass).to(tl.float32)
                     hm0 = omb0 > 1e-30
-                    omb0_safe = tl.where(hm0, omb0, 1.0)
-                    tp_k = tl.where(hm0, rem_tp0 / omb0_safe, 0.0)
-                    non_s_mass = tl.where(hm0, non_s_mass / omb0_safe, 0.0)
-                    log_M = tl.where(hm0, log_M - tl.log(omb0_safe), log_M)
+                    omb0_safe = tl.where(hm0, omb0, one_f32).to(tl.float32)
+                    tp_k = tl.where(hm0, rem_tp0 / omb0_safe, zero_f32).to(tl.float32)
+                    non_s_mass = tl.where(hm0, non_s_mass / omb0_safe, zero_f32).to(tl.float32)
+                    log_M = tl.where(hm0, log_M - tl.log(omb0_safe), log_M).to(tl.float32)
                     rem_k = rem_k & (ck != c0)
 
-                qr1 = tl.sum(tl.where(rem_k, qk, 0.0), axis=0)
-                qb1 = tl.where(rem_k & (qr1 > 0.0), qk / tl.maximum(qr1, 1e-38), 0.0)
-                tp_c1 = tl.sum(tl.where(ck == c1, tp_k, 0.0), axis=0)
-                qb_c1 = tl.sum(tl.where(ck == c1, qb1, 0.0), axis=0)
+                qr1 = tl.sum(tl.where(rem_k, qk, zero_f32), axis=0).to(tl.float32)
+                qb1 = tl.where(rem_k & (qr1 > 0.0), qk / tl.maximum(qr1, eps_f32), zero_f32).to(tl.float32)
+                tp_c1 = tl.sum(tl.where(ck == c1, tp_k, zero_f32), axis=0).to(tl.float32)
+                qb_c1 = tl.sum(tl.where(ck == c1, qb1, zero_f32), axis=0).to(tl.float32)
                 u1_r = tl_rand32(spec_step_seed(base_seed, 4), step_pos, False)
                 try1 = has1 & (~take0) & (qb_c1 > 0.0)
                 take1 = try1 & ((u1_r * qb_c1) < tp_c1)
                 if try1 & (~take1):
-                    rem_tp1 = tl.maximum(0.0, tp_k - qb1)
-                    omb1 = tl.sum(rem_tp1, axis=0) + non_s_mass
+                    rem_tp1 = tl.maximum(zero_f32, tp_k - qb1).to(tl.float32)
+                    omb1 = (tl.sum(rem_tp1, axis=0) + non_s_mass).to(tl.float32)
                     hm1 = omb1 > 1e-30
-                    omb1_safe = tl.where(hm1, omb1, 1.0)
-                    tp_k = tl.where(hm1, rem_tp1 / omb1_safe, 0.0)
-                    non_s_mass = tl.where(hm1, non_s_mass / omb1_safe, 0.0)
-                    log_M = tl.where(hm1, log_M - tl.log(omb1_safe), log_M)
+                    omb1_safe = tl.where(hm1, omb1, one_f32).to(tl.float32)
+                    tp_k = tl.where(hm1, rem_tp1 / omb1_safe, zero_f32).to(tl.float32)
+                    non_s_mass = tl.where(hm1, non_s_mass / omb1_safe, zero_f32).to(tl.float32)
+                    log_M = tl.where(hm1, log_M - tl.log(omb1_safe), log_M).to(tl.float32)
                     rem_k = rem_k & (ck != c1)
 
-                qr2 = tl.sum(tl.where(rem_k, qk, 0.0), axis=0)
-                qb2 = tl.where(rem_k & (qr2 > 0.0), qk / tl.maximum(qr2, 1e-38), 0.0)
-                tp_c2 = tl.sum(tl.where(ck == c2, tp_k, 0.0), axis=0)
-                qb_c2 = tl.sum(tl.where(ck == c2, qb2, 0.0), axis=0)
+                qr2 = tl.sum(tl.where(rem_k, qk, zero_f32), axis=0).to(tl.float32)
+                qb2 = tl.where(rem_k & (qr2 > 0.0), qk / tl.maximum(qr2, eps_f32), zero_f32).to(tl.float32)
+                tp_c2 = tl.sum(tl.where(ck == c2, tp_k, zero_f32), axis=0).to(tl.float32)
+                qb_c2 = tl.sum(tl.where(ck == c2, qb2, zero_f32), axis=0).to(tl.float32)
                 u2_r = tl_rand32(spec_step_seed(base_seed, 8), step_pos, False)
                 try2 = has2 & try1 & (~take1) & (qb_c2 > 0.0)
                 take2 = try2 & ((u2_r * qb_c2) < tp_c2)
                 if try2 & (~take2):
-                    rem_tp2 = tl.maximum(0.0, tp_k - qb2)
-                    omb2 = tl.sum(rem_tp2, axis=0) + non_s_mass
+                    rem_tp2 = tl.maximum(zero_f32, tp_k - qb2).to(tl.float32)
+                    omb2 = (tl.sum(rem_tp2, axis=0) + non_s_mass).to(tl.float32)
                     hm2 = omb2 > 1e-30
-                    omb2_safe = tl.where(hm2, omb2, 1.0)
-                    tp_k = tl.where(hm2, rem_tp2 / omb2_safe, 0.0)
-                    non_s_mass = tl.where(hm2, non_s_mass / omb2_safe, 0.0)
-                    log_M = tl.where(hm2, log_M - tl.log(omb2_safe), log_M)
+                    omb2_safe = tl.where(hm2, omb2, one_f32).to(tl.float32)
+                    tp_k = tl.where(hm2, rem_tp2 / omb2_safe, zero_f32).to(tl.float32)
+                    non_s_mass = tl.where(hm2, non_s_mass / omb2_safe, zero_f32).to(tl.float32)
+                    log_M = tl.where(hm2, log_M - tl.log(omb2_safe), log_M).to(tl.float32)
                 take3 = tl.zeros((), dtype=tl.int1)
                 if ~(take0 | take1 | take2):
                     keep_k = (ck >= 0) & (tp_k > 1e-38) & (lk_s8 > -float("inf"))
-                    res_lk = tl.where(keep_k, lse + tl.log(tl.maximum(tp_k, 1e-38)) - log_M, -float("inf"))
+                    res_lk = tl.where(keep_k, lse + tl.log(tl.maximum(tp_k, eps_f32)) - log_M, -float("inf")).to(tl.float32)
                     used_s8 = tl.full((), 1, dtype=tl.int32)
                     tl.store(res_s8_ids_ptr + req * 8 + offs8, ck)
                     tl.store(res_s8_logits_ptr + req * 8 + offs8, res_lk)
@@ -3626,13 +3644,17 @@ def _sparkspec_full_walk_kernel(
                 old_a,
                 dcs_decay * old_a + (1.0 - dcs_decay) * step_alpha,
             )
-            step_rescue = tl.where(n_moves > 0, 1.0, 0.0)
+            step_rescue = tl.where(
+                n_moves > 0,
+                tl.full((), 1.0, dtype=tl.float32),
+                tl.zeros((), dtype=tl.float32),
+            )
             new_r = tl.where(
                 yd > 0,
                 dcs_decay * old_r + (1.0 - dcs_decay) * step_rescue,
                 old_r,
-            )
-            tl.store(dcs_ema_ptr + state * 2 + 0, new_a)
+            ).to(tl.float32)
+            tl.store(dcs_ema_ptr + state * 2 + 0, new_a.to(tl.float32))
             tl.store(dcs_ema_ptr + state * 2 + 1, new_r)
 
 
