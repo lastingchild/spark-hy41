@@ -164,11 +164,11 @@ def spark_hy41_target_local_stochastic_enabled() -> bool:
 
 
 def spark_hy41_ytree_tau_split() -> float:
-    return float(os.environ.get("SPARK_HY41_YTREE_TAU_SPLIT", "0.85"))
+    return float(os.environ.get("SPARK_HY41_YTREE_TAU_SPLIT", "0.80"))
 
 
 def spark_hy41_ytree_min_alt_utility_t0() -> float:
-    return float(os.environ.get("SPARK_HY41_YTREE_MIN_ALT_UTILITY_T0", "0.075"))
+    return float(os.environ.get("SPARK_HY41_YTREE_MIN_ALT_UTILITY_T0", "0.09"))
 
 
 def spark_hy41_ytree_min_alt_utility_t1() -> float:
@@ -180,7 +180,7 @@ def spark_hy41_ytree_temp_calib_beta() -> float:
 
 
 def spark_hy41_ytree_av_boost_scale() -> float:
-    return max(0.0, float(os.environ.get("SPARK_HY41_YTREE_AV_BOOST_SCALE", "0.5")))
+    return max(0.0, float(os.environ.get("SPARK_HY41_YTREE_AV_BOOST_SCALE", "0.35")))
 
 
 def sampling_params_disallow_ytree(sampling_params: Any) -> bool:
