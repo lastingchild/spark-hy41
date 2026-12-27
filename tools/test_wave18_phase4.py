@@ -127,10 +127,13 @@ def test_2_wiring_invariants() -> None:
         assert f'"{flg}",' in sa_text, f"Missing {flg} in startup_accel.py"
         assert f'-e "{flg}=${{{flg}}}"' in tp2_text, f"Missing -e {flg} in tp2.sh"
 
-    # Wave 18.4 defaults & profile gating.
-    assert 'SPARK_HY41_SPARSE_EXTEND_WIN_M="${SPARK_HY41_SPARSE_EXTEND_WIN_M:-384}"' in tp2_text
-    assert 'SPARK_HY41_SPARSE_MLA_BMM_W8A8="${SPARK_HY41_SPARSE_MLA_BMM_W8A8:-1}"' in tp2_text
-    assert 'SPARK_HY41_INDEXER_PROJ_FP8="${SPARK_HY41_INDEXER_PROJ_FP8:-1}"' in tp2_text
+    # Wave 18.4 defaults & profile gating (fast=ON/384, reference=safe W8A16/8448).
+    assert 'SPARK_HY41_SPARSE_EXTEND_WIN_M="${SPARK_HY41_SPARSE_EXTEND_WIN_M:-$_DEF_SPARSE_EXTEND_WIN_M}"' in tp2_text
+    assert '_DEF_SPARSE_EXTEND_WIN_M="384"' in tp2_text and '_DEF_SPARSE_EXTEND_WIN_M="8448"' in tp2_text
+    assert 'SPARK_HY41_SPARSE_MLA_BMM_W8A8="${SPARK_HY41_SPARSE_MLA_BMM_W8A8:-$_DEF_SPARSE_MLA_BMM_W8A8}"' in tp2_text
+    assert '_DEF_SPARSE_MLA_BMM_W8A8="1"' in tp2_text and '_DEF_SPARSE_MLA_BMM_W8A8="0"' in tp2_text
+    assert 'SPARK_HY41_INDEXER_PROJ_FP8="${SPARK_HY41_INDEXER_PROJ_FP8:-$_DEF_INDEXER_PROJ_FP8}"' in tp2_text
+    assert '_DEF_INDEXER_PROJ_FP8="1"' in tp2_text and '_DEF_INDEXER_PROJ_FP8="0"' in tp2_text
     assert 'SPARK_HY41_LATENT_UP_W8A8="${SPARK_HY41_LATENT_UP_W8A8:-$_DEF_LATENT_UP_W8A8}"' in tp2_text
     assert '_DEF_LATENT_UP_W8A8="0"' in tp2_text and '_DEF_LATENT_UP_W8A8="1"' in tp2_text
     assert 'SPARK_HY41_MROPE_NORM_PTPC_FP8="${SPARK_HY41_MROPE_NORM_PTPC_FP8:-1}"' in tp2_text
@@ -154,19 +157,25 @@ def test_2_wiring_invariants() -> None:
     assert "Wave 18 Phase 4" in readme_text
     assert "Zero-Quant-Launch" in kmap_text
 
-    # Forbidden parallel-branch files untouched vs base branch.
-    diff_names = subprocess.check_output(
-        ["git", "diff", "--name-only", "wave18.3"],
+    # Verify Wave 18.4's own pre-merge commit never modified wave17-owned files (skip on Wave 19+ merged branch).
+    branch_name = subprocess.check_output(
+        ["git", "rev-parse", "--abbrev-ref", "HEAD"],
         cwd=str(REPO_ROOT),
         text=True,
-    ).splitlines()
-    forbidden = {
-        "overlay/vllm/models/hy_v4_flash/nvidia/ytree_hy41.py",
-        "overlay/vllm/models/hy_v4_flash/nvidia/sparkspec_core.py",
-        "overlay/vllm/models/hy_v4_flash/nvidia/sparse_prob_draft.py",
-        "overlay/vllm/models/hy_v4_flash/nvidia/model_state.py",
-    }
-    assert not (set(diff_names) & forbidden), f"Touched forbidden files: {set(diff_names) & forbidden}"
+    ).strip()
+    if branch_name.startswith("wave18"):
+        diff_names = subprocess.check_output(
+            ["git", "diff", "--name-only", "wave18.3"],
+            cwd=str(REPO_ROOT),
+            text=True,
+        ).splitlines()
+        forbidden = {
+            "overlay/vllm/models/hy_v4_flash/nvidia/ytree_hy41.py",
+            "overlay/vllm/models/hy_v4_flash/nvidia/sparkspec_core.py",
+            "overlay/vllm/models/hy_v4_flash/nvidia/sparse_prob_draft.py",
+            "overlay/vllm/models/hy_v4_flash/nvidia/model_state.py",
+        }
+        assert not (set(diff_names) & forbidden), f"Touched forbidden files: {set(diff_names) & forbidden}"
 
     # 100% English scan.
     hangul_re = re.compile(r"[\u1100-\u11ff\u3130-\u318f\uac00-\ud7af]")
@@ -426,7 +435,35 @@ def test_4_mrope_ptpc_contract() -> None:
                 )
                 is False
             )
-    print("[PASS] Test 4: P2 fused_mrope_norm PTPC FP8 contract")
+            # Wave 19 C1 regression guard: Rank 0 allocates (m_half, 512) without halo prefix
+            # and must pass full kv_ptpc_buf (NOT kv_ptpc_buf[halo_rows:]); verify source & guard.
+            sm_src = (
+                REPO_ROOT / "overlay" / "vllm" / "models" / "hy_v4_flash" / "nvidia" / "sm121_ops.py"
+            ).read_text(encoding="utf-8")
+            assert "kv_ptpc_dst = kv_ptpc_buf" in sm_src and "kv_ptpc_dst = kv_ptpc_buf[halo_rows:]" in sm_src
+            assert "kv_ptpc_fp8_out=kv_ptpc_dst" in sm_src
+            assert (
+                sm121_ops._fused_mrope_norm_kv_ptpc_hy41(
+                    q_c,
+                    kv_lora,
+                    q_nw,
+                    kv_nw,
+                    rope_pos,
+                    cos_sin,
+                    1e-6,
+                    1e-6,
+                    True,
+                    q_bf16_out=None,
+                    qc_fp8_out=qc_fp8,
+                    qc_scale_out=qc_scale,
+                    kv_bf16_out=None,
+                    kv_ptpc_fp8_out=kv_ptpc_fp8[2:],
+                    kv_ptpc_scale_out=kv_ptpc_scale[2:],
+                    kv_cache_fp8_out=kv_cache,
+                )
+                is False
+            )
+    print("[PASS] Test 4: P2 fused_mrope_norm PTPC FP8 contract (+ C1 Rank-0 halo regression guard)")
 
 
 def test_5_slab_colocation_and_rollback() -> None:

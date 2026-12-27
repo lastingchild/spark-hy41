@@ -1012,8 +1012,9 @@ def test_dockerfile_tp2_env_and_korean_free_invariants() -> None:
         assert var in env_text, f"Missing {var} in .env.local.example"
         assert var in startup_accel._AV_KEY_ENV_VARS, f"Missing {var} in startup_accel._AV_KEY_ENV_VARS"
 
-    # Verify Wave 16.1 silicon-calibrated defaults in scripts/tp2.sh
-    assert 'SPARK_HY41_SPARSE_EXTEND_WIN_M="${SPARK_HY41_SPARSE_EXTEND_WIN_M:-384}"' in tp2_text
+    # Verify Wave 16.1 / 18.4 profile-gated defaults in scripts/tp2.sh
+    assert 'SPARK_HY41_SPARSE_EXTEND_WIN_M="${SPARK_HY41_SPARSE_EXTEND_WIN_M:-$_DEF_SPARSE_EXTEND_WIN_M}"' in tp2_text
+    assert '_DEF_SPARSE_EXTEND_WIN_M="384"' in tp2_text and '_DEF_SPARSE_EXTEND_WIN_M="8448"' in tp2_text
     assert 'SPARK_HY41_MOE_L2_SUBCHUNK_TAIL="${SPARK_HY41_MOE_L2_SUBCHUNK_TAIL:-0}"' in tp2_text
     assert 'SPARK_HY41_SWA_SP_KV_WIN_M="${SPARK_HY41_SWA_SP_KV_WIN_M:-8192}"' in tp2_text
 

@@ -388,7 +388,7 @@ FuseResult sim_fuse_kernel(const std::vector<float>& local,
     am = std::fmax(am, warp_amax[w]);
     fi = fi && warp_fin[w];
   }
-  const float row_scale = (fi && am > 0.0f) ? std::fmax(am * (1.0f / 448.0f), 1e-12f) : 1.0f;
+  const float row_scale = fi ? std::fmax(am * (1.0f / 448.0f), 1e-12f) : 1.0f;
   const float inv_scale = 1.0f / row_scale;
   FuseResult r{};
   r.scale = row_scale;
@@ -409,7 +409,7 @@ FuseResult sim_fuse_reference(const std::vector<float>& local,
     if (!std::isfinite(y[k])) fin = false;
     amax = std::fmax(amax, std::fabs(y[k]));
   }
-  const float row_scale = (fin && amax > 0.0f) ? std::fmax(amax * (1.0f / 448.0f), 1e-12f) : 1.0f;
+  const float row_scale = fin ? std::fmax(amax * (1.0f / 448.0f), 1e-12f) : 1.0f;
   const float inv = 1.0f / row_scale;
   FuseResult r{};
   r.scale = row_scale;

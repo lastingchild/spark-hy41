@@ -403,6 +403,10 @@ for op_name in (
     "dfly_conf_survival_gate_f32",
     "dfly_out_proj_add_top2_ptpc_bf16",
     "dfly_out_proj_add_top8_ptpc_bf16",
+    "dfly_combine_top8_bush_step0_pack",
+    "dfly_extract_alt1_top2_pack",
+    "dfly_update_step1_phase_gate",
+    "dfly_combine_top8_prob_bush_pack",
     "set_stream_l2_persisting_hy41",
 ):
     assert hasattr(torch.ops.hy41_sm121, op_name), f"missing op {op_name}"
@@ -414,6 +418,7 @@ import vllm.models.hy_v4_flash.tilelang_glp as hy_tl_glp
 import vllm.models.hy_v4_flash.nvidia.l2_discard as hy_l2
 import vllm.models.hy_v4_flash.nvidia.sm121_ops as hy_sm121
 import vllm.models.hy_v4_flash.nvidia.prefill_moe_fp4 as hy_pf_moe
+import vllm.models.hy_v4_flash.nvidia.sparkspec_core as hy_sparkspec
 import vllm.models.hy_v4_flash.nvidia.ytree_hy41 as hy_ytree
 import vllm.models.hy_v4_flash.nvidia.copy_hy41 as hy_copy
 import vllm.models.hy_v4_flash.nvidia.sparse_prob_draft as hy_sp_draft

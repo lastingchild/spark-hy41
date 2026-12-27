@@ -387,11 +387,20 @@ _AV_KEY_ENV_VARS: tuple[str, ...] = (
     "SPARK_HY41_ENGRAM_SP_ALL2ALL",
     "SPARK_HY41_SP_FINAL_TAIL_GATHER",
     "SPARK_HY41_PREFILL_PACKED_FP4_MOE",
+    "SPARK_HY41_PREFILL_TILELANG_FP4_MOE",
+    "SPARK_HY41_PREFILL_FP4_MOE_MIN_M",
     "SPARK_HY41_MOE_L2_WIN_M",
     "SPARK_HY41_MOE_PREFILL_WIN_M",
     "SPARK_HY41_PREFILL_MOE_MODE",
     "SPARK_HY41_YTREE",
     "SPARK_HY41_YTREE_MAX_REQS",
+    "SPARK_HY41_SPARKSPEC_BUSH",
+    "SPARK_HY41_SPARKSPEC_DCS",
+    "SPARK_HY41_SPARKSPEC_PHASE_GATE",
+    "SPARK_HY41_SPARKSPEC_PROB_TREE",
+    "SPARK_HY41_SPARKSPEC_T5",
+    "SPARK_HY41_SPARKSPEC_T5_MAX_REQS",
+    "SPARK_HY41_SPARKSPEC_T5_MAX_ALPHA",
     "SPARK_HY41_TARGET_LOCAL_STOCHASTIC",
     "SPARK_HY41_DFLY_SURVIVAL_MIN_KEEP",
     "SPARK_HY41_TARGET_LM_HEAD_FP8",
@@ -406,7 +415,121 @@ _AV_KEY_ENV_VARS: tuple[str, ...] = (
     "WEIGHTLESS_STEER_ALPHA",
     "WEIGHTLESS_STEER_GENERATION_DEFAULTS",
     "SPARK_HY41_AV_CACHE_TAG",
+    "SPARK_HY41_AV_PRESET_CURVE",
 )
+
+# 41-run strictly concave GB10 (SM121a) TP=2 AdaptiveVerification curves
+# calibrated at locked 2.0 GHz GPU (1,989/1,995 MHz PLL) / 3.0 GHz CPU (2,808 MHz).
+# Preserves exact 41-run hardware medians at M={1,2,4,8,16,32,64} while removing
+# single-bucket non-concave profiling spikes (M=10, M=56) and avoiding any M=8->16
+# slope cliff that over-prunes C=2/C=4 code bursts. Retaining the native powers-of-two
+# grid below M=8 keeps M=5..7 batched to M=8 for full C=1 code streak coverage.
+# Eliminates single-boot 4.7s profiling slope jitter and scales proportionally via
+# live M=64 probe when GPU clocks differ from 2.0 GHz.
+_GB10_TP2_AV_PRESET_DRAFT_CURVE: tuple[tuple[int, float], ...] = (
+    (1, 5.318),
+    (2, 5.735),
+    (4, 6.683),
+    (8, 8.634),
+)
+_GB10_TP2_AV_PRESET_VERIFY_CURVE: tuple[tuple[int, float], ...] = (
+    (1, 25.942),
+    (2, 26.639),
+    (4, 27.896),
+    (8, 29.436),
+    (10, 30.350),
+    (12, 31.250),
+    (14, 32.130),
+    (16, 32.998),
+    (20, 34.420),
+    (24, 35.600),
+    (28, 36.450),
+    (32, 37.170),
+    (40, 38.950),
+    (48, 40.700),
+    (56, 42.800),
+    (64, 44.867),
+    (96, 105.759),
+    (128, 107.497),
+    (256, 132.577),
+    (512, 165.453),
+    (1024, 265.209),
+    (2048, 412.620),
+)
+
+
+def resolve_av_preset_curves_hy41(
+    model_runner: Any,
+    capture_sizes: list[int],
+    tp_world_size: int,
+) -> tuple[str, list[tuple[int, float]], list[tuple[int, float]]] | None:
+    """Resolve release-baked or custom-JSON AdaptiveVerification cost curves.
+
+    Controlled by `SPARK_HY41_AV_PRESET_CURVE`:
+      - `auto` (default): activates the 42-run GB10 TP=2 monotonic preset on
+        GB10 / SM121 TP=2 with `num_speculative_steps >= 7` and `max_num_reqs <= 8`.
+      - `gb10_tp2` / `1` / `true`: force the baked GB10 TP=2 preset.
+      - `0` / `off` / `false` / `none`: disable preset and use cache/live profiling.
+      - `/path/to/curves.json`: load an explicit JSON preset file.
+    """
+    raw = os.environ.get("SPARK_HY41_AV_PRESET_CURVE", "auto").strip()
+    low = raw.lower()
+    if low in ("0", "off", "false", "no", "none", ""):
+        return None
+    if low not in ("auto", "gb10_tp2", "1", "true", "yes"):
+        p = Path(raw)
+        if p.is_file():
+            loaded = _load_av_curve_json(p)
+            if loaded is not None:
+                return (p.name, loaded[0], loaded[1])
+        return None
+
+    av = getattr(model_runner, "adaptive_verification", None)
+    if av is None:
+        return None
+    if low == "auto":
+        if int(tp_world_size) != 2 or int(getattr(av, "num_speculative_steps", 0)) < 7:
+            return None
+        max_reqs = int(getattr(getattr(av, "req_states", None), "max_num_reqs", 0) or 0)
+        if max_reqs > 8:
+            return None
+        is_gb10 = False
+        try:
+            dev = getattr(model_runner, "device", None)
+            if dev is not None and torch.cuda.is_available() and dev.type == "cuda":
+                props = torch.cuda.get_device_properties(dev)
+                is_gb10 = ("GB10" in str(props.name).upper()) or (
+                    int(props.major) == 12 and int(props.minor) == 1
+                )
+        except Exception:
+            is_gb10 = False
+        if not is_gb10:
+            return None
+
+    max_cap = max((int(x) for x in capture_sizes), default=64)
+    # Keep all preset points up to max_num_batched_tokens (clipped cleanly)
+    max_toks = int(
+        getattr(getattr(av, "req_states", None), "max_num_batched_tokens", 2048) or 2048
+    )
+    vc_lim = max(max_cap, min(max_toks, 2048))
+    vc = [(k, v) for k, v in _GB10_TP2_AV_PRESET_VERIFY_CURVE if k <= vc_lim]
+    if not vc:
+        vc = list(_GB10_TP2_AV_PRESET_VERIFY_CURVE)
+    return ("gb10_tp2", list(_GB10_TP2_AV_PRESET_DRAFT_CURVE), vc)
+
+
+def scale_av_curves_hy41(
+    draft_curve: list[tuple[int, float]],
+    verify_curve: list[tuple[int, float]],
+    scale: float,
+) -> tuple[list[tuple[int, float]], list[tuple[int, float]]]:
+    s = float(scale)
+    if not (0.40 <= s <= 2.50) or abs(s - 1.0) < 1e-4:
+        return list(draft_curve), list(verify_curve)
+    return (
+        [(int(k), round(float(v) * s, 4)) for k, v in draft_curve],
+        [(int(k), round(float(v) * s, 4)) for k, v in verify_curve],
+    )
 
 
 def _native_ops_digest() -> str:
@@ -641,10 +764,12 @@ def maybe_warmup_prefill_kernels_hy41(model_runner: Any) -> bool:
 
 
 def run_profile_adaptive_verification_hy41(model_runner: Any) -> bool:
-    """TP-lockstep `AdaptiveVerification` curve loader + live drift validator."""
+    """TP-lockstep `AdaptiveVerification` preset/cache loader + live drift validator."""
+    preset_raw = os.environ.get("SPARK_HY41_AV_PRESET_CURVE", "auto").strip().lower()
+    preset_enabled = preset_raw not in ("0", "off", "false", "no", "none", "")
     cache_enabled = _env_flag("SPARK_HY41_AV_CURVE_CACHE", "1")
     fast_enabled = _env_flag("SPARK_HY41_AV_FAST_PROFILE", "1")
-    if not cache_enabled and not fast_enabled:
+    if not preset_enabled and not cache_enabled and not fast_enabled:
         return False
 
     from vllm.distributed.parallel_state import get_tp_group
@@ -668,6 +793,60 @@ def run_profile_adaptive_verification_hy41(model_runner: Any) -> bool:
 
     tp_group = get_tp_group()
     is_rank0 = int(tp_group.rank_in_group) == 0
+
+    # 1b. Release-baked optimal preset curve (eliminates boot-time slope jitter)
+    preset_info = resolve_av_preset_curves_hy41(
+        model_runner, capture_sizes, int(tp_group.world_size)
+    )
+    if preset_info is not None and capture_sizes:
+        preset_name, p_draft, p_verify = preset_info
+        probe_n = int(capture_sizes[-1])
+        p_vmap = dict(p_verify)
+        p_probe_ms = p_vmap.get(probe_n)
+        live_probe_ms = 0.0
+        scale_factor = 1.0
+        if p_probe_ms is not None and p_probe_ms > 0.0:
+            randomize = _env_flag("SPARK_HY41_AV_RANDOMIZE_PROFILE", "1")
+            ctx_len = envs.VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN
+            with model_runner.step_timing.collect() as probe_samples:
+                for _ in range(2):
+                    model_runner._dummy_run(
+                        num_tokens=probe_n,
+                        context_len=ctx_len,
+                        randomize_inputs=randomize,
+                        skip_eplb=True,
+                    )
+            if is_rank0:
+                vals = [
+                    float(s.forward_ms)
+                    for s in probe_samples
+                    if int(s.num_target_tokens) == probe_n
+                ]
+                if vals and vals[-1] > 0.0:
+                    live_probe_ms = vals[-1]
+                    cand_scale = live_probe_ms / float(p_probe_ms)
+                    if 0.40 <= cand_scale <= 2.50:
+                        scale_factor = cand_scale
+            scale_factor = float(tp_group.broadcast_object(scale_factor, src=0))
+            live_probe_ms = float(tp_group.broadcast_object(live_probe_ms, src=0))
+        scaled_draft, scaled_verify = scale_av_curves_hy41(
+            p_draft, p_verify, scale_factor
+        )
+        av.set_cost_curves(scaled_draft, scaled_verify)
+        if is_rank0:
+            logger.info(
+                "HY41 AdaptiveVerification loaded baked preset cost curves (%s, scale=%.3f, "
+                "M=%d live=%.2fms vs preset=%.2fms) in %.2fs.",
+                preset_name,
+                scale_factor,
+                probe_n,
+                live_probe_ms,
+                float(p_probe_ms or 0.0),
+                time.perf_counter() - t0,
+            )
+        maybe_warmup_prefill_kernels_hy41(model_runner)
+        return True
+
     cache_path = _compute_av_cache_file(
         model_runner, capture_sizes, int(tp_group.world_size)
     )

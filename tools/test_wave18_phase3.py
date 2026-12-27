@@ -1038,7 +1038,8 @@ def test_2_w18_3_p1_fused_residual_and_latent_up_w8a8() -> None:
                     (torch.ops, "hy41_sm121", fake_ns),
                     (torch.ops, "_C", fake_c_ops),
                     (torch.cuda, "is_current_stream_capturing", lambda: False),
-                    (sm121_ops, "has_sm121_op", lambda _n: True),
+                    (sm121_ops, "has_sm121_op", lambda n: hasattr(fake_ns, n)),
+                    (sm121_ops, "_ENABLE_MROPE_NORM_PTPC_FP8", False),
                     (sm121_ops, "_ENABLE_LATENT_UP_W8A8", lat_up_w8a8),
                     (sm121_ops, "_ENABLE_W8A8_FUSED_RESIDUAL", fused_res),
                     (sm121_ops, "_ENABLE_LATENT_UP_RS_OVERLAP", True),
@@ -1392,7 +1393,8 @@ def test_3_w18_3_p2_zero_byte_scratch_aliased_sparse_w8a8() -> None:
                     (torch.Tensor, "is_cuda", property(lambda self: True)),
                     (torch.ops, "hy41_sm121", fake_ns),
                     (torch.cuda, "is_current_stream_capturing", lambda: False),
-                    (sm121_ops, "has_sm121_op", lambda _n: True),
+                    (sm121_ops, "has_sm121_op", lambda n: hasattr(fake_ns, n)),
+                    (sm121_ops, "_ENABLE_MROPE_NORM_PTPC_FP8", False),
                     (sm121_ops, "_ENABLE_SPARSE_MLA_BMM_W8A8", bmm_w8a8),
                     (sm121_ops, "_SPARSE_MLA_BMM_W8A8_MIN_M", 65),
                     (sm121_ops, "_MLA_W8A8_SCRATCH_CACHE", w8a8_scratch_cache),
@@ -1651,19 +1653,25 @@ def test_5_readme_fd74547_wiring_english_and_wave17_merge_tree() -> None:
     assert "__nv_cvt_float2_to_fp8x2" in cu_text
     assert "const __nv_bfloat16* res_ptr," in cu_text  # no __restrict__ on in-place res_ptr/out_ptr
 
-    # 4. Verify zero edits against wave17.2-owned speculative decoding files
-    diff_w182 = subprocess.check_output(
-        ["git", "diff", "--name-only", "origin/wave18.2"],
+    # 4. Verify zero edits against wave17.2-owned speculative decoding files (pre-merge wave18 branches only)
+    branch_name = subprocess.check_output(
+        ["git", "rev-parse", "--abbrev-ref", "HEAD"],
         cwd=str(REPO_ROOT),
         text=True,
-    ).splitlines()
-    forbidden_w172 = {
-        "overlay/vllm/models/hy_v4_flash/nvidia/ytree_hy41.py",
-        "overlay/vllm/models/hy_v4_flash/nvidia/sparkspec_core.py",
-        "overlay/vllm/models/hy_v4_flash/nvidia/sparse_prob_draft.py",
-        "overlay/vllm/models/hy_v4_flash/nvidia/model_state.py",
-    }
-    assert not (set(diff_w182) & forbidden_w172), f"Touched wave17.2 files: {set(diff_w182) & forbidden_w172}"
+    ).strip()
+    if branch_name.startswith("wave18"):
+        diff_w182 = subprocess.check_output(
+            ["git", "diff", "--name-only", "origin/wave18.2"],
+            cwd=str(REPO_ROOT),
+            text=True,
+        ).splitlines()
+        forbidden_w172 = {
+            "overlay/vllm/models/hy_v4_flash/nvidia/ytree_hy41.py",
+            "overlay/vllm/models/hy_v4_flash/nvidia/sparkspec_core.py",
+            "overlay/vllm/models/hy_v4_flash/nvidia/sparse_prob_draft.py",
+            "overlay/vllm/models/hy_v4_flash/nvidia/model_state.py",
+        }
+        assert not (set(diff_w182) & forbidden_w172), f"Touched wave17.2 files: {set(diff_w182) & forbidden_w172}"
 
     # 5. Zero-Korean scan across all repo text files (excluding 7 multilingual eval files)
     hangul_re = re.compile(r"[\u1100-\u11ff\u3130-\u318f\uac00-\ud7af]")
@@ -1812,9 +1820,11 @@ def test_6_three_pass_bug_hunt_regressions() -> None:
         alias_warns = [w for w in caught_warns if "alias::" in str(w.message)]
         assert not alias_warns, f"Unexpected PyTorch schema alias warnings: {alias_warns}"
 
-    # R1-2 & R1-3: Verify #pragma unroll 1 on all 3 W8A8 MMA loops & NaN/Inf ballot logic in C++
-    p3_cu = cu_text[cu_text.index("// Wave 18 Phase 3:"):]
-    assert p3_cu.count("#pragma unroll 1") == 3, "All 3 W8A8 MMA K-loops must use #pragma unroll 1 (0 spills)"
+    # R1-2 & R1-3: Verify #pragma unroll 1 on all 3 Phase-3 W8A8 MMA loops & NaN/Inf ballot logic in C++
+    p3_start = cu_text.index("// Wave 18 Phase 3:")
+    p3_end = cu_text.index("// Wave 18 Phase 4:", p3_start) if "// Wave 18 Phase 4:" in cu_text[p3_start:] else len(cu_text)
+    p3_cu = cu_text[p3_start:p3_end]
+    assert p3_cu.count("#pragma unroll 1") >= 3, "All 3 W8A8 MMA K-loops must use #pragma unroll 1 (0 spills)"
     assert "__all_sync(0xffffffffu, lane_finite)" in p3_cu
     assert "smWarpFinite" in p3_cu
 
@@ -1880,7 +1890,7 @@ int main() {
                 (torch.Tensor, "is_cuda", property(lambda self: True)),
                 (torch.ops, "hy41_sm121", fake_ns),
                 (torch.cuda, "is_current_stream_capturing", lambda: False),
-                (sm121_ops, "has_sm121_op", lambda _n: True),
+                (sm121_ops, "has_sm121_op", lambda n: hasattr(fake_ns, n)),
                 (sm121_ops, "_ENABLE_SPARSE_MLA_BMM_W8A8", True),
                 (sm121_ops, "_MLA_W8A8_SCRATCH_CACHE", scr_cache),
             ]

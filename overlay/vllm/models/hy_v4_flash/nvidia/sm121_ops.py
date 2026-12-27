@@ -2032,7 +2032,12 @@ def try_mla_uk_cat_w8a8_bf16(
         or not _ENABLE_SPARSE_MLA_BMM_W8A8
         or w_uk_fp8 is None
         or w_uk_scale is None
+        or torch.cuda.is_current_stream_capturing()
     ):
+        return None
+    has_smem = _has_live_sm121_op("mla_uk_w8a8_smem_bm32_bn256_hy41")
+    has_legacy = _has_live_sm121_op("mla_uk_cat_w8a8_bf16_hy41")
+    if not (has_smem or has_legacy):
         return None
     if (
         not mqa_q.is_cuda
@@ -2077,15 +2082,12 @@ def try_mla_uk_cat_w8a8_bf16(
         out = mqa_q.new_empty((rows, heads, 576))
     if ((int(mqa_q.data_ptr()) | int(w_uk_fp8.data_ptr()) | int(out.data_ptr())) & 15) != 0:
         return None
-    if _has_live_sm121_op("mla_uk_w8a8_smem_bm32_bn256_hy41"):
+    if has_smem:
         torch.ops.hy41_sm121.mla_uk_w8a8_smem_bm32_bn256_hy41(
             mqa_q, w_uk_fp8, w_uk_scale, out
         )
         return out
-    if (
-        not _has_live_sm121_op("mla_uk_cat_w8a8_bf16_hy41")
-        or (scratch_u8 is None and torch.cuda.is_current_stream_capturing())
-    ):
+    if not has_legacy:
         return None
     step_m = rows if scratch_u8 is not None else min(rows, _MLA_W8A8_MAX_SCRATCH_ROWS)
     raw_scr = _resolve_mla_w8a8_scratch_u8(dev, step_m, heads, 192, scratch_u8)
@@ -2114,7 +2116,12 @@ def try_mla_uv_w8a8_bf16(
         or not _ENABLE_SPARSE_MLA_BMM_W8A8
         or w_uv_fp8 is None
         or w_uv_scale is None
+        or torch.cuda.is_current_stream_capturing()
     ):
+        return False
+    has_smem = _has_live_sm121_op("mla_uv_w8a8_smem_bm32_bn256_hy41")
+    has_legacy = _has_live_sm121_op("mla_uv_w8a8_bf16_hy41")
+    if not (has_smem or has_legacy):
         return False
     if (
         not x.is_cuda
@@ -2171,15 +2178,12 @@ def try_mla_uv_w8a8_bf16(
         return False
     if ((int(x.data_ptr()) | int(w_uv_fp8.data_ptr()) | int(out_3d.data_ptr())) & 15) != 0:
         return False
-    if _has_live_sm121_op("mla_uv_w8a8_smem_bm32_bn256_hy41"):
+    if has_smem:
         torch.ops.hy41_sm121.mla_uv_w8a8_smem_bm32_bn256_hy41(
             x, w_uv_fp8, w_uv_scale, out_3d
         )
         return True
-    if (
-        not _has_live_sm121_op("mla_uv_w8a8_bf16_hy41")
-        or (scratch_u8 is None and torch.cuda.is_current_stream_capturing())
-    ):
+    if not has_legacy:
         return False
     step_m = rows if scratch_u8 is not None else min(rows, _MLA_W8A8_MAX_SCRATCH_ROWS)
     raw_scr = _resolve_mla_w8a8_scratch_u8(dev, step_m, heads, 512, scratch_u8)
@@ -2799,6 +2803,8 @@ def maybe_quantize_indexer_onload_fp8(
                     out_dtype=method.out_dtype,
                     module_name=method.__class__.__name__,
                 )
+                if getattr(method.fp8_linear, "backend", None) != "humming":
+                    continue
                 sentinel_attr = object()
                 prev_attrs = {
                     aname: getattr(mod, aname, sentinel_attr)
@@ -4846,13 +4852,13 @@ def sp_reducescatter_plain_finish_fp8_bf16(
     if (
         not _ENABLE_LATENT_UP_W8A8
         or not _ENABLE_W8A8_FUSED_RESIDUAL
-        or not _has_live_sm121_op("roce_add_sys_fp8_quant_bf16_hy41")
-        or not _has_live_sm121_op("roce_split_rs_finish_fp8_quant_hy41")
         or len(rs_state) == 0
     ):
         return None
     mode = rs_state[0]
     if mode == "direct_mesh":
+        if not _has_live_sm121_op("roce_add_sys_fp8_quant_bf16_hy41"):
+            return None
         if len(rs_state) == 5:
             _, wait_fn, peer_rx, own_slice, rank = rs_state
         else:
@@ -4860,12 +4866,15 @@ def sp_reducescatter_plain_finish_fp8_bf16(
         if (
             not isinstance(own_slice, torch.Tensor)
             or not isinstance(peer_rx, torch.Tensor)
+            or not own_slice.is_cuda
+            or not peer_rx.is_cuda
+            or peer_rx.device != own_slice.device
             or own_slice.ndim != 2
             or int(own_slice.shape[1]) != 1536
             or int(own_slice.shape[0]) <= 0
+            or tuple(peer_rx.shape) != (int(own_slice.shape[0]), 1536)
             or not own_slice.is_contiguous()
             or not peer_rx.is_contiguous()
-            or int(peer_rx.numel()) < int(own_slice.numel())
             or own_slice.dtype != torch.bfloat16
             or peer_rx.dtype != torch.bfloat16
             or (int(own_slice.data_ptr()) & 15) != 0
@@ -4886,6 +4895,8 @@ def sp_reducescatter_plain_finish_fp8_bf16(
         return lat_q, lat_s.view(half_rows, 1)
 
     if mode == "oneshot":
+        if not _has_live_sm121_op("roce_split_rs_finish_fp8_quant_hy41"):
+            return None
         orig_own: torch.Tensor | None = None
         if len(rs_state) == 10:
             (
@@ -4904,28 +4915,45 @@ def sp_reducescatter_plain_finish_fp8_bf16(
             _, rt, launch, x_even, out, lanes, neighbor_lanes, single_lane_max, ring4 = rs_state
         if (
             not isinstance(x_even, torch.Tensor)
+            or not x_even.is_cuda
             or x_even.ndim != 2
             or (int(x_even.shape[0]) & 1) != 0
             or int(x_even.shape[0]) <= 0
             or int(x_even.shape[1]) != 1536
             or not x_even.is_contiguous()
-            or x_even.scalar_type() != torch.bfloat16
+            or x_even.dtype != torch.bfloat16
             or (int(x_even.data_ptr()) & 15) != 0
+            or int(rt.world_size) != 2
+            or int(rt.rank) not in (0, 1)
+            or int(rt._layout.slots) < 2
+            or int(lanes) < 1
+            or int(rt.world_size) * int(lanes) > 32
         ):
             return None
         half_rows = int(x_even.shape[0]) // 2
         half_bytes = half_rows * 1536 * 2
-        if (half_bytes & 15) != 0 or half_bytes > int(launch.slot_bytes):
+        gx = int(launch.grid_x)
+        if (
+            (half_bytes & 15) != 0
+            or half_bytes > int(launch.slot_bytes)
+            or half_bytes >= (1 << 30)
+            or int(launch.slot_bytes) > 0x7FFFFFFF
+            or gx < 1
+            or gx > 65536
+            or (gx & (gx - 1)) != 0
+        ):
             return None
         dev = x_even.device
+        # Allocate output buffers BEFORE entering lock-releasing try/finally so OOM
+        # leaves rs_state intact for caller's discard=True RDMA epoch drain.
+        lat_q = torch.empty(
+            (half_rows, 1536), dtype=torch.float8_e4m3fn, device=dev
+        )
+        lat_s = torch.empty((half_rows,), dtype=torch.float32, device=dev)
         try:
             if orig_own is not None:
                 r = int(rt.rank)
                 x_even[r * half_rows : (r + 1) * half_rows].copy_(orig_own)
-            lat_q = torch.empty(
-                (half_rows, 1536), dtype=torch.float8_e4m3fn, device=dev
-            )
-            lat_s = torch.empty((half_rows,), dtype=torch.float32, device=dev)
             torch.ops.hy41_sm121.roce_split_rs_finish_fp8_quant_hy41(
                 x_even,
                 lat_q,
@@ -4939,7 +4967,7 @@ def sp_reducescatter_plain_finish_fp8_bf16(
                 int(launch.tail_index),
                 int(launch.rung_index),
                 int(launch.arrival_index),
-                int(launch.grid_x),
+                gx,
                 int(rt.world_size),
                 int(rt.rank),
                 int(rt._layout.slots),
@@ -5455,14 +5483,18 @@ def arm_sp_final_gather_plan(
         uses_arr = getattr(prompt_logprob_worker, "uses_prompt_logprobs", None)
         if isinstance(uses_arr, np.ndarray):
             if idx_map_np is not None and len(idx_map_np) >= num_reqs:
-                if bool(np.any(uses_arr[idx_map_np[:num_reqs]])):
+                valid_slots = idx_map_np[:num_reqs]
+                valid_slots = valid_slots[valid_slots >= 0]
+                if valid_slots.size > 0 and bool(np.any(uses_arr[valid_slots])):
                     return
             elif bool(np.any(uses_arr)):
                 return
         num_lp_arr = getattr(prompt_logprob_worker, "num_prompt_logprobs", None)
         if isinstance(num_lp_arr, np.ndarray):
             if idx_map_np is not None and len(idx_map_np) >= num_reqs:
-                if bool(np.any(num_lp_arr[idx_map_np[:num_reqs]] > 0)):
+                valid_slots = idx_map_np[:num_reqs]
+                valid_slots = valid_slots[valid_slots >= 0]
+                if valid_slots.size > 0 and bool(np.any(num_lp_arr[valid_slots] > 0)):
                     return
             elif bool(np.any(num_lp_arr > 0)):
                 return
@@ -6011,7 +6043,11 @@ def _fused_mrope_norm_kv_ptpc_hy41(
         or q_c.ndim != 2
         or int(q_c.shape[1]) not in (1024, 1536)
         or q_c.stride(1) != 1
-        or q_c.stride(0) < 0
+        or int(q_c.stride(0)) < int(q_c.shape[1])
+        or (int(q_c.stride(0)) & 7) != 0
+        or (int(q_c.data_ptr()) & 15) != 0
+        or not kv_lora.is_cuda
+        or kv_lora.device != q_c.device
         or kv_lora.ndim != 2
         or int(kv_lora.shape[0]) != int(q_c.shape[0])
         or int(kv_lora.shape[1]) != 576
@@ -6021,7 +6057,9 @@ def _fused_mrope_norm_kv_ptpc_hy41(
         or (int(kv_lora.stride(0)) & 7) != 0
         or (int(kv_lora.data_ptr()) & 15) != 0
         or not q_norm_w.is_cuda
+        or q_norm_w.device != q_c.device
         or not kv_norm_w.is_cuda
+        or kv_norm_w.device != q_c.device
         or q_norm_w.dtype != torch.bfloat16
         or kv_norm_w.dtype != torch.bfloat16
         or not q_norm_w.is_contiguous()
@@ -6031,24 +6069,31 @@ def _fused_mrope_norm_kv_ptpc_hy41(
     ):
         return False
     rows = int(q_c.shape[0])
+    dev = q_c.device
     if rows <= 0:
         return False
     if (
         not rope_pos.is_cuda
+        or rope_pos.device != dev
         or rope_pos.ndim != 1
         or not rope_pos.is_contiguous()
         or int(rope_pos.shape[0]) < rows
         or rope_pos.dtype not in (torch.int64, torch.int32)
         or not cos_sin.is_cuda
+        or cos_sin.device != dev
         or cos_sin.ndim != 2
         or int(cos_sin.shape[0]) <= 0
         or int(cos_sin.shape[1]) != 64
         or cos_sin.stride(1) != 1
         or cos_sin.dtype not in (torch.bfloat16, torch.float32)
+        or not qc_fp8_out.is_cuda
+        or qc_fp8_out.device != dev
         or not qc_fp8_out.is_contiguous()
         or qc_fp8_out.dtype != torch.float8_e4m3fn
         or tuple(qc_fp8_out.shape) != (rows, int(q_c.shape[1]))
         or (int(qc_fp8_out.data_ptr()) & 15) != 0
+        or not qc_scale_out.is_cuda
+        or qc_scale_out.device != dev
         or not qc_scale_out.is_contiguous()
         or qc_scale_out.dtype != torch.float32
         or int(qc_scale_out.numel()) != rows
@@ -6056,27 +6101,38 @@ def _fused_mrope_norm_kv_ptpc_hy41(
     ):
         return False
     if q_bf16_out is not None and (
-        not q_bf16_out.is_contiguous()
+        not q_bf16_out.is_cuda
+        or q_bf16_out.device != dev
+        or not q_bf16_out.is_contiguous()
         or q_bf16_out.dtype != torch.bfloat16
         or tuple(q_bf16_out.shape) != (rows, int(q_c.shape[1]))
+        or (int(q_bf16_out.data_ptr()) & 15) != 0
     ):
         return False
     if kv_bf16_out is not None and (
-        not kv_bf16_out.is_contiguous()
+        not kv_bf16_out.is_cuda
+        or kv_bf16_out.device != dev
+        or not kv_bf16_out.is_contiguous()
         or kv_bf16_out.dtype != torch.bfloat16
         or tuple(kv_bf16_out.shape) != (rows, 512)
+        or (int(kv_bf16_out.data_ptr()) & 15) != 0
     ):
         return False
     if (kv_ptpc_fp8_out is None) != (kv_ptpc_scale_out is None):
         return False
     if kv_ptpc_fp8_out is not None and (
-        kv_ptpc_fp8_out.ndim != 2
+        not kv_ptpc_fp8_out.is_cuda
+        or kv_ptpc_fp8_out.device != dev
+        or kv_ptpc_fp8_out.ndim != 2
         or int(kv_ptpc_fp8_out.shape[0]) != rows
         or int(kv_ptpc_fp8_out.shape[1]) != 512
         or kv_ptpc_fp8_out.stride(1) != 1
+        or int(kv_ptpc_fp8_out.stride(0)) < 512
         or (int(kv_ptpc_fp8_out.stride(0)) & 15) != 0
         or (int(kv_ptpc_fp8_out.data_ptr()) & 15) != 0
         or kv_ptpc_fp8_out.dtype not in (torch.float8_e4m3fn, torch.uint8)
+        or not kv_ptpc_scale_out.is_cuda
+        or kv_ptpc_scale_out.device != dev
         or not kv_ptpc_scale_out.is_contiguous()
         or kv_ptpc_scale_out.dtype != torch.float32
         or int(kv_ptpc_scale_out.numel()) != rows
@@ -6085,7 +6141,9 @@ def _fused_mrope_norm_kv_ptpc_hy41(
         return False
     pack_elem = int(kv_cache_fp8_out.element_size())
     if (
-        kv_cache_fp8_out.ndim != 2
+        not kv_cache_fp8_out.is_cuda
+        or kv_cache_fp8_out.device != dev
+        or kv_cache_fp8_out.ndim != 2
         or int(kv_cache_fp8_out.shape[0]) != rows
         or kv_cache_fp8_out.stride(1) != 1
         or (
@@ -6232,6 +6290,8 @@ def run_swa_sp_full_heads_bf16(
                 kv_ptpc_scale_buf = torch.empty(
                     (m_half,), dtype=torch.float32, device=x_2d.device
                 )
+                kv_ptpc_dst = kv_ptpc_buf
+                kv_ptpc_scale_dst = kv_ptpc_scale_buf
             else:
                 kv_ptpc_buf = torch.empty(
                     (halo_rows + m_half, 512), dtype=torch.uint8, device=x_2d.device
@@ -6239,6 +6299,8 @@ def run_swa_sp_full_heads_bf16(
                 kv_ptpc_scale_buf = torch.empty(
                     (halo_rows + m_half,), dtype=torch.float32, device=x_2d.device
                 )
+                kv_ptpc_dst = kv_ptpc_buf[halo_rows:]
+                kv_ptpc_scale_dst = kv_ptpc_scale_buf[halo_rows:]
             ok_ptpc = _fused_mrope_norm_kv_ptpc_hy41(
                 q_c,
                 kv_lora,
@@ -6253,8 +6315,8 @@ def run_swa_sp_full_heads_bf16(
                 qc_fp8_out=qc_fp8,
                 qc_scale_out=qc_scale,
                 kv_bf16_out=None,
-                kv_ptpc_fp8_out=kv_ptpc_buf[halo_rows:],
-                kv_ptpc_scale_out=kv_ptpc_scale_buf[halo_rows:],
+                kv_ptpc_fp8_out=kv_ptpc_dst,
+                kv_ptpc_scale_out=kv_ptpc_scale_dst,
                 kv_cache_fp8_out=my_fp8_pack,
             )
             if not ok_ptpc:
@@ -6263,6 +6325,7 @@ def run_swa_sp_full_heads_bf16(
                 )
             if halo_rows > 0:
                 if rank == 0:
+                    tx_u4[m_half * 41 :].zero_()
                     tx_bytes = tx_u4.view(torch.uint8).reshape(-1)
                     halo_byte_off = m_half * 41 * 16
                     fp8_nbytes = halo_rows * 512
@@ -6324,6 +6387,7 @@ def run_swa_sp_full_heads_bf16(
                     attn_layer._hy41_sp_qb_w_col,
                     attn_layer._hy41_sp_qb_ws_row,
                 )
+                del qc_fp8, qc_scale
             else:
                 q_flat = try_linear_prefill_w8a8_bf16(
                     q_c_normed,
@@ -6535,23 +6599,24 @@ def run_swa_sp_full_heads_bf16(
                 else kc_q.view(torch.float8_e4m3fn)
             )
             xs_ = kc_s_1d.view(rows_, 1)
-            if (rows_ & 15) == 0:
-                _cutlass_kv_rows(xq_, xs_, dst)
-                return
-            pad_rows_ = (rows_ + 15) & ~15
-            xq_pad_ = torch.zeros(
-                (pad_rows_, 512), dtype=torch.float8_e4m3fn, device=xq_.device
-            )
-            xs_pad_ = torch.ones(
-                (pad_rows_, 1), dtype=torch.float32, device=xq_.device
-            )
-            xq_pad_[:rows_].copy_(xq_)
-            xs_pad_[:rows_].copy_(xs_)
-            tmp_ = torch.empty(
-                (pad_rows_, 28672), dtype=torch.bfloat16, device=dst.device
-            )
-            _cutlass_kv_rows(xq_pad_, xs_pad_, tmp_)
-            dst.copy_(tmp_[:rows_])
+            body_ = rows_ & ~15
+            if body_ > 0:
+                _cutlass_kv_rows(xq_[:body_], xs_[:body_], dst[:body_])
+            tail_ = rows_ - body_
+            if tail_ > 0:
+                xq_pad_ = torch.zeros(
+                    (16, 512), dtype=torch.float8_e4m3fn, device=xq_.device
+                )
+                xs_pad_ = torch.ones(
+                    (16, 1), dtype=torch.float32, device=xq_.device
+                )
+                xq_pad_[:tail_].copy_(xq_[body_:])
+                xs_pad_[:tail_].copy_(xs_[body_:])
+                tmp_ = torch.empty(
+                    (16, 28672), dtype=torch.bfloat16, device=dst.device
+                )
+                _cutlass_kv_rows(xq_pad_, xs_pad_, tmp_)
+                dst[body_:].copy_(tmp_[:tail_])
 
         num_reqs = int(meta.num_reqs)
         qsl = meta.query_start_loc[: num_reqs + 1]
@@ -7378,6 +7443,7 @@ def run_sparse_sp_full_heads_bf16(
         idxq_ws_row = getattr(attn_layer, "_hy41_sp_qb_idxq_ws_row", None)
         use_ptpc_mrope = (
             _ENABLE_MROPE_NORM_PTPC_FP8
+            and _ENABLE_INDEXER_PROJ_FP8
             and _has_live_sm121_op("fused_mrope_norm_kv_fp8_ds_mla_ptpc_hy41")
             and isinstance(idxq_w_col, torch.Tensor)
             and isinstance(idxq_ws_row, torch.Tensor)
@@ -7518,6 +7584,7 @@ def run_sparse_sp_full_heads_bf16(
         qb_ws_row = attn_layer._hy41_sp_qb_ws_row
         qb_idxq_w_col = getattr(attn_layer, "_hy41_sp_qb_idxq_w_col", None)
         qb_idxq_ws_row = getattr(attn_layer, "_hy41_sp_qb_idxq_ws_row", None)
+        qbi_out: torch.Tensor | None = None
         if (
             not use_short_sparse_mha
             and qc_fp8 is not None
@@ -7528,6 +7595,7 @@ def run_sparse_sp_full_heads_bf16(
             qbi_out = _run_rowwise_w8a8_gemm_bf16(
                 qc_fp8, qc_scale, qb_idxq_w_col, qb_idxq_ws_row
             )
+            del qc_fp8, qc_scale
             n_qb_cols = int(qb_w_col.shape[1])
             n_idx_h_all = int(indexer.num_heads)
             assert int(qbi_out.shape[1]) == n_qb_cols + n_idx_h_all * 128
@@ -7535,6 +7603,9 @@ def run_sparse_sp_full_heads_bf16(
             q_idx_half_precomputed = qbi_out[:, n_qb_cols:].view(
                 m_half, n_idx_h_all, 128
             )
+        elif qc_fp8 is not None and qc_scale is not None:
+            q_flat = _run_rowwise_w8a8_gemm_bf16(qc_fp8, qc_scale, qb_w_col, qb_ws_row)
+            del qc_fp8, qc_scale
         else:
             q_flat = try_linear_prefill_w8a8_bf16(q_c_normed, qb_w_col, qb_ws_row)
         assert q_flat is not None
@@ -8501,7 +8572,7 @@ def run_sparse_sp_full_heads_bf16(
 
     if not oq_quantized_done and my_valid_rows < m_half:
         attn_out_32h[my_valid_rows:].zero_()
-    del q_32h
+    del q_32h, q_flat, qbi_out
 
     # 6. Local M/2 single-pass K=8192 register-resident fused_sigmoid_gate_mul_fp8_quant + sub=1024 o_proj
     o_proj = attn_layer.o_proj
@@ -8962,14 +9033,15 @@ def run_moe_sp_local_latent_bf16(
 
         latent_pq: tuple[torch.Tensor, torch.Tensor] | None = None
         if rs_state is not None:
-            _rs, rs_state = rs_state, None
             if can_latent_up_w8a8 and not use_subchunk_tail:
                 latent_pq = sp_reducescatter_plain_finish_fp8_bf16(
-                    _rs, eff_routed_scale=eff_routed_scale
+                    rs_state, eff_routed_scale=eff_routed_scale
                 )
             if latent_pq is not None:
+                rs_state = None
                 routed_lat_half = None
             else:
+                _rs, rs_state = rs_state, None
                 routed_lat_half = sp_reducescatter_plain_finish_bf16(_rs)
         else:
             routed_lat_half = sp_reducescatter_rmsnorm_bf16(routed_lat_even, None)
@@ -9789,10 +9861,13 @@ def compact_hy41_prefill_weights(model: torch.nn.Module) -> None:
                     tk_row is not None
                     and id(tk_m) not in paired_mods
                     and not getattr(tk_m, "_hy41_slab_packed", False)
+                    and tk_row.dtype == w1.dtype
+                    and tk_row.device == w1.device
                     and int(sp_gate_full.shape[0]) == 8192
                     and tuple(tk_row.shape) == (128, int(w1.shape[1]))
                     and ((128 * int(w1.shape[1])) & 255) == 0
                     and int(tk_row.data_ptr()) != int(w1.data_ptr())
+                    and int(tk_row.data_ptr()) != int(sp_gate_full.data_ptr())
                 ):
                     paired_mods.add(id(qkv_m))
                     paired_mods.add(id(gate_m))
@@ -9871,10 +9946,17 @@ def compact_hy41_prefill_weights(model: torch.nn.Module) -> None:
                 qp_row is not None
                 and id(qp_m) not in paired_mods
                 and not getattr(qp_m, "_hy41_slab_packed", False)
+                and qp_row.dtype == sp_qb_full.dtype
+                and qp_row.device == sp_qb_full.device
+                and isinstance(getattr(owner, "_hy41_sp_qb_ws_row", None), torch.Tensor)
                 and int(sp_qb_full.shape[0]) == 8192
                 and qp_row.ndim == 2
                 and int(qp_row.shape[1]) == int(sp_qb_full.shape[1])
                 and int(qp_row.shape[0]) in (2048, 3072)
+                and (
+                    getattr(idx_obj_qb, "num_heads", None) is None
+                    or int(qp_row.shape[0]) == int(idx_obj_qb.num_heads) * 128
+                )
                 and ((int(qp_row.shape[0]) * int(qp_row.shape[1])) & 255) == 0
                 and int(qp_row.data_ptr()) != int(sp_qb_full.data_ptr())
             ):
@@ -10630,6 +10712,8 @@ def compact_hy41_prefill_weights(model: torch.nn.Module) -> None:
         _flush_batch(batch, batch_bytes)
 
     entries.clear()
+    sp_full_entries.clear()
+    pair_entries.clear()
     gc.collect()
     torch.cuda.empty_cache()
     setattr(model, "_hy41_prefill_w_slabs", slabs)
@@ -10825,13 +10909,23 @@ def try_dfly_out_proj_add_top2_ptpc_bf16(
         or not local_base_step.is_cuda
         or local_base_step.dtype != torch.bfloat16
         or local_base_step.ndim != 2
-        or local_base_step.shape[0] != low.shape[0]
+        or (local_base_step.shape[0] != b_rows and 2 * local_base_step.shape[0] != b_rows)
         or local_base_step.shape[1] < valid_vocab
         or local_base_step.stride(1) != 1
         or not pack_out.is_cuda
         or not pack_out.is_contiguous()
+        or pack_out.dtype != torch.float32
         or pack_out.shape != (b_rows, 4)
         or (pack_out.data_ptr() & 15) != 0
+        or (
+            alive_flag is not None
+            and (
+                not alive_flag.is_cuda
+                or not alive_flag.is_contiguous()
+                or alive_flag.dtype != torch.int32
+                or alive_flag.numel() < 1
+            )
+        )
         or not cta_scratch.is_cuda
         or not cta_scratch.is_contiguous()
         or cta_scratch.dtype != torch.float32
@@ -10905,7 +10999,7 @@ def try_dfly_out_proj_add_top8_ptpc_bf16(
     w_row = getattr(out_proj, "_hy41_w_row", None)
     ws_row = getattr(out_proj, "_hy41_ws_row", None)
     b_rows = int(low.shape[0]) if low.ndim >= 1 else 0
-    req_cnt = 1 if b_rows == 1 else ((b_rows + 7) // 8)
+    req_cnt = 1 if b_rows == 1 else ((b_rows + 15) // 16)
     if (
         not isinstance(w_row, torch.Tensor)
         or not isinstance(ws_row, torch.Tensor)
@@ -10932,8 +11026,18 @@ def try_dfly_out_proj_add_top8_ptpc_bf16(
         or local_base_step.stride(1) != 1
         or not pack_out.is_cuda
         or not pack_out.is_contiguous()
+        or pack_out.dtype != torch.float32
         or pack_out.shape != (b_rows, 16)
         or (pack_out.data_ptr() & 15) != 0
+        or (
+            alive_flag is not None
+            and (
+                not alive_flag.is_cuda
+                or not alive_flag.is_contiguous()
+                or alive_flag.dtype != torch.int32
+                or alive_flag.numel() < 1
+            )
+        )
         or not cta_scratch.is_cuda
         or not cta_scratch.is_contiguous()
         or cta_scratch.dtype != torch.float32
