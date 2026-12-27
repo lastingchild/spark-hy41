@@ -2540,6 +2540,169 @@ def test_wave15_prefill_overhaul_ops(device: torch.device) -> None:
     print("[PASS] Wave 15 Split-OneShot AG, NaN-safe MoE tail-pad clear, and multi-chunk 2-half cp.async MLA extend")
 
 
+def test_wave16_unified_ops(device: torch.device) -> None:
+    torch.manual_seed(1616)
+
+    # 1. sink_mla_extend_logical_bf16 (32h & 16h, direct row addressing on non-multiple-of-64 total_kv_rows)
+    total_kv_rows = 3 * 64 + 29  # 221 rows (221 % 64 != 0!)
+    kv_rows = torch.zeros((total_kv_rows, 656), dtype=torch.uint8, device=device)
+    k_fp8 = (torch.randn((total_kv_rows, 512), device=device) * 0.5).clamp(-448, 448).to(torch.float8_e4m3fn)
+    k_sc = torch.full((total_kv_rows, 4), 0.5, dtype=torch.float32, device=device)
+    k_rope = (torch.randn((total_kv_rows, 64), device=device) * 0.5).to(torch.bfloat16)
+    kv_rows[:, 0:512] = k_fp8.view(torch.uint8)
+    kv_rows[:, 512:528] = k_sc.view(torch.uint8)
+    kv_rows[:, 528:656] = k_rope.view(torch.uint8)
+
+    bt = torch.tensor([[2, 0, 3, -1], [1, 3, 2, -1]], dtype=torch.int32, device=device)
+    req_ids = torch.tensor([0, 0, 1, 1], dtype=torch.int32, device=device)
+    log_idx = torch.full((4, 96), -1, dtype=torch.int32, device=device)
+    log_idx[0, :12] = torch.arange(0, 12, dtype=torch.int32, device=device)
+    log_idx[1, 16:30] = torch.arange(128, 128 + 14, dtype=torch.int32, device=device)  # hits block 3 tail rows 192..205 (<221)
+    log_idx[2, 32:44] = torch.arange(64 + 17, 64 + 29, dtype=torch.int32, device=device)  # hits rows 209..220 (<221)
+    log_idx[3, 0:6] = torch.tensor([0, 5, 64 + 28, 64 + 29, 64 + 40, -1], dtype=torch.int32, device=device)  # 64+29=221 OOB masked!
+
+    k_nope_deq = (k_fp8.float().view(-1, 4, 128) * k_sc.unsqueeze(-1)).to(torch.bfloat16).view(-1, 512)
+    k_full = torch.cat([k_nope_deq, k_rope], dim=-1).float()
+    sm_scale = 256**-0.5
+    for heads in (32, 16):
+        q = (torch.randn((4, heads, 576), device=device) * 0.4).to(torch.bfloat16)
+        sinks = torch.randn((heads,), dtype=torch.float32, device=device)
+        out_log = torch.empty((4, heads, 512), dtype=torch.bfloat16, device=device)
+        torch.ops.hy41_sm121.sink_mla_extend_logical_bf16(
+            q, kv_rows, log_idx, req_ids, bt, sinks, out_log, sm_scale, 64, 64
+        )
+        assert not torch.isnan(out_log).any()
+        for r in range(4):
+            rid = int(req_ids[r].item())
+            phys = []
+            for lv in log_idx[r].tolist():
+                if lv >= 0:
+                    bi, bo = lv >> 6, lv & 63
+                    if bi < bt.shape[1] and int(bt[rid, bi].item()) >= 0:
+                        pr = int(bt[rid, bi].item()) * 64 + bo
+                        if 0 <= pr < total_kv_rows:
+                            phys.append(pr)
+            idx_v = torch.tensor(phys, dtype=torch.long, device=device)
+            scores = torch.matmul(q[r].float(), k_full[idx_v].t()) * sm_scale
+            probs = torch.softmax(torch.cat([scores, sinks.unsqueeze(-1)], dim=-1), dim=-1)[:, :-1]
+            ref_r = torch.matmul(probs, k_nope_deq[idx_v].float()).to(torch.bfloat16)
+            assert (out_log[r].float() - ref_r.float()).abs().max().item() < 3e-2
+
+    # 2. ihc_boundary_h3072_hc4_fp8_bf16 (0-ULP bit-identity with ihc_boundary + per_token_fp8_quant, with & without hidden_out)
+    t_rows = 25
+    res_in = torch.randn((t_rows, 4, 3072), dtype=torch.bfloat16, device=device)
+    x_in = torch.randn((t_rows, 3072), dtype=torch.bfloat16, device=device)
+    post_in = torch.rand((t_rows, 4), dtype=torch.float32, device=device)
+    ihc_w = (torch.randn((8, 12288), dtype=torch.float32, device=device) * 0.02).contiguous()
+    hc_sc = torch.tensor([0.5, 0.5], dtype=torch.float32, device=device)
+    hc_bs = torch.zeros((8,), dtype=torch.float32, device=device)
+    nw3072 = (torch.rand((3072,), dtype=torch.float32, device=device) + 0.5).to(torch.bfloat16)
+
+    res_ref = torch.empty_like(res_in)
+    h_ref = torch.empty((t_rows, 3072), dtype=torch.bfloat16, device=device)
+    p_ref = torch.empty((t_rows, 4), dtype=torch.float32, device=device)
+    torch.ops.hy41_sm121.ihc_boundary_h3072_hc4_bf16(
+        res_in, x_in, post_in, ihc_w, hc_sc, hc_bs, nw3072, 2.0, 1e-6, 0.0, 1e-6, 1e-6, True, res_ref, h_ref, p_ref
+    )
+    q_ref = torch.empty((t_rows, 3072), dtype=torch.float8_e4m3fn, device=device)
+    s_ref = torch.empty((t_rows, 1), dtype=torch.float32, device=device)
+    torch.ops.hy41_sm121.per_token_fp8_quant_bf16(h_ref, q_ref, s_ref)
+
+    for emit_bf16 in (True, False):
+        res_f = torch.empty_like(res_in)
+        h_f = torch.empty_like(h_ref) if emit_bf16 else None
+        p_f = torch.empty_like(p_ref)
+        q_f = torch.empty_like(q_ref)
+        s_f = torch.empty_like(s_ref)
+        torch.ops.hy41_sm121.ihc_boundary_h3072_hc4_fp8_bf16(
+            res_in, x_in, post_in, ihc_w, hc_sc, hc_bs, nw3072, 2.0, 1e-6, 0.0, 1e-6, 1e-6, True,
+            res_f, h_f, p_f, q_f, s_f,
+        )
+        assert torch.equal(res_f.view(torch.int16), res_ref.view(torch.int16))
+        if h_f is not None:
+            assert torch.equal(h_f.view(torch.int16), h_ref.view(torch.int16))
+        assert torch.equal(p_f, p_ref)
+        assert torch.equal(q_f.view(torch.uint8), q_ref.view(torch.uint8))
+        assert torch.equal(s_f, s_ref)
+
+    # 3. clamped_swiglu_fp8_quant_bf16 (0-ULP unclamped & clamped, strided dg_out[:, 1536:] & all reg specializations)
+    for inter_dim, lim in ((768, 0.0), (1536, 10.0), (4608, 0.0), (9216, 0.0), (1024, 10.0)):
+        m_sw = 19
+        if inter_dim == 768:
+            dg = (torch.randn((m_sw, 3072), device=device) * 5.0).to(torch.bfloat16)
+            gu = dg[:, 1536:]
+        else:
+            gu = (torch.randn((m_sw, 2 * inter_dim), device=device) * 7.0).to(torch.bfloat16)
+        q_sw = torch.empty((m_sw, inter_dim), dtype=torch.float8_e4m3fn, device=device)
+        s_sw = torch.empty((m_sw, 1), dtype=torch.float32, device=device)
+        torch.ops.hy41_sm121.clamped_swiglu_fp8_quant_bf16(gu, q_sw, s_sw, lim)
+
+        if lim > 0.0:
+            act_ref = torch.empty((m_sw, inter_dim), dtype=torch.bfloat16, device=device)
+            torch.ops.hy41_sm121.clamped_swiglu_bf16_out(gu.contiguous(), act_ref, lim)
+        else:
+            gf = gu[:, :inter_dim].float()
+            uf = gu[:, inter_dim:].float()
+            act_ref = ((gf / (1.0 + torch.exp(-gf))) * uf).to(torch.bfloat16)
+        qr_sw = torch.empty_like(q_sw)
+        sr_sw = torch.empty_like(s_sw)
+        torch.ops.hy41_sm121.per_token_fp8_quant_bf16(act_ref, qr_sw, sr_sw)
+        assert torch.equal(q_sw.view(torch.uint8), qr_sw.view(torch.uint8))
+        assert torch.equal(s_sw, sr_sw)
+
+    # 4. add_rmsnorm_h3072_bf16 (2-term & 3-term left-to-right BF16 add + H=3072 RMSNorm)
+    g0 = torch.randn((23, 3072), dtype=torch.bfloat16, device=device)
+    g1 = torch.randn((23, 3072), dtype=torch.bfloat16, device=device)
+    g2 = torch.randn((23, 3072), dtype=torch.bfloat16, device=device)
+    for use_g2 in (False, True):
+        out_n = g0.clone()
+        torch.ops.hy41_sm121.add_rmsnorm_h3072_bf16(out_n, g1, g2 if use_g2 else None, nw3072, 1e-6)
+        s_bf16 = (g0.float() + g1.float()).to(torch.bfloat16)
+        if use_g2:
+            s_bf16 = (s_bf16.float() + g2.float()).to(torch.bfloat16)
+        sf = s_bf16.float()
+        ref_n = ((sf * torch.rsqrt((sf * sf).mean(dim=-1, keepdim=True) + 1e-6)) * nw3072.float()).to(torch.bfloat16)
+        ulps = (out_n.view(torch.int16) - ref_n.view(torch.int16)).abs().max().item()
+        assert ulps <= 1, f"add_rmsnorm_h3072_bf16 use_g2={use_g2} ulps={ulps}"
+
+    # 5. dfly_out_proj_add_top2_ptpc_bf16 (SM121 m16n8k16 Tensor-Core path for B = 2, 4, 8, 16, 19, 64)
+    v_loc = 4112
+    w_fp8 = (torch.randn((v_loc, 128), device=device) * 3.0).clamp(-448, 448).to(torch.float8_e4m3fn)
+    w_sc = (torch.rand((v_loc,), dtype=torch.float32, device=device) * 0.05 + 0.01).contiguous()
+    bias = (torch.randn((v_loc,), device=device) * 0.1).to(torch.bfloat16)
+    slot_sc = torch.tensor([1.0, 0.875], dtype=torch.bfloat16, device=device)
+    alive_on = torch.ones((1,), dtype=torch.int32, device=device)
+    alive_off = torch.zeros((1,), dtype=torch.int32, device=device)
+    cta_scratch = torch.empty((64, 64, 4), dtype=torch.float32, device=device)
+    done_cnt = torch.zeros((64,), dtype=torch.int32, device=device)
+    w_bf16_f = w_fp8.to(torch.bfloat16).float()
+
+    for b_sz in (2, 4, 8, 16, 19, 64):
+        low = torch.randn((b_sz, 128), dtype=torch.bfloat16, device=device)
+        base = torch.randn((b_sz, v_loc), dtype=torch.bfloat16, device=device)
+        pack_tc = torch.empty((b_sz, 4), dtype=torch.float32, device=device)
+        torch.ops.hy41_sm121.dfly_out_proj_add_top2_ptpc_bf16(
+            low, slot_sc, 1, w_fp8, w_sc, bias, base, alive_on,
+            cta_scratch[:b_sz], done_cnt[:b_sz], 60416, v_loc, pack_tc,
+        )
+        assert int(done_cnt[:b_sz].abs().max().item()) == 0
+        low_s = (low.float() * slot_sc[1].float()).to(torch.bfloat16).float()
+        delta_ref = (torch.matmul(low_s, w_bf16_f.t()) * w_sc.unsqueeze(0) + bias.float().unsqueeze(0)).to(torch.bfloat16)
+        pack_ref = torch.empty_like(pack_tc)
+        torch.ops.hy41_sm121.dfly_local_add_top2_bf16(base, delta_ref, 1.0, 60416, v_loc, pack_ref)
+        assert (pack_tc[:, 0] - pack_ref[:, 0]).abs().max().item() <= 2e-2
+        assert (pack_tc[:, 2] - pack_ref[:, 2]).abs().max().item() <= 2e-2
+
+        # Verify alive_flag == 0 fast early exit
+        pack_dead = torch.zeros_like(pack_tc)
+        torch.ops.hy41_sm121.dfly_out_proj_add_top2_ptpc_bf16(
+            low, slot_sc, 1, w_fp8, w_sc, bias, base, alive_off,
+            cta_scratch[:b_sz], done_cnt[:b_sz], 60416, v_loc, pack_dead,
+        )
+        assert torch.isneginf(pack_dead[:, 0]).all() and torch.isneginf(pack_dead[:, 2]).all()
+    print("[PASS] Wave 16 logical MLA extend, fused iHC+FP8, SwiGLU+FP8, add_rmsnorm, & Tensor-Core DFly Top-2 (B=2..64)")
+
+
 def main() -> None:
     so_arg = sys.argv[1] if len(sys.argv) > 1 else None
     _load_ops(so_arg)
@@ -2569,7 +2732,8 @@ def main() -> None:
     test_wave13_unified_tp_local_sparse_top8_ops(dev)
     test_wave13_direct_humming_prefill_moe_w4a8_w4a4(dev)
     test_wave15_prefill_overhaul_ops(dev)
-    print("All 28 SM121 CUDA kernel numerical parity tests PASSED.")
+    test_wave16_unified_ops(dev)
+    print("All 29 SM121 CUDA kernel numerical parity tests PASSED.")
 
 
 if __name__ == "__main__":

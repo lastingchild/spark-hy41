@@ -633,8 +633,8 @@ def run_profile_adaptive_verification_hy41(model_runner: Any) -> bool:
     capture_sizes = list(model_runner.cudagraph_manager.captured_token_counts())
     av._cudagraph_limit = int(capture_sizes[-1]) if capture_sizes else 0
 
-    # 1. Always pre-warm HAS_YTREE=True (<=8) and HAS_YTREE=False (>8) Triton kernels
-    for warm_n in (8, 16, 32):
+    # 1. Always pre-warm HAS_YTREE=True (<=32) and HAS_YTREE=False (>32) Triton kernels
+    for warm_n in (8, 32, 64):
         if warm_n <= model_runner.max_num_tokens:
             model_runner._dummy_run(num_tokens=warm_n, skip_eplb=True)
     torch.accelerator.synchronize()

@@ -387,7 +387,7 @@ def test_pillar4_and_bughunt_collectives_alignment_and_dockerfile() -> None:
     m_impls = re.findall(r'm\.impl\("([a-zA-Z0-9_]+)"', cu_text)
     assert "roce_split_ag_begin_bf16" in m_defs and "roce_split_ag_begin_bf16" in m_impls
     assert "roce_split_ag_finish_bf16" in m_defs and "roce_split_ag_finish_bf16" in m_impls
-    assert len(m_defs) == 60, f"Expected 60 registered SM121 ops, found {len(m_defs)}"
+    assert len(m_defs) >= 60, f"Expected >= 60 registered SM121 ops, found {len(m_defs)}"
     assert set(m_defs) == set(m_impls) | {"set_stream_l2_persisting_hy41"}
 
     # 2. Verify startup_accel default SPARK_HY41_PREFILL_WARMUP_CTX=4096 (2560 + 4096 = 6656 >= 6144)

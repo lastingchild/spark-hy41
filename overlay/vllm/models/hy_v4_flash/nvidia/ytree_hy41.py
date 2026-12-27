@@ -46,16 +46,19 @@ from vllm.v1.worker.gpu.sample.gumbel import (
 )
 
 YTREE_MAX_Q = 8
+YTREE_MAX_REQS = 4
+YTREE_MAX_TOKENS = YTREE_MAX_REQS * YTREE_MAX_Q  # 32 (<= 64 FULL CUDA Graph cap)
+YTREE_STATE_SLOTS = 64
 
-# Layout of persistent `YTREE_STEP_STATE` (`int32[8]`):
-#   [0] active      (1 when Y-Tree active on current forward, else 0)
-#   [1] q_start     (query start row of the Y-Tree request, 0 at C=1)
-#   [2] q_len       (query length of the Y-Tree request, <= 8)
-#   [3] prefix_len  (committed token count before root)
-#   [4] split_d     (0 <= split_d < alt_start - 1; parent of c2 is q_start + split_d)
-#   [5] alt_start   (batch row offset of c2 inside request, == q_len - 1)
-#   [6] eff_alt     (1 when active, else 0)
-#   [7] l_start     (logits start row of the Y-Tree request, 0 at C=1)
+# Layout of persistent `YTREE_STEP_STATE` (`int32[64, 8]`, active slots `0..YTREE_MAX_REQS-1`):
+#   [req, 0] active      (1 when Y-Tree active on request `req`, else 0)
+#   [req, 1] q_start     (query start row of request `req`)
+#   [req, 2] q_len       (query length of request `req`, <= 8)
+#   [req, 3] prefix_len  (committed token count before root)
+#   [req, 4] split_d     (0 <= split_d < alt_start - 1; parent of c2 is q_start + split_d)
+#   [req, 5] alt_start   (batch row offset of c2 inside request, == q_len - 1)
+#   [req, 6] eff_alt     (1 when active, else 0)
+#   [req, 7] l_start     (logits start row of request `req`)
 _YTREE_STATE_BY_DEV: dict[int, torch.Tensor] = {}
 
 
@@ -71,7 +74,11 @@ def get_ytree_step_state(device: torch.device | int | str | None = None) -> torc
     idx = torch.cuda.current_device() if dev.index is None else int(dev.index)
     buf = _YTREE_STATE_BY_DEV.get(idx)
     if buf is None:
-        buf = torch.zeros(8, dtype=torch.int32, device=torch.device("cuda", idx))
+        buf = torch.zeros(
+            (YTREE_STATE_SLOTS, 8),
+            dtype=torch.int32,
+            device=torch.device("cuda", idx),
+        )
         _YTREE_STATE_BY_DEV[idx] = buf
     return buf
 
@@ -122,6 +129,12 @@ def spark_hy41_ytree_min_alt_utility_t1() -> float:
 
 def spark_hy41_ytree_temp_calib_beta() -> float:
     return float(os.environ.get("SPARK_HY41_YTREE_TEMP_BETA", "0.12"))
+
+
+def spark_hy41_ytree_max_reqs() -> int:
+    raw = os.environ.get("SPARK_HY41_YTREE_MAX_REQS", str(YTREE_MAX_REQS)).strip()
+    val = int(raw) if (raw and raw.lstrip("-").isdigit()) else YTREE_MAX_REQS
+    return max(1, min(YTREE_MAX_REQS, val))
 
 
 def sampling_params_disallow_ytree(sampling_params: Any) -> bool:
@@ -368,7 +381,7 @@ def _propose_ytree_hy41_kernel(
 
 @triton.jit
 def _prepare_ytree_hy41_batch_kernel(
-    step_state_ptr,         # int32 [8] (out)
+    step_state_ptr,         # int32 [>=4, 8] (out)
     positions_ptr,          # int64 [num_tokens_padded] (in/out)
     input_ids_ptr,          # int32 [num_tokens_padded] (in/out)
     query_start_loc_ptr,    # int32 [num_reqs + 1]
@@ -385,20 +398,27 @@ def _prepare_ytree_hy41_batch_kernel(
     next_alt_ptr,           # int32 [total_logits] (out)
     next_alt_row_ptr,       # int32 [total_logits] (out)
     prefix_lens_ptr,        # int32 [num_reqs] (out)
+    num_reqs,               # int32 (1 <= num_reqs <= 4)
     force_linear,           # int32
     MAX_Q: tl.constexpr,    # 8
 ):
-    q_start = tl.load(query_start_loc_ptr + 0)
-    q_end = tl.load(query_start_loc_ptr + 1)
+    req = tl.program_id(0)
+    st_base = step_state_ptr + req * 8
+    if req >= num_reqs:
+        tl.store(st_base + 0, 0)
+        return
+
+    q_start = tl.load(query_start_loc_ptr + req)
+    q_end = tl.load(query_start_loc_ptr + req + 1)
     q_len = q_end - q_start
-    l_start = tl.load(cu_num_logits_ptr + 0)
-    l_end = tl.load(cu_num_logits_ptr + 1)
+    l_start = tl.load(cu_num_logits_ptr + req)
+    l_end = tl.load(cu_num_logits_ptr + req + 1)
     l_len = l_end - l_start
 
-    state = tl.load(idx_mapping_ptr + 0)
+    state = tl.load(idx_mapping_ptr + req)
     computed = tl.load(positions_ptr + q_start).to(tl.int32)
     prefill = tl.load(prefill_len_ptr + state)
-    tl.store(prefix_lens_ptr + 0, computed)
+    tl.store(prefix_lens_ptr + req, computed)
 
     disallowed = (force_linear != 0) | (tl.load(req_disallow_tree_ptr + state) != 0)
     has_tree = tl.load(req_has_tree_ptr + state)
@@ -441,16 +461,16 @@ def _prepare_ytree_hy41_batch_kernel(
     if use_tree:
         tl.store(input_ids_ptr + q_start + alt_start, alt_tok)
         tl.store(positions_ptr + q_start + alt_start, tree_pos.to(tl.int64))
-        tl.store(step_state_ptr + 0, 1)
-        tl.store(step_state_ptr + 1, q_start)
-        tl.store(step_state_ptr + 2, q_len)
-        tl.store(step_state_ptr + 3, computed)
-        tl.store(step_state_ptr + 4, split_d)
-        tl.store(step_state_ptr + 5, alt_start)
-        tl.store(step_state_ptr + 6, 1)
-        tl.store(step_state_ptr + 7, l_start)
+        tl.store(st_base + 0, 1)
+        tl.store(st_base + 1, q_start)
+        tl.store(st_base + 2, q_len)
+        tl.store(st_base + 3, computed)
+        tl.store(st_base + 4, split_d)
+        tl.store(st_base + 5, alt_start)
+        tl.store(st_base + 6, 1)
+        tl.store(st_base + 7, l_start)
     else:
-        tl.store(step_state_ptr + 0, 0)
+        tl.store(st_base + 0, 0)
 
     u_offs = tl.arange(0, MAX_Q)
     in_l = u_offs < l_len
@@ -1325,19 +1345,30 @@ def _ytree_stochastic_lse_block_kernel(
     local_max_ptr,          # float32 [num_logits, num_blocks]
     local_sumexp_ptr,       # float32 [num_logits, num_blocks]
     local_stride,
+    cu_num_logits_ptr,
     idx_mapping_ptr,
     temperature_ptr,
+    num_reqs,
     vocab_size,
     VOCAB_BLOCK: tl.constexpr,
     APPLY_TEMP: tl.constexpr,
 ):
-    row = tl.program_id(0).to(tl.int64)
+    row_i32 = tl.program_id(0)
+    row = row_i32.to(tl.int64)
     blk = tl.program_id(1)
     offs = blk * VOCAB_BLOCK + tl.arange(0, VOCAB_BLOCK)
     m = offs < vocab_size
     vals = tl.load(logits_ptr + row * logits_stride + offs, mask=m, other=-float("inf")).to(tl.float32)
     if APPLY_TEMP:
-        state = tl.load(idx_mapping_ptr + 0)
+        lo = tl.zeros((), dtype=tl.int32)
+        hi = num_reqs
+        while lo + 1 < hi:
+            mid = (lo + hi) >> 1
+            c_mid = tl.load(cu_num_logits_ptr + mid, mask=mid <= num_reqs, other=0x7FFFFFFF)
+            take_hi = c_mid <= row_i32
+            lo = tl.where(take_hi, mid, lo)
+            hi = tl.where(take_hi, hi, mid)
+        state = tl.load(idx_mapping_ptr + lo)
         temp = tl.maximum(tl.load(temperature_ptr + state).to(tl.float32), 1e-6)
         vals = vals * (1.0 / temp)
     vals = tl.where(vals != vals, -float("inf"), vals)
@@ -1349,15 +1380,15 @@ def _ytree_stochastic_lse_block_kernel(
 
 @triton.jit
 def _ytree_stochastic_walk_kernel(
-    sampled_ptr,            # int64 [1, sampled_stride]
+    sampled_ptr,            # int64 [num_reqs, sampled_stride]
     sampled_stride,
-    num_sampled_ptr,        # int32 [1]
-    accepted_nodes_ptr,     # int32 [1, nodes_stride]
+    num_sampled_ptr,        # int32 [num_reqs]
+    accepted_nodes_ptr,     # int32 [num_reqs, nodes_stride]
     nodes_stride,
-    alt_branch_won_ptr,     # int32 [1]
-    terminal_row_ptr,       # int32 [1]
-    mask_tok0_ptr,          # int32 [1]
-    mask_tok1_ptr,          # int32 [1]
+    alt_branch_won_ptr,     # int32 [num_reqs]
+    terminal_row_ptr,       # int32 [num_reqs]
+    mask_tok0_ptr,          # int32 [num_reqs]
+    mask_tok1_ptr,          # int32 [num_reqs]
     logits_ptr,             # float32/bfloat16 [num_logits, vocab_size]
     logits_stride,
     local_max_ptr,          # float32 [num_logits, num_blocks]
@@ -1367,31 +1398,32 @@ def _ytree_stochastic_walk_kernel(
     next_primary_row_ptr,   # int32 [num_logits]
     next_alt_ptr,           # int32 [num_logits]
     next_alt_row_ptr,       # int32 [num_logits]
-    cu_num_logits_ptr,      # int32 [2]
-    idx_mapping_ptr,        # int64/int32 [1]
+    cu_num_logits_ptr,      # int32 [num_reqs + 1]
+    idx_mapping_ptr,        # int64/int32 [num_reqs]
     seeds_ptr,              # int64 [max_reqs]
     temperature_ptr,        # float32 [max_reqs]
-    prefix_lens_ptr,        # int32 [1]
+    prefix_lens_ptr,        # int32 [num_reqs]
     vocab_num_blocks,
     PADDED_BLOCKS: tl.constexpr,
     MAX_DEPTH: tl.constexpr,
     APPLY_TEMP: tl.constexpr,
 ):
-    l_start = tl.load(cu_num_logits_ptr + 0)
-    l_end = tl.load(cu_num_logits_ptr + 1)
+    req = tl.program_id(0)
+    l_start = tl.load(cu_num_logits_ptr + req)
+    l_end = tl.load(cu_num_logits_ptr + req + 1)
     n_nodes = l_end - l_start
     max_node = tl.maximum(n_nodes - 1, 0)
-    state = tl.load(idx_mapping_ptr + 0)
+    state = tl.load(idx_mapping_ptr + req)
     base_seed = tl.load(seeds_ptr + state)
     inv_temp = (
         1.0 / tl.maximum(tl.load(temperature_ptr + state).to(tl.float32), 1e-6)
         if APPLY_TEMP
         else 1.0
     )
-    prefix_len = tl.load(prefix_lens_ptr + 0)
+    prefix_len = tl.load(prefix_lens_ptr + req)
 
     for col in tl.static_range(0, MAX_DEPTH + 1):
-        tl.store(sampled_ptr + col, -1)
+        tl.store(sampled_ptr + req * sampled_stride + col, -1)
 
     cur = tl.zeros((), dtype=tl.int32)
     acc = tl.zeros((), dtype=tl.int32)
@@ -1399,7 +1431,7 @@ def _ytree_stochastic_walk_kernel(
     term_m0 = tl.zeros((), dtype=tl.int32) - 1
     term_m1 = tl.zeros((), dtype=tl.int32) - 1
     alive = n_nodes > 0
-    tl.store(accepted_nodes_ptr + 0, 0)
+    tl.store(accepted_nodes_ptr + req * nodes_stride + 0, 0)
 
     blk_offs = tl.arange(0, PADDED_BLOCKS)
     blk_mask = blk_offs < vocab_num_blocks
@@ -1456,25 +1488,24 @@ def _ytree_stochastic_walk_kernel(
         step_ok = take_p | take_a
 
         emit_tok = tl.where(take_p, p_tok, a_tok).to(tl.int64)
-        tl.store(sampled_ptr + acc, emit_tok, mask=step_ok)
-        # If this node rejects while having edges, mask out its rejected child(ren) for residual Gumbel sample.
+        tl.store(sampled_ptr + req * sampled_stride + acc, emit_tok, mask=step_ok)
         rej_here = alive & (~step_ok)
         term_m0 = tl.where(rej_here & has_edge, p_tok, term_m0)
         term_m1 = tl.where(rej_here & has_alt, a_tok, term_m1)
 
         next_cur = tl.where(take_p, p_row, tl.where(take_a, a_row, cur))
         next_acc = tl.where(step_ok, acc + 1, acc)
-        tl.store(accepted_nodes_ptr + next_acc, next_cur, mask=step_ok)
+        tl.store(accepted_nodes_ptr + req * nodes_stride + next_acc, next_cur, mask=step_ok)
         cur = next_cur
         acc = next_acc
         took_alt = tl.where(take_a, 1, took_alt)
         alive = step_ok
 
-    tl.store(terminal_row_ptr + 0, l_start + tl.minimum(cur, max_node))
-    tl.store(mask_tok0_ptr + 0, term_m0)
-    tl.store(mask_tok1_ptr + 0, term_m1)
-    tl.store(num_sampled_ptr + 0, acc + 1)
-    tl.store(alt_branch_won_ptr + 0, took_alt)
+    tl.store(terminal_row_ptr + req, l_start + tl.minimum(cur, max_node))
+    tl.store(mask_tok0_ptr + req, term_m0)
+    tl.store(mask_tok1_ptr + req, term_m1)
+    tl.store(num_sampled_ptr + req, acc + 1)
+    tl.store(alt_branch_won_ptr + req, took_alt)
 
 
 @triton.jit
@@ -1491,28 +1522,29 @@ def _ytree_stochastic_gumbel_block_kernel(
     num_sampled_ptr,
     block_max_ptr,
     block_arg_ptr,
+    blk_stride,
     vocab_size,
     VOCAB_BLOCK: tl.constexpr,
     APPLY_TEMP: tl.constexpr,
 ):
     blk = tl.program_id(0)
+    req = tl.program_id(1)
     offs = blk * VOCAB_BLOCK + tl.arange(0, VOCAB_BLOCK)
     m = offs < vocab_size
-    row = tl.load(terminal_row_ptr + 0).to(tl.int64)
-    m0 = tl.load(mask_tok0_ptr + 0)
-    m1 = tl.load(mask_tok1_ptr + 0)
+    row = tl.load(terminal_row_ptr + req).to(tl.int64)
+    m0 = tl.load(mask_tok0_ptr + req)
+    m1 = tl.load(mask_tok1_ptr + req)
     vals = tl.load(logits_ptr + row * logits_stride + offs, mask=m, other=-float("inf")).to(tl.float32)
 
-    state = tl.load(idx_mapping_ptr + 0)
+    state = tl.load(idx_mapping_ptr + req)
     base_seed = tl.load(seeds_ptr + state)
     temp = tl.maximum(tl.load(temperature_ptr + state).to(tl.float32), 1e-6)
     if APPLY_TEMP:
         vals = vals * (1.0 / temp)
     vals = tl.where((offs == m0) | (offs == m1) | (vals != vals), -float("inf"), vals)
 
-    acc = tl.load(num_sampled_ptr + 0) - 1
-    pos = (tl.load(prefix_lens_ptr + 0) + acc).to(tl.int64)
-    # Use step offset 1 for Gumbel noise so it is statistically independent of the acceptance uniform draw.
+    acc = tl.load(num_sampled_ptr + req) - 1
+    pos = (tl.load(prefix_lens_ptr + req) + acc).to(tl.int64)
     g_seed = spec_step_seed(base_seed, 1)
     best_val, local_idx = gumbel_noised_argmax(
         vals,
@@ -1526,42 +1558,45 @@ def _ytree_stochastic_gumbel_block_kernel(
         APPLY_TEMPERATURE=False,
     )
     best_tok = blk * VOCAB_BLOCK + local_idx
-    tl.store(block_max_ptr + blk, best_val)
-    tl.store(block_arg_ptr + blk, best_tok.to(tl.int32))
+    tl.store(block_max_ptr + req * blk_stride + blk, best_val)
+    tl.store(block_arg_ptr + req * blk_stride + blk, best_tok.to(tl.int32))
 
 
 @triton.jit
 def _ytree_stochastic_gumbel_reduce_kernel(
     sampled_ptr,
+    sampled_stride,
     num_sampled_ptr,
     block_max_ptr,
     block_arg_ptr,
+    blk_stride,
     mask_tok0_ptr,
     mask_tok1_ptr,
     vocab_num_blocks,
     PADDED_BLOCKS: tl.constexpr,
 ):
+    req = tl.program_id(0)
     offs = tl.arange(0, PADDED_BLOCKS)
     m = offs < vocab_num_blocks
-    vals = tl.load(block_max_ptr + offs, mask=m, other=-float("inf"))
+    vals = tl.load(block_max_ptr + req * blk_stride + offs, mask=m, other=-float("inf"))
     vals = tl.where(vals != vals, -float("inf"), vals)
     best_val = tl.max(vals, axis=0)
     best_blk = tl.argmax(vals, axis=0)
-    tok = tl.load(block_arg_ptr + best_blk).to(tl.int64)
+    tok = tl.load(block_arg_ptr + req * blk_stride + best_blk).to(tl.int64)
     if best_val == -float("inf"):
-        m1 = tl.load(mask_tok1_ptr + 0).to(tl.int64)
-        m0 = tl.load(mask_tok0_ptr + 0).to(tl.int64)
+        m1 = tl.load(mask_tok1_ptr + req).to(tl.int64)
+        m0 = tl.load(mask_tok0_ptr + req).to(tl.int64)
         fb = tl.where(m1 >= 0, m1, m0)
         tok = tl.where(fb >= 0, fb, 0)
-    acc = tl.load(num_sampled_ptr + 0) - 1
+    acc = tl.load(num_sampled_ptr + req) - 1
     if acc >= 0:
-        tl.store(sampled_ptr + acc, tok)
+        tl.store(sampled_ptr + req * sampled_stride + acc, tok)
 
 
 @triton.jit
 def _compact_ytree_mla_kv_and_state_kernel(
-    step_state_ptr,         # int32 [8] (will zero step_state_ptr[0])
-    alt_branch_won_ptr,     # int32 [1]
+    step_state_ptr,         # int32 [>=4, 8]
+    alt_branch_won_ptr,     # int32 [num_reqs]
     positions_ptr,          # int64 [num_tokens] (restored to prefix_len + j)
     hidden_ptr,             # bfloat16 [num_tokens, hidden_size]
     hidden_stride0,
@@ -1579,6 +1614,7 @@ def _compact_ytree_mla_kv_and_state_kernel(
     tail_row_strides,       # int64 [num_tail_layers]
     tail_ring_sizes,        # int32 [num_tail_layers]
     tail_table_ptrs,        # uint64 [num_tail_layers] (per-layer tm.block_table ptr)
+    tail_table_stride0,     # int64 (tm.block_table.stride(0))
     num_tail_layers,
     snapshots_ptr,          # int32 [num_snaps, snap_tokens, snap_width] or dummy
     snap_stride0,
@@ -1591,15 +1627,17 @@ def _compact_ytree_mla_kv_and_state_kernel(
     MLA_ROW_BYTES: tl.constexpr,  # 656
 ):
     pid = tl.program_id(0)
-    if tl.load(step_state_ptr + 0) == 0:
+    req = tl.program_id(1)
+    st_base = step_state_ptr + req * 8
+    if tl.load(st_base + 0) == 0:
         return
-    q_start = tl.load(step_state_ptr + 1)
-    q_len = tl.load(step_state_ptr + 2)
-    prefix_len = tl.load(step_state_ptr + 3)
-    split_d = tl.load(step_state_ptr + 4)
-    alt_start = tl.load(step_state_ptr + 5)
+    q_start = tl.load(st_base + 1)
+    q_len = tl.load(st_base + 2)
+    prefix_len = tl.load(st_base + 3)
+    split_d = tl.load(st_base + 4)
+    alt_start = tl.load(st_base + 5)
 
-    # Program 0 always restores linear positions and clears step_state[0].
+    # Program 0 per active request restores linear positions [q_start .. q_start + q_len).
     if pid == 0:
         j_offs = tl.arange(0, MAX_Q)
         tl.store(
@@ -1607,12 +1645,8 @@ def _compact_ytree_mla_kv_and_state_kernel(
             (prefix_len + j_offs).to(tl.int64),
             mask=j_offs < q_len,
         )
-        # Synchronize step_state[0] clear across all CTAs only after all CTAs
-        # have observed step_state[0] != 0, or let a separate 1-element zero
-        # happen after this kernel returns.
-        pass
 
-    if tl.load(alt_branch_won_ptr + 0) == 0:
+    if tl.load(alt_branch_won_ptr + req) == 0:
         return
 
     dst_rel = split_d + 1
@@ -1647,7 +1681,7 @@ def _compact_ytree_mla_kv_and_state_kernel(
         tr_stride = tl.load(tail_row_strides + t_idx)
         ring = tl.load(tail_ring_sizes + t_idx)
         tbl_ptr = tl.load(tail_table_ptrs + t_idx).to(tl.pointer_type(tl.int32))
-        blk = tl.load(tbl_ptr + 0).to(tl.int64)
+        blk = tl.load(tbl_ptr + req.to(tl.int64) * tail_table_stride0).to(tl.int64)
         s_ring = src_logical % ring
         d_ring = dst_logical % ring
         if s_ring != d_ring:
@@ -1767,17 +1801,18 @@ class Hy41YTreeManager:
             max_num_reqs, dtype=torch.int32, device=device
         )
 
+        self.max_ytree_reqs = spark_hy41_ytree_max_reqs()
         self.next_primary = torch.full(
-            (YTREE_MAX_Q,), -1, dtype=torch.int32, device=device
+            (YTREE_MAX_TOKENS,), -1, dtype=torch.int32, device=device
         )
         self.next_primary_row = torch.full(
-            (YTREE_MAX_Q,), -1, dtype=torch.int32, device=device
+            (YTREE_MAX_TOKENS,), -1, dtype=torch.int32, device=device
         )
         self.next_alt = torch.full(
-            (YTREE_MAX_Q,), -1, dtype=torch.int32, device=device
+            (YTREE_MAX_TOKENS,), -1, dtype=torch.int32, device=device
         )
         self.next_alt_row = torch.full(
-            (YTREE_MAX_Q,), -1, dtype=torch.int32, device=device
+            (YTREE_MAX_TOKENS,), -1, dtype=torch.int32, device=device
         )
         self.prefix_lens = torch.zeros(max_num_reqs, dtype=torch.int32, device=device)
 
@@ -1813,14 +1848,29 @@ class Hy41YTreeManager:
         )
         self._stoch_warmed = False
 
-        # Stochastic Y-Tree scratch (up to 8 rows x ceil(120832 / 1024) = 118 blocks)
-        self._stoch_max = torch.empty((YTREE_MAX_Q, 256), dtype=torch.float32, device=device)
-        self._stoch_sum = torch.empty((YTREE_MAX_Q, 256), dtype=torch.float32, device=device)
-        self._stoch_blk_max = torch.empty(256, dtype=torch.float32, device=device)
-        self._stoch_blk_arg = torch.empty(256, dtype=torch.int32, device=device)
-        self._stoch_term_row = torch.zeros(1, dtype=torch.int32, device=device)
-        self._stoch_mask0 = torch.full((1,), -1, dtype=torch.int32, device=device)
-        self._stoch_mask1 = torch.full((1,), -1, dtype=torch.int32, device=device)
+        # Stochastic Y-Tree scratch (up to 32 rows across <=4 requests x 256 blocks)
+        self._stoch_max = torch.empty(
+            (YTREE_MAX_TOKENS, 256), dtype=torch.float32, device=device
+        )
+        self._stoch_sum = torch.empty(
+            (YTREE_MAX_TOKENS, 256), dtype=torch.float32, device=device
+        )
+        self._stoch_blk_max = torch.empty(
+            (YTREE_MAX_REQS, 256), dtype=torch.float32, device=device
+        )
+        self._stoch_blk_arg = torch.empty(
+            (YTREE_MAX_REQS, 256), dtype=torch.int32, device=device
+        )
+        self._stoch_term_row = torch.zeros(
+            YTREE_MAX_REQS, dtype=torch.int32, device=device
+        )
+        self._stoch_mask0 = torch.full(
+            (YTREE_MAX_REQS,), -1, dtype=torch.int32, device=device
+        )
+        self.active_num_reqs = 0
+        self._stoch_mask1 = torch.full(
+            (YTREE_MAX_REQS,), -1, dtype=torch.int32, device=device
+        )
 
         # Bound model cache pointer tables (populated once after KV cache init)
         self._caches_bound = False
@@ -1913,7 +1963,7 @@ class Hy41YTreeManager:
         _dummy_snap = torch.empty((1, 1, 1), dtype=torch.int32, device=dev)
         for _sep in (False, True):
             for _hsnap in (True, False):
-                _compact_ytree_mla_kv_and_state_kernel[(1,)](
+                _compact_ytree_mla_kv_and_state_kernel[(1, 1)](
                     self.step_state,
                     _dummy_won,
                     _dummy_pos,
@@ -1933,6 +1983,7 @@ class Hy41YTreeManager:
                     self._tail_row_strides,
                     self._tail_ring_sizes,
                     self._tail_table_ptrs_buf,
+                    1,
                     len(tail_names),
                     _dummy_snap,
                     1,
@@ -2095,7 +2146,7 @@ class Hy41YTreeManager:
             not spark_hy41_ytree_enabled()
             or copy_override_active
             or has_structured_output_reqs
-            or num_reqs != 1
+            or num_reqs > self.max_ytree_reqs
             or self.num_draft_steps != 7
             or (idx_mapping_np is not None and self.any_disallowed(idx_mapping_np))
         ):
@@ -2115,12 +2166,12 @@ class Hy41YTreeManager:
         _sp_state = get_active_sparse_prob_draft_state()
         prob_draft_active = bool(_sp_state is not None and _sp_state.enabled)
         if prob_draft_active and idx_mapping_np is not None:
-            valid_slots = [int(s) for s in idx_mapping_np if int(s) >= 0]
-            if valid_slots and all(self.req_temp_np[si] > 0.0 for si in valid_slots):
+            valid_slots = [int(s) for s in idx_mapping_np[:num_reqs] if int(s) >= 0]
+            if valid_slots and any(self.req_temp_np[si] > 0.0 for si in valid_slots):
                 self.clear_batch_trees(idx_mapping, idx_mapping_np)
                 return
         has_copy_state = copy_int_state is not None
-        _propose_ytree_hy41_kernel[(1,)](
+        _propose_ytree_hy41_kernel[(num_reqs,)](
             draft_tokens,
             draft_tokens.stride(0),
             runner_up_tokens,
@@ -2168,15 +2219,17 @@ class Hy41YTreeManager:
         idx_mapping: torch.Tensor,
         copy_int_state: torch.Tensor,
     ) -> None:
-        if int(idx_mapping.shape[0]) != 1:
+        num_reqs = int(idx_mapping.shape[0])
+        if num_reqs <= 0 or num_reqs > self.max_ytree_reqs:
             return
         # When CopyDrafter owns a pending copy proposal (int_state[slot, 1] > 0),
         # disable Y-Tree on that slot so the linear copy sequence runs untouched.
-        slot = idx_mapping[0]
-        self.req_has_tree[slot] = torch.where(
-            copy_int_state[slot, 1] > 0,
-            torch.zeros((), dtype=torch.int32, device=self.device),
-            self.req_has_tree[slot],
+        slots = idx_mapping[:num_reqs]
+        zeros = torch.zeros_like(self.req_has_tree[slots])
+        self.req_has_tree[slots] = torch.where(
+            copy_int_state[slots, 1] > 0,
+            zeros,
+            self.req_has_tree[slots],
         )
 
     def prepare_batch(
@@ -2187,9 +2240,10 @@ class Hy41YTreeManager:
         dummy_run: bool,
     ) -> bool:
         self.active_step = False
+        self.active_num_reqs = 0
         self.pending_verdict = None
         if dummy_run or not spark_hy41_ytree_enabled():
-            self.step_state.zero_()
+            self.step_state[:YTREE_MAX_REQS].zero_()
             if not dummy_run and getattr(input_batch, "num_reqs", 0) > 0:
                 self.clear_batch_trees(
                     input_batch.idx_mapping,
@@ -2205,27 +2259,51 @@ class Hy41YTreeManager:
 
         _sp_state = get_active_sparse_prob_draft_state()
         prob_draft_active = bool(_sp_state is not None and _sp_state.enabled)
-        slot0 = (
-            int(idx_np[0])
-            if (idx_np is not None and idx_np.size > 0)
-            else -1
-        )
+
+        per_req_q_ok = True
+        drafts_per_req = getattr(input_batch, "num_draft_tokens_per_req", None)
+        if drafts_per_req is not None and len(drafts_per_req) >= num_reqs and num_reqs > 0:
+            if int(np.max(drafts_per_req[:num_reqs])) > self.num_draft_steps:
+                per_req_q_ok = False
+        qsl_np = getattr(input_batch, "query_start_loc_np", None)
+        if per_req_q_ok and qsl_np is not None and len(qsl_np) >= num_reqs + 1 and num_reqs > 0:
+            if int(np.max(qsl_np[1 : num_reqs + 1] - qsl_np[:num_reqs])) > YTREE_MAX_Q:
+                per_req_q_ok = False
+        cu_np = getattr(input_batch, "cu_num_logits_np", None)
+        if per_req_q_ok and cu_np is not None and len(cu_np) >= num_reqs + 1 and num_reqs > 0:
+            if (
+                int(cu_np[num_reqs]) > YTREE_MAX_TOKENS
+                or int(np.max(cu_np[1 : num_reqs + 1] - cu_np[:num_reqs])) > YTREE_MAX_Q
+            ):
+                per_req_q_ok = False
+
+        has_any_pending = True
+        all_prob_blocked = False
+        if idx_np is not None and idx_np.size > 0:
+            valid_slots = [int(s) for s in idx_np[:num_reqs] if int(s) >= 0]
+            if valid_slots:
+                has_any_pending = any(s in self._pending_tree_slots for s in valid_slots)
+                if prob_draft_active:
+                    all_prob_blocked = any(self.req_temp_np[s] > 0.0 for s in valid_slots)
+
         if (
-            num_reqs != 1
+            num_reqs <= 0
+            or num_reqs > self.max_ytree_reqs
             or input_batch.has_prefill
             or input_batch.num_draft_tokens <= 0
-            or int(input_batch.num_tokens_after_padding) > YTREE_MAX_Q
+            or int(input_batch.num_tokens_after_padding) > YTREE_MAX_TOKENS
+            or not per_req_q_ok
             or bool(getattr(input_batch, "has_structured_output_reqs", False))
             or (idx_np is not None and self.any_disallowed(idx_np))
-            or (slot0 >= 0 and slot0 not in self._pending_tree_slots)
-            or (prob_draft_active and slot0 >= 0 and self.req_temp_np[slot0] > 0.0)
+            or not has_any_pending
+            or all_prob_blocked
         ):
-            self.step_state.zero_()
+            self.step_state[:YTREE_MAX_REQS].zero_()
             if num_reqs > 0:
                 self.clear_batch_trees(input_batch.idx_mapping, idx_np)
             return False
 
-        _prepare_ytree_hy41_batch_kernel[(1,)](
+        _prepare_ytree_hy41_batch_kernel[(YTREE_MAX_REQS,)](
             self.step_state,
             input_batch.positions,
             input_batch.input_ids,
@@ -2243,6 +2321,7 @@ class Hy41YTreeManager:
             self.next_alt,
             self.next_alt_row,
             self.prefix_lens,
+            num_reqs,
             0,
             MAX_Q=YTREE_MAX_Q,
         )
@@ -2251,6 +2330,7 @@ class Hy41YTreeManager:
                 int(s) for s in idx_np if int(s) >= 0
             )
         self.active_step = True
+        self.active_num_reqs = num_reqs
         return True
 
     def verify_greedy_tp_local(
@@ -2282,7 +2362,7 @@ class Hy41YTreeManager:
         )
 
         num_reqs = int(input_batch.num_reqs)
-        is_ytree = bool(self.active_step and num_reqs == 1)
+        is_ytree = bool(self.active_step and 1 <= num_reqs <= self.max_ytree_reqs)
         max_depth = self.num_draft_steps if is_ytree else self.max_verify_steps
         out_cols = self.max_verify_steps + 1
 
@@ -2327,7 +2407,7 @@ class Hy41YTreeManager:
             self.pending_verdict = Hy41YTreeVerdict(
                 accepted_nodes=accepted_nodes,
                 alt_branch_won=alt_branch_won,
-                prefix_lens=self.prefix_lens[:1],
+                prefix_lens=self.prefix_lens[:num_reqs],
                 is_ytree_step=True,
             )
         return sampled, num_sampled
@@ -2512,7 +2592,7 @@ class Hy41YTreeManager:
 
         num_logits = int(local_logits.shape[0])
         num_reqs = int(input_batch.num_reqs)
-        is_ytree = bool(self.active_step and num_reqs == 1)
+        is_ytree = bool(self.active_step and 1 <= num_reqs <= self.max_ytree_reqs)
         spd = sparse_state if sparse_state is not None else get_active_sparse_prob_draft_state()
         has_sp = bool(spd is not None and getattr(spd, "enabled", False) and not is_ytree)
         pack_width = 16 if has_sp else 8
@@ -2651,7 +2731,7 @@ class Hy41YTreeManager:
             self.pending_verdict = Hy41YTreeVerdict(
                 accepted_nodes=accepted_nodes,
                 alt_branch_won=alt_branch_won,
-                prefix_lens=self.prefix_lens[:1],
+                prefix_lens=self.prefix_lens[:num_reqs],
                 is_ytree_step=True,
             )
         return sampled, num_sampled
@@ -2667,9 +2747,14 @@ class Hy41YTreeManager:
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Exact KL=0 T > 0 stochastic verification over the 1-Split Y-Tree."""
         num_logits, vocab_size = processed_logits.shape
+        num_reqs = int(input_batch.num_reqs)
         v_blk = 4096
         num_blocks = (vocab_size + v_blk - 1) // v_blk
-        assert num_logits <= YTREE_MAX_Q and num_blocks <= 256
+        assert (
+            1 <= num_reqs <= YTREE_MAX_REQS
+            and num_logits <= YTREE_MAX_TOKENS
+            and num_blocks <= 256
+        )
 
         _ytree_stochastic_lse_block_kernel[(num_logits, num_blocks)](
             processed_logits,
@@ -2677,22 +2762,30 @@ class Hy41YTreeManager:
             self._stoch_max,
             self._stoch_sum,
             self._stoch_max.stride(0),
+            input_batch.cu_num_logits,
             input_batch.idx_mapping,
             temperature_gpu,
+            num_reqs,
             vocab_size,
             VOCAB_BLOCK=v_blk,
             APPLY_TEMP=bool(apply_temperature),
         )
 
         out_cols = self.max_verify_steps + 1
-        sampled = input_batch.cu_num_logits.new_empty((1, out_cols), dtype=torch.int64)
-        num_sampled = input_batch.cu_num_logits.new_empty((1,), dtype=torch.int32)
-        accepted_nodes = input_batch.cu_num_logits.new_empty(
-            (1, YTREE_MAX_Q), dtype=torch.int32
+        sampled = input_batch.cu_num_logits.new_empty(
+            (num_reqs, out_cols), dtype=torch.int64
         )
-        alt_branch_won = input_batch.cu_num_logits.new_zeros((1,), dtype=torch.int32)
+        num_sampled = input_batch.cu_num_logits.new_empty(
+            (num_reqs,), dtype=torch.int32
+        )
+        accepted_nodes = input_batch.cu_num_logits.new_empty(
+            (num_reqs, YTREE_MAX_Q), dtype=torch.int32
+        )
+        alt_branch_won = input_batch.cu_num_logits.new_zeros(
+            (num_reqs,), dtype=torch.int32
+        )
 
-        _ytree_stochastic_walk_kernel[(1,)](
+        _ytree_stochastic_walk_kernel[(num_reqs,)](
             sampled,
             sampled.stride(0),
             num_sampled,
@@ -2721,7 +2814,7 @@ class Hy41YTreeManager:
             MAX_DEPTH=self.num_draft_steps,
             APPLY_TEMP=bool(apply_temperature),
         )
-        _ytree_stochastic_gumbel_block_kernel[(num_blocks,)](
+        _ytree_stochastic_gumbel_block_kernel[(num_blocks, num_reqs)](
             processed_logits,
             processed_logits.stride(0),
             self._stoch_term_row,
@@ -2734,15 +2827,18 @@ class Hy41YTreeManager:
             num_sampled,
             self._stoch_blk_max,
             self._stoch_blk_arg,
+            self._stoch_blk_max.stride(0),
             vocab_size,
             VOCAB_BLOCK=v_blk,
             APPLY_TEMP=bool(apply_temperature),
         )
-        _ytree_stochastic_gumbel_reduce_kernel[(1,)](
+        _ytree_stochastic_gumbel_reduce_kernel[(num_reqs,)](
             sampled,
+            sampled.stride(0),
             num_sampled,
             self._stoch_blk_max,
             self._stoch_blk_arg,
+            self._stoch_blk_max.stride(0),
             self._stoch_mask0,
             self._stoch_mask1,
             num_blocks,
@@ -2751,7 +2847,7 @@ class Hy41YTreeManager:
         self.pending_verdict = Hy41YTreeVerdict(
             accepted_nodes=accepted_nodes,
             alt_branch_won=alt_branch_won,
-            prefix_lens=self.prefix_lens[:1],
+            prefix_lens=self.prefix_lens[:num_reqs],
             is_ytree_step=True,
         )
         return sampled, num_sampled
@@ -2767,8 +2863,11 @@ class Hy41YTreeManager:
     ) -> None:
         verdict = self.pending_verdict
         self.pending_verdict = None
+        num_yt_reqs = max(1, min(YTREE_MAX_REQS, int(self.active_num_reqs or 1)))
         self.active_step = False
+        self.active_num_reqs = 0
         if verdict is None or not verdict.is_ytree_step:
+            self.step_state[:YTREE_MAX_REQS].zero_()
             return
 
         self.bind_model_caches(model)
@@ -2800,7 +2899,11 @@ class Hy41YTreeManager:
         else:
             num_mla = 0
 
+        tail_tbl_stride0 = 1
         if isinstance(attn_metadata, dict) and num_tail > 0:
+            tail_tbl_stride0 = int(
+                attn_metadata[self._tail_layer_names[0]].block_table.stride(0)
+            )
             tbl_ptrs = tuple(
                 int(attn_metadata[name].block_table.data_ptr())
                 for name in self._tail_layer_names
@@ -2824,30 +2927,19 @@ class Hy41YTreeManager:
         total_progs = max(1, num_mla + num_tail + 1 + num_snaps)
         if os.environ.get("SPARK_HY41_YTREE_DEBUG", "0") == "1" and self._debug_steps < 20:
             self._debug_steps += 1
-            st_cpu = self.step_state.detach().cpu().tolist()
-            won_cpu = int(verdict.alt_branch_won[0].item())
-            acc_cpu = verdict.accepted_nodes[0].detach().cpu().tolist()
-            s0_slots = (
-                slot_mappings_by_layer[self._mla_layer_names[0]][: st_cpu[2]].detach().cpu().tolist()
-                if (slot_mappings_by_layer and num_mla > 0 and st_cpu[2] > 0)
-                else []
-            )
-            s_last_slots = (
-                slot_mappings_by_layer[self._mla_layer_names[-1]][: st_cpu[2]].detach().cpu().tolist()
-                if (slot_mappings_by_layer and num_mla > 0 and st_cpu[2] > 0)
-                else []
-            )
+            st_cpu = self.step_state[:num_yt_reqs].detach().cpu().tolist()
+            won_cpu = verdict.alt_branch_won[:num_yt_reqs].detach().cpu().tolist()
+            acc_cpu = verdict.accepted_nodes[:num_yt_reqs].detach().cpu().tolist()
             print(
-                f"[YTREE_STEP #{self._debug_steps}] st={st_cpu} won={won_cpu} "
-                f"acc_nodes={acc_cpu} snaps={num_snaps}x{snap_width} "
-                f"slots0={s0_slots} slotsLast={s_last_slots}",
+                f"[YTREE_STEP #{self._debug_steps}] reqs={num_yt_reqs} st={st_cpu} won={won_cpu} "
+                f"acc_nodes={acc_cpu} snaps={num_snaps}x{snap_width}",
                 flush=True,
             )
         from vllm.v1.worker.gpu.spec_decode.utils import get_drafter_hidden_states
 
         spec_h = get_drafter_hidden_states(model, hidden_states)
         has_sep_spec_h = spec_h.data_ptr() != hidden_states.data_ptr()
-        _compact_ytree_mla_kv_and_state_kernel[(total_progs,)](
+        _compact_ytree_mla_kv_and_state_kernel[(total_progs, num_yt_reqs)](
             self.step_state,
             verdict.alt_branch_won,
             input_batch.positions,
@@ -2867,6 +2959,7 @@ class Hy41YTreeManager:
             self._tail_row_strides,
             self._tail_ring_sizes,
             self._tail_table_ptrs_buf,
+            tail_tbl_stride0,
             num_tail,
             snap_arg,
             int(snapshots.stride(0)) if has_snaps else 0,
@@ -2878,4 +2971,4 @@ class Hy41YTreeManager:
             MAX_Q=YTREE_MAX_Q,
             MLA_ROW_BYTES=656,
         )
-        self.step_state.zero_()
+        self.step_state[:YTREE_MAX_REQS].zero_()
