@@ -3299,9 +3299,7 @@ class Hy41YTreeManager:
                     dtype=torch.float32,
                     device=self.device,
                 )
-            av_out = self.av_conf_scratch.view(-1)[: num_reqs * av_cols].view(
-                num_reqs, av_cols
-            )
+            av_out = self.av_conf_scratch[:num_reqs, :av_cols]
             av_out.copy_(confidence_probs[:num_reqs])
         else:
             av_out = conf_in
