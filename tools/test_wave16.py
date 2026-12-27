@@ -116,8 +116,8 @@ def _ref_rmsnorm_bf16(
 
 def test_p1_sparse_l2_window_and_logical_block_table_translation() -> None:
     sm121_ops, _, _ = _load_hy41_modules()
-    assert sm121_ops._SPARSE_EXTEND_WIN_M == 384
-    # Wave 18.4: 384 = 12 * BM32 = exact 48-SM / 2-CTA wave + 13.5 + 12.0 MiB L2 chaining
+    assert sm121_ops._SPARSE_EXTEND_WIN_M == 8448
+    # Wave 16.1 / 19: 8448 = 44 * 192 = exact 48-SM / 96-CTA wave (0 FlashMLA fragmentation at 128K)
     assert (sm121_ops._SPARSE_EXTEND_WIN_M % 192) == 0
     assert sm121_ops._ENABLE_SPARSE_LOGICAL_EXTEND is True
     assert sm121_ops._ENABLE_MOE_L2_SUBCHUNK_TAIL is False
@@ -1012,9 +1012,9 @@ def test_dockerfile_tp2_env_and_korean_free_invariants() -> None:
         assert var in env_text, f"Missing {var} in .env.local.example"
         assert var in startup_accel._AV_KEY_ENV_VARS, f"Missing {var} in startup_accel._AV_KEY_ENV_VARS"
 
-    # Verify Wave 16.1 / 18.4 profile-gated defaults in scripts/tp2.sh
+    # Verify Wave 16.1 / 19 silicon-tuned defaults in scripts/tp2.sh
     assert 'SPARK_HY41_SPARSE_EXTEND_WIN_M="${SPARK_HY41_SPARSE_EXTEND_WIN_M:-$_DEF_SPARSE_EXTEND_WIN_M}"' in tp2_text
-    assert '_DEF_SPARSE_EXTEND_WIN_M="384"' in tp2_text and '_DEF_SPARSE_EXTEND_WIN_M="8448"' in tp2_text
+    assert '_DEF_SPARSE_EXTEND_WIN_M="8448"' in tp2_text
     assert 'SPARK_HY41_MOE_L2_SUBCHUNK_TAIL="${SPARK_HY41_MOE_L2_SUBCHUNK_TAIL:-0}"' in tp2_text
     assert 'SPARK_HY41_SWA_SP_KV_WIN_M="${SPARK_HY41_SWA_SP_KV_WIN_M:-8192}"' in tp2_text
 
