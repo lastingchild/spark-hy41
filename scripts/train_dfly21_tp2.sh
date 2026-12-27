@@ -32,11 +32,12 @@ else
   ROLLOUT_JSONL="${DFLY21_ROLLOUT_JSONL:-$RUN_DIR/rollouts_t09_highthink.jsonl}"
 fi
 VAL_ROLLOUT_JSONL="${DFLY21_VAL_ROLLOUT_JSONL:-$RUN_DIR/val80_rollouts.jsonl}"
+RESUME_OVERRIDE="${DFLY21_RESUME_OVERRIDE:-}"
 SIDECAR_OUT="${DFLY_OVERRIDE_PATH:-$RUN_DIR/dfly21_override.safetensors}"
 TRAIN_CONTAINER="${TRAIN_CONTAINER_NAME:-hy41-dfly21-cpt}"
 SERVE_CONTAINER="${CONTAINER_NAME:-hy41-tp2}"
 
-# Serving-aligned warm-start CPT hyperparameters (`serving-greedy` Pure Top-1024 Forward KL + holdout gate)
+# Serving-aligned CoT-focused CPT hyperparameters (`serving-greedy` Top-1024 Forward KL + length-scaled CoT anchors)
 STAGE="${DFLY21_STAGE:-2}"                       # 1 = fast heads (mtp_fusion+logit_correction+confidence_head), 2 = full 5L+heads 0.85B CPT
 OBJECTIVE="${DFLY21_OBJECTIVE:-serving-greedy}"  # serving-greedy = marginal-exact Top-K Forward KL (T_kl=1.0, rev_kl=0.0) + P_0.9(argmax) D-PACE & conf calibration
 OPTIMIZER="${DFLY21_OPTIMIZER:-adamw}"           # scale-aware FP32-master AdamW (trunk 3e-6, heads 2.5x=7.5e-6, conf 10x=3e-5, gate1/2 0.05x)
@@ -44,22 +45,26 @@ LR="${DFLY21_LR:-3.0e-6}"
 MIN_LR="${DFLY21_MIN_LR:-5.0e-7}"
 WARMUP_RATIO="${DFLY21_WARMUP_RATIO:-0.08}"
 EPOCHS="${DFLY21_EPOCHS:-1}"
-MAX_STEPS="${DFLY21_MAX_STEPS:-240}"             # 240 steps (~960 unique rollouts) keeps trunk inside zero-forgetting window
+MAX_STEPS="${DFLY21_MAX_STEPS:-0}"               # 0 = full 1.0 epoch over ROLLOUT_JSONL (605 steps on 2,420 unique rollouts)
 GRAD_ACCUM="${DFLY21_GRAD_ACCUM:-4}"
 MAX_SEQ_LEN="${DFLY21_MAX_SEQ_LEN:-4608}"
-NUM_ANCHORS="${DFLY21_NUM_ANCHORS:-48}"
+NUM_ANCHORS="${DFLY21_NUM_ANCHORS:-64}"          # max 64 anchors on long high-think CoT, scaled proportionally by response length
+MIN_ANCHORS="${DFLY21_MIN_ANCHORS:-16}"
+ANCHOR_REF_TOKENS="${DFLY21_ANCHOR_REF_TOKENS:-3584}"
+SCALE_ANCHORS_BY_LEN="${DFLY21_SCALE_ANCHORS_BY_LEN:-1}"
+NO_STRATIFY_THINK_ANSWER="${DFLY21_NO_STRATIFY_THINK_ANSWER:-1}" # natural token-proportional CoT anchors (holdout val80 ruler stays fixed!)
 ANCHOR_CHUNK="${DFLY21_ANCHOR_CHUNK:-12}"
 TEMPERATURE="${DFLY21_TEMPERATURE:-0.9}"
 KL_TEMPERATURE="${DFLY21_KL_TEMPERATURE:-1.0}"
 REVERSE_KL_WEIGHT="${DFLY21_REVERSE_KL_WEIGHT:-0.0}"
 TOPK="${DFLY21_TOPK:-1024}"
 LK_ETA="${DFLY21_LK_ETA:-3.0}"
-DPACE_ALPHA="${DFLY21_DPACE_ALPHA:-0.60}"
+DPACE_ALPHA="${DFLY21_DPACE_ALPHA:-0.80}"        # concentrate D-PACE survival weight on CoT-critical Slots 0..2
 E2E_TV_WEIGHT="${DFLY21_E2E_TV_WEIGHT:-0.5}"
 CONF_WEIGHT="${DFLY21_CONF_WEIGHT:-0.15}"
 FREEZE_CONFIDENCE_HEAD="${DFLY21_FREEZE_CONFIDENCE_HEAD:-1}" # 1 = keep Stock T=0 confidence_head for PROFILE=fast AdaptiveVerification
 VAL_ANCHORS="${DFLY21_VAL_ANCHORS:-24}"
-EVAL_EVERY="${DFLY21_EVAL_EVERY:-30}"
+EVAL_EVERY="${DFLY21_EVAL_EVERY:-50}"
 NUM_PROMPTS="${DFLY21_NUM_PROMPTS:-8000}"
 MAX_TOKENS="${DFLY21_MAX_TOKENS:-4096}"
 HIGH_THINK_RATIO="${DFLY21_HIGH_THINK_RATIO:-0.61}"
@@ -167,6 +172,16 @@ case "$cmd" in
       sync_file_to_nodes "$VAL_ROLLOUT_JSONL" "$VAL_ROLLOUT_JSONL"
       _val_args=(--val-rollouts "/workspace/dfly21/$(basename "$VAL_ROLLOUT_JSONL")" --val-anchors "$VAL_ANCHORS" --eval-every "$EVAL_EVERY")
     fi
+    _resume_args=()
+    if [ -n "$RESUME_OVERRIDE" ]; then
+      if [ ! -s "$RESUME_OVERRIDE" ]; then
+        echo "ERROR: DFLY21_RESUME_OVERRIDE file not found: $RESUME_OVERRIDE" >&2
+        exit 1
+      fi
+      _resume_dst="$RUN_DIR/$(basename "$RESUME_OVERRIDE")"
+      sync_file_to_nodes "$RESUME_OVERRIDE" "$_resume_dst"
+      _resume_args=(--resume-override "/workspace/dfly21/$(basename "$RESUME_OVERRIDE")")
+    fi
     for node in "$HEAD" "$WORKER"; do
       ssh "$node" "mkdir -p $(printf '%q' "$RUN_DIR/work")"
       rsync -az --checksum "$ROOT/tools/train_dfly21_cpt.py" "${node}:${RUN_DIR}/work/train_dfly21_cpt.py"
@@ -229,13 +244,26 @@ case "$cmd" in
     if [ "$FREEZE_CONFIDENCE_HEAD" = "0" ]; then
       _conf_args=(--train-confidence-head)
     fi
+    _anchor_args=(--min-anchors "$MIN_ANCHORS" --anchor-ref-tokens "$ANCHOR_REF_TOKENS")
+    if [ "$SCALE_ANCHORS_BY_LEN" = "0" ]; then
+      _anchor_args+=(--no-scale-anchors-by-len)
+    else
+      _anchor_args+=(--scale-anchors-by-len)
+    fi
+    if [ "$NO_STRATIFY_THINK_ANSWER" = "0" ]; then
+      _anchor_args+=(--stratify-think-answer)
+    else
+      _anchor_args+=(--no-stratify-think-answer)
+    fi
     script_cli=(
       /workspace/dfly21/work/train_dfly21_cpt.py
       --mode online-vllm
       --model /models/hy41
       --rollouts "/workspace/dfly21/$(basename "$ROLLOUT_JSONL")"
       "${_val_args[@]}"
+      "${_resume_args[@]}"
       "${_conf_args[@]}"
+      "${_anchor_args[@]}"
       --output "/workspace/dfly21/$(basename "$SIDECAR_OUT")"
       --stage "$STAGE"
       --objective "$OBJECTIVE"

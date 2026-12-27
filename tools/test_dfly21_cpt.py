@@ -1248,6 +1248,61 @@ class TestDFly21CPTPipeline(unittest.TestCase):
             self.assertIn("model.dfly_layers.confidence_head.proj.weight", sd)
             self.assertIn("model.dfly_layers.confidence_head.proj.bias", sd)
 
+    def test_12_cot_length_scaled_anchors_and_fixed_holdout_phase_tok(self) -> None:
+        # 1. Long CoT (~4000 resp tokens) gets full 64 anchors; short no_think (~300 resp tokens) floors at 16
+        self.assertEqual(
+            cpt.compute_effective_num_anchors(200, 4200, 8, 64, scale_by_len=True, min_anchors=16, ref_response_tokens=3584),
+            64,
+        )
+        self.assertEqual(
+            cpt.compute_effective_num_anchors(200, 500, 8, 64, scale_by_len=True, min_anchors=16, ref_response_tokens=3584),
+            16,
+        )
+        mid_a = cpt.compute_effective_num_anchors(
+            200, 1992, 8, 64, scale_by_len=True, min_anchors=16, ref_response_tokens=3584
+        )
+        self.assertEqual(mid_a, 32)
+        self.assertEqual(
+            cpt.compute_effective_num_anchors(200, 500, 8, 64, scale_by_len=False, min_anchors=16, ref_response_tokens=3584),
+            64,
+        )
+
+        # 2. evaluate_holdout_set reports separate think vs answer E[tok/step] (`by_phase_tok_per_step`)
+        torch.manual_seed(123)
+        cfg = _mini_config()
+        model = cpt.TrainableDFly21Model(cfg, dtype=torch.float32, gradient_checkpointing=False)
+        emb_w = torch.randn((cfg.vocab_size, cfg.hidden_size), dtype=torch.float32) * 0.08
+        lm_w = torch.randn((cfg.vocab_size, cfg.hidden_size), dtype=torch.float32) * 0.08
+        model.bind_frozen_target_heads(embed_weight=emb_w, lm_head_local_weight=lm_w)
+        loss_fn = cpt.DFly21AcceptanceLoss(
+            objective="serving-greedy",
+            temperature=0.9,
+            kl_temperature=1.0,
+            reverse_kl_weight=0.0,
+            topk=16,
+            dpace_alpha=0.80,
+            conf_loss_weight=0.0,
+            tp_size=1,
+        )
+        seq_len = 56
+        toks = torch.randint(8, cfg.vocab_size, (seq_len,), dtype=torch.long)
+        t_post = torch.nn.functional.normalize(torch.randn((seq_len, cfg.hidden_size)), dim=-1) * (cfg.hidden_size ** 0.5)
+        p_kv = [torch.randn((seq_len, cfg.kv_lora_rank + cfg.qk_rope_head_dim)) * 0.2 for _ in range(cfg.num_hidden_layers)]
+        p_idx = [torch.arange(cfg.target_index_topk, dtype=torch.int32).unsqueeze(0).expand(seq_len, -1).clone() for _ in range(cfg.num_hidden_layers)]
+        entry = cpt.build_compact_holdout_entry(
+            rec={"domain": "reasoning_math_swe", "thinking_mode": "high", "think_end_pos": 30, "token_ids": toks.tolist()},
+            anchors=[16, 22, 34, 42],
+            feats={"target_postnorm": t_post, "paired_ckv_kpe": p_kv, "paired_topk_idx": p_idx},
+            num_slots=cfg.logit_correction_num_slots,
+            device=torch.device("cpu"),
+        )
+        res = cpt.evaluate_holdout_set(model, loss_fn, [entry], anchor_chunk=2, device=torch.device("cpu"))
+        self.assertIn("by_phase_tok_per_step", res)
+        self.assertIn("think", res["by_phase_tok_per_step"])
+        self.assertIn("answer", res["by_phase_tok_per_step"])
+        self.assertGreater(res["by_phase_tok_per_step"]["think"], 1.0)
+        self.assertGreater(res["by_phase_tok_per_step"]["answer"], 1.0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

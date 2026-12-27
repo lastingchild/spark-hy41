@@ -1964,6 +1964,34 @@ def export_dfly21_sidecar_safetensors(
 HY41_THINK_END_TOKEN_ID = 120030
 
 
+def compute_effective_num_anchors(
+    prompt_len: int,
+    total_len: int,
+    block_size: int,
+    max_anchors: int,
+    *,
+    scale_by_len: bool = True,
+    min_anchors: int = 16,
+    ref_response_tokens: int = 3584,
+) -> int:
+    """Scale anchor count proportionally to response length so long CoT trajectories
+    receive full `max_anchors` (`64`) while short `no_think` responses avoid oversampling."""
+    lo = max(1, int(prompt_len) - 1)
+    hi = int(total_len) - int(block_size)
+    avail = max(0, hi - lo + 1)
+    if avail <= 0 or max_anchors <= 0:
+        return 0
+    if not scale_by_len:
+        return min(avail, int(max_anchors))
+    resp_span = max(1, int(total_len) - int(prompt_len))
+    scaled = int(
+        round(float(max_anchors) * min(1.0, float(resp_span) / float(max(1, ref_response_tokens))))
+    )
+    floor_a = min(int(max_anchors), max(1, int(min_anchors)))
+    target_a = max(floor_a, min(int(max_anchors), scaled))
+    return min(avail, target_a)
+
+
 def sample_response_anchors(
     prompt_len: int,
     total_len: int,
@@ -2535,6 +2563,7 @@ def evaluate_holdout_set(
         dom_p0: dict[str, float] = defaultdict(float)
         phase_blocks: dict[str, float] = defaultdict(float)
         phase_p0: dict[str, float] = defaultdict(float)
+        phase_tok_step: dict[str, float] = defaultdict(float)
 
         for entry in holdout_entries:
             pack = materialize_holdout_entry_on_device(entry, device)
@@ -2601,13 +2630,16 @@ def evaluate_holdout_set(
                     if n_thk > 0:
                         phase_blocks["think"] += n_thk
                         phase_p0["think"] += float(serve_p1[in_thk, 0].sum().item())
+                        phase_tok_step["think"] += float(tok_step_vec[in_thk].sum().item())
                     if n_ans > 0:
                         phase_blocks["answer"] += n_ans
                         phase_p0["answer"] += float(serve_p1[~in_thk, 0].sum().item())
+                        phase_tok_step["answer"] += float(tok_step_vec[~in_thk].sum().item())
                 else:
                     phase_key = "think" if entry.get("thinking_mode") == "high" else "answer"
                     phase_blocks[phase_key] += cnt
                     phase_p0[phase_key] += float(serve_p1[:, 0].sum().item())
+                    phase_tok_step[phase_key] += float(tok_step_vec.sum().item())
 
         denom = max(1.0, tot_blocks)
         by_domain = {
@@ -2620,6 +2652,10 @@ def evaluate_holdout_set(
         }
         by_phase = {
             ph: round(phase_p0[ph] / max(1.0, phase_blocks[ph]), 4)
+            for ph in sorted(phase_blocks)
+        }
+        by_phase_tok = {
+            ph: round(phase_tok_step[ph] / max(1.0, phase_blocks[ph]), 4)
             for ph in sorted(phase_blocks)
         }
         return {
@@ -2635,6 +2671,7 @@ def evaluate_holdout_set(
             "serve_slot_p1s": [round(x / denom, 4) for x in (slot_p1_sums or [])],
             "by_domain": by_domain,
             "by_phase_p0": by_phase,
+            "by_phase_tok_per_step": by_phase_tok,
         }
     finally:
         if was_training:
@@ -2708,7 +2745,25 @@ def run_training_cli(argv: list[str] | None = None) -> int:
     ap.add_argument("--val-anchors", type=int, default=24, help="Fixed anchors per holdout validation trajectory")
     ap.add_argument("--eval-every", type=int, default=50, help="Run holdout validation every N optimizer steps")
     ap.add_argument("--no-save-best-only", action="store_true", help="Save periodic/final checkpoints even if below holdout best")
-    ap.add_argument("--no-stratify-think-answer", action="store_true", help="Disable 50/50 think-vs-answer anchor stratification")
+    strat_grp = ap.add_mutually_exclusive_group()
+    strat_grp.add_argument(
+        "--no-stratify-think-answer",
+        dest="no_stratify_think_answer",
+        action="store_true",
+        default=True,
+        help="Sample training anchors by natural token proportion instead of forced 50/50 think/answer (default)",
+    )
+    strat_grp.add_argument(
+        "--stratify-think-answer",
+        dest="no_stratify_think_answer",
+        action="store_false",
+        help="Force 50/50 think-vs-answer training anchor split on closed </think> trajectories",
+    )
+    ap.add_argument(
+        "--val-no-stratify-think-answer",
+        action="store_true",
+        help="Disable 50/50 stratification on holdout validation anchors (kept fixed False by default to preserve holdout ruler)",
+    )
     ap.add_argument("--cache-dir", type=Path, default=None, help="Feature cache directory for extract-cache / train-cache")
     ap.add_argument("--resume-override", type=Path, default=None, help="Optional existing dfly21_override.safetensors to resume from")
     ap.add_argument("--output", type=Path, required=True, help="Output consolidated BF16 sidecar (.safetensors)")
@@ -2729,7 +2784,23 @@ def run_training_cli(argv: list[str] | None = None) -> int:
     ap.add_argument("--max-steps", type=int, default=0)
     ap.add_argument("--grad-accum", type=int, default=4)
     ap.add_argument("--max-seq-len", type=int, default=4608)
-    ap.add_argument("--num-anchors", type=int, default=48)
+    ap.add_argument("--num-anchors", type=int, default=64, help="Max anchors per trajectory (64 for long CoT)")
+    ap.add_argument("--min-anchors", type=int, default=16, help="Floor anchors for short trajectories when length scaling is on")
+    ap.add_argument("--anchor-ref-tokens", type=int, default=3584, help="Response token length reaching full --num-anchors")
+    len_grp = ap.add_mutually_exclusive_group()
+    len_grp.add_argument(
+        "--scale-anchors-by-len",
+        dest="scale_anchors_by_len",
+        action="store_true",
+        default=True,
+        help="Scale training anchors and micro-step gradient weight proportionally to response length (default)",
+    )
+    len_grp.add_argument(
+        "--no-scale-anchors-by-len",
+        dest="scale_anchors_by_len",
+        action="store_false",
+        help="Use flat --num-anchors per trajectory regardless of response length",
+    )
     ap.add_argument("--anchor-chunk", type=int, default=12)
     ap.add_argument("--temperature", type=float, default=0.9)
     ap.add_argument("--kl-temperature", type=float, default=1.0)
@@ -2737,7 +2808,7 @@ def run_training_cli(argv: list[str] | None = None) -> int:
     ap.add_argument("--topk", type=int, default=1024)
     ap.add_argument("--no-topk-tail-bucket", action="store_true")
     ap.add_argument("--lk-eta", type=float, default=3.0)
-    ap.add_argument("--dpace-alpha", type=float, default=0.60)
+    ap.add_argument("--dpace-alpha", type=float, default=0.80, help="D-PACE survival decay concentrating gradient on CoT Slots 0..2")
     ap.add_argument("--e2e-tv-weight", type=float, default=0.5)
     ap.add_argument("--loss-blend", choices=("convex", "additive"), default="convex")
     ap.add_argument("--e2e-warmup-steps", type=int, default=0)
@@ -2903,8 +2974,23 @@ def run_training_cli(argv: list[str] | None = None) -> int:
         rng = random.Random(args.seed)
         saved = 0
         for idx, rec in enumerate(rollouts):
+            eff_na = compute_effective_num_anchors(
+                rec["prompt_len"],
+                len(rec["token_ids"]),
+                dfly_cfg.block_size,
+                args.num_anchors,
+                scale_by_len=args.scale_anchors_by_len,
+                min_anchors=args.min_anchors,
+                ref_response_tokens=args.anchor_ref_tokens,
+            )
             anchors = sample_response_anchors(
-                rec["prompt_len"], len(rec["token_ids"]), dfly_cfg.block_size, args.num_anchors, rng
+                rec["prompt_len"],
+                len(rec["token_ids"]),
+                dfly_cfg.block_size,
+                eff_na,
+                rng,
+                think_end_pos=int(rec.get("think_end_pos", -1)),
+                stratify_think_answer=not args.no_stratify_think_answer,
             )
             if not anchors:
                 continue
@@ -2970,6 +3056,24 @@ def run_training_cli(argv: list[str] | None = None) -> int:
     if not dataset_items:
         raise RuntimeError("0 valid training trajectories found")
 
+    if args.mode != "train-cache" and args.scale_anchors_by_len:
+        _eff_list = [
+            compute_effective_num_anchors(
+                it["prompt_len"],
+                len(it["token_ids"]),
+                dfly_cfg.block_size,
+                args.num_anchors,
+                scale_by_len=True,
+                min_anchors=args.min_anchors,
+                ref_response_tokens=args.anchor_ref_tokens,
+            )
+            for it in dataset_items
+        ]
+        _valid_eff = [c for c in _eff_list if c > 0]
+        mean_anchor_norm = (sum(_valid_eff) / float(len(_valid_eff))) if _valid_eff else float(args.num_anchors)
+    else:
+        mean_anchor_norm = float(args.num_anchors)
+
     micro_total = args.epochs * len(dataset_items)
     est_opt_steps = max(1, (micro_total + args.grad_accum - 1) // args.grad_accum)
     if args.max_steps > 0:
@@ -3015,6 +3119,7 @@ def run_training_cli(argv: list[str] | None = None) -> int:
             f"T={args.temperature} T_kl={args.kl_temperature} rev_kl={args.reverse_kl_weight} "
             f"topk={args.topk} dpace={args.dpace_alpha} conf_w={eff_conf_w} "
             f"freeze_conf={args.freeze_confidence_head} "
+            f"anchors={args.num_anchors}(scale_len={args.scale_anchors_by_len},mean={mean_anchor_norm:.1f},no_strat={args.no_stratify_think_answer}) "
             f"samples={len(dataset_items)} opt_steps={est_opt_steps}",
             flush=True,
         )
@@ -3046,7 +3151,7 @@ def run_training_cli(argv: list[str] | None = None) -> int:
                 args.val_anchors,
                 val_rng,
                 think_end_pos=int(v_rec.get("think_end_pos", -1)),
-                stratify_think_answer=not args.no_stratify_think_answer,
+                stratify_think_answer=not args.val_no_stratify_think_answer,
             )
             if not v_anchors:
                 continue
@@ -3082,7 +3187,7 @@ def run_training_cli(argv: list[str] | None = None) -> int:
                 f"p0={val0['serve_slot0_p1']:.4f} ytree_p0={val0['serve_slot0_ytree']:.4f} "
                 f"oracle_p0={val0['oracle_slot0_p1']:.4f} agree0={val0['slot0_top1_agree']:.4f} "
                 f"conf_mae={val0['conf_mae']:.4f} slots={val0['serve_slot_p1s']} "
-                f"phase_p0={val0['by_phase_p0']} ({dt_v:.1f}s)\n"
+                f"phase_p0={val0['by_phase_p0']} phase_tok={val0['by_phase_tok_per_step']} ({dt_v:.1f}s)\n"
                 f"     domains (p0/tok_step): {dom_summary}",
                 flush=True,
             )
@@ -3105,6 +3210,9 @@ def run_training_cli(argv: list[str] | None = None) -> int:
             md["val_serve_tok_per_step"] = f"{val_res['serve_tok_per_step']:.5f}"
             md["val_serve_slot0_p1"] = f"{val_res['serve_slot0_p1']:.5f}"
             md["stock_serve_tok_per_step"] = f"{stock_val_tok_step:.5f}"
+            ph_tok = val_res.get("by_phase_tok_per_step", {})
+            if "think" in ph_tok:
+                md["val_think_tok_per_step"] = f"{ph_tok['think']:.5f}"
         return md
 
     def _maybe_eval_and_checkpoint(step_num: int, is_final: bool = False) -> None:
@@ -3141,6 +3249,7 @@ def run_training_cli(argv: list[str] | None = None) -> int:
                 f"p0={val_m['serve_slot0_p1']:.4f} ytree_p0={val_m['serve_slot0_ytree']:.4f} "
                 f"agree0={val_m['slot0_top1_agree']:.4f} conf_mae={val_m['conf_mae']:.4f} "
                 f"slots={val_m['serve_slot_p1s']} phase_p0={val_m['by_phase_p0']} "
+                f"phase_tok={val_m['by_phase_tok_per_step']} "
                 f"({time.monotonic() - t_ev:.1f}s){tag}\n"
                 f"     domains (p0/tok_step): {dom_summary}",
                 flush=True,
@@ -3164,6 +3273,7 @@ def run_training_cli(argv: list[str] | None = None) -> int:
 
     optimizer.zero_grad()
     micro_in_accum = 0
+    accum_weight_sum = 0.0
     opt_step = 0
     last_eval_step = 0
     accum_log: dict[str, float] = defaultdict(float)
@@ -3184,11 +3294,20 @@ def run_training_cli(argv: list[str] | None = None) -> int:
                 }
             else:
                 assert extractor is not None
-                anchors = sample_response_anchors(
+                eff_na = compute_effective_num_anchors(
                     item["prompt_len"],
                     len(item["token_ids"]),
                     dfly_cfg.block_size,
                     args.num_anchors,
+                    scale_by_len=args.scale_anchors_by_len,
+                    min_anchors=args.min_anchors,
+                    ref_response_tokens=args.anchor_ref_tokens,
+                )
+                anchors = sample_response_anchors(
+                    item["prompt_len"],
+                    len(item["token_ids"]),
+                    dfly_cfg.block_size,
+                    eff_na,
                     rng,
                     think_end_pos=int(item.get("think_end_pos", -1)),
                     stratify_think_answer=not args.no_stratify_think_answer,
@@ -3207,32 +3326,40 @@ def run_training_cli(argv: list[str] | None = None) -> int:
                     num_slots=dfly_cfg.logit_correction_num_slots,
                 )
 
+            seq_rel_w = (
+                (float(pack["num_blocks"]) / max(1.0, mean_anchor_norm))
+                if args.scale_anchors_by_len
+                else 1.0
+            )
             m = train_step_on_sequence_features(
                 model,
                 loss_fn,
                 pack,
                 anchor_chunk=args.anchor_chunk,
-                grad_accum_scale=1.0 / float(args.grad_accum),
+                grad_accum_scale=seq_rel_w / float(args.grad_accum),
                 global_step=opt_step,
             )
             for k, v in m.items():
-                accum_log[k] += v / float(args.grad_accum)
+                accum_log[k] += v * seq_rel_w
+            accum_weight_sum += seq_rel_w
             micro_in_accum += 1
 
             if micro_in_accum >= args.grad_accum:
                 ost = optimizer.step()
                 optimizer.zero_grad()
                 opt_step += 1
+                w_denom = max(1e-6, accum_weight_sum)
                 micro_in_accum = 0
+                accum_weight_sum = 0.0
 
                 if rank == 0:
                     dt = time.monotonic() - t0
                     print(
                         f"[step {opt_step:04d}/{est_opt_steps:04d} ep={epoch+1}] "
-                        f"loss={accum_log['loss']:.4f} dist={accum_log['distill_loss']:.4f} "
-                        f"conf={accum_log['conf_bce']:.4f} "
-                        f"serve_E[tok/step]={accum_log['serve_tok_per_step']:.3f} "
-                        f"p0={accum_log['serve_slot0_p1']:.3f} "
+                        f"loss={accum_log['loss'] / w_denom:.4f} dist={accum_log['distill_loss'] / w_denom:.4f} "
+                        f"conf={accum_log['conf_bce'] / w_denom:.4f} "
+                        f"serve_E[tok/step]={accum_log['serve_tok_per_step'] / w_denom:.3f} "
+                        f"p0={accum_log['serve_slot0_p1'] / w_denom:.3f} "
                         f"lr={ost['lr']:.2e} gnorm={ost['grad_norm']:.3f} ({dt:.1f}s)",
                         flush=True,
                     )
