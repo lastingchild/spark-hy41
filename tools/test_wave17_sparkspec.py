@@ -1731,6 +1731,37 @@ def test_gate3_zero_repooling_topologies_and_av_min_drafts() -> None:
     assert float(av_out[0, 5].item()) > float(conf_probs[0, 5].item())
     assert float(av_out[0, 5].item()) <= float(conf_probs[0, 0].item()) + 1e-6
     assert torch.equal(av_out[1], conf_probs[1])
+    # Verify cumprod survival boost is visible to AdaptiveVerification (not shadowed at cols 5..6)
+    lin_surv = torch.cumprod(conf_probs[0], dim=0)
+    tree_surv = torch.cumprod(av_out[0], dim=0)
+    assert int((tree_surv >= 0.08).sum().item()) > int((lin_surv >= 0.08).sum().item()), (
+        f"Tree AV cumprod boost failed: lin={lin_surv.tolist()} tree={tree_surv.tolist()}"
+    )
+    # Verify width-31 CopyDrafter mixed-batch shape & cols 7..30 preservation (Phase-1 Critical #1)
+    conf_31 = torch.zeros((2, 31), dtype=torch.float32)
+    conf_31[:, :7] = conf_probs
+    conf_31[1, 7:18] = 0.91
+    copy_state = torch.zeros((16, 2), dtype=torch.int32)
+    copy_state[1, 1] = 18
+    av_out_31 = mgr.propose_from_dfly(
+        draft_toks,
+        ru_toks,
+        margins,
+        conf_31,
+        True,
+        idx_map,
+        next_pref,
+        temp_gpu,
+        top3_ids=top3_ids,
+        top3_margins=top3_margins,
+        alt1_ids=alt1_ids,
+        alt1_margins=alt1_margins,
+        copy_int_state=copy_state,
+        idx_mapping_np=np.array([0, 1], dtype=np.int32),
+        return_av_conf=True,
+    )
+    assert av_out_31 is not None and av_out_31.shape == (2, 31)
+    assert torch.equal(av_out_31[1, 7:31], conf_31[1, 7:31])
 
     seen_topos: set[int] = set()
     bush_mod4s: set[int] = set()

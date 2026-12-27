@@ -1787,7 +1787,7 @@ def test_wave12_decode_final_tune_ops(device: torch.device) -> None:
         assert torch.isneginf(pack_dead[:, 0]).all().item() and torch.isneginf(pack_dead[:, 2]).all().item()
 
     # 1b. Wave 17 SparkSpec zero-copy 2B (`local_base` [B, V_loc] vs `low` [2B, 128]) + bush Step-0/Step-1 pack ops:
-    for b_base in (1, 2, 3, 4, 8):
+    for b_base in (1, 2, 3, 4, 8, 9, 17, 32):
         b2 = 2 * b_base
         low_2b = torch.randn((b2, 128), dtype=torch.bfloat16, device=device)
         base_1b = torch.randn((b_base, v_loc), dtype=torch.bfloat16, device=device)
@@ -1810,16 +1810,18 @@ def test_wave12_decode_final_tune_ops(device: torch.device) -> None:
     g8 = torch.full((3, 32), -float("inf"), dtype=torch.float32, device=device)
     id_sentinel_f = torch.tensor([0x7FFFFFFF], dtype=torch.int32, device=device).view(torch.float32).item()
     g8[:, 1::2] = id_sentinel_f
-    for row_i, pairs in enumerate(
-        [
-            [(9.5, 100), (8.25, 250), (8.25, 190), (7.0, 60500)],
-            [(5.0, 42), (4.5, 60450)],
-            [(6.0, 77), (5.5, 88), (5.0, 99)],
-        ]
-    ):
-        for ci, (val_f, tok_i) in enumerate(pairs):
+    # Populate BOTH rank-0 (cols 0..15) and rank-1 (cols 16..31) with cross-rank tie-breaks
+    for row_i, r0_pairs, r1_pairs in [
+        (0, [(9.5, 100), (8.25, 250)], [(8.25, 190), (7.0, 60500)]),
+        (1, [(5.0, 42)], [(5.0, 60450), (4.5, 60451)]),
+        (2, [(6.0, 77), (5.5, 88)], [(5.0, 99)]),
+    ]:
+        for ci, (val_f, tok_i) in enumerate(r0_pairs):
             g8[row_i, 2 * ci] = val_f
             g8[row_i, 2 * ci + 1] = torch.tensor([tok_i], dtype=torch.int32, device=device).view(torch.float32).item()
+        for ci, (val_f, tok_i) in enumerate(r1_pairs):
+            g8[row_i, 16 + 2 * ci] = val_f
+            g8[row_i, 16 + 2 * ci + 1] = torch.tensor([tok_i], dtype=torch.int32, device=device).view(torch.float32).item()
     prev_o = torch.zeros((3,), dtype=torch.int64, device=device)
     draft_o = torch.full((4, 7), -1, dtype=torch.int64, device=device)
     top2_i = torch.full((4, 7), -1, dtype=torch.int64, device=device)
@@ -1831,11 +1833,19 @@ def test_wave12_decode_final_tune_ops(device: torch.device) -> None:
     )
     assert draft_o[:3, 0].tolist() == [100, 42, -1]
     assert top2_i[:3, 0].tolist() == [190, 60450, -1]
-    assert top3_i[:3].tolist() == [250, -1, -1]
+    assert top3_i[:3].tolist() == [250, 60451, -1]
+    assert abs(float(top2_m[0, 0].item()) - 1.25) < 1e-5
+    assert abs(float(top3_m[0].item()) - 1.25) < 1e-5
+    assert abs(float(top2_m[1, 0].item()) - 0.0) < 1e-5
+    assert abs(float(top3_m[1].item()) - 0.5) < 1e-5
+    # Verify cross-rank lowest-ID tie-break and margin in dfly_extract_alt1_top2_pack
+    g2_tp = torch.cat([g8[:, :4], g8[:, 16:20]], dim=1).contiguous()
     alt1_i = torch.full((4,), -1, dtype=torch.int64, device=device)
     alt1_m = torch.zeros((4,), dtype=torch.float32, device=device)
-    torch.ops.hy41_sm121.dfly_extract_alt1_top2_pack(g8[:, :8].contiguous(), act_b, alt1_i, alt1_m)
+    torch.ops.hy41_sm121.dfly_extract_alt1_top2_pack(g2_tp, act_b, alt1_i, alt1_m)
     assert alt1_i[:3].tolist() == [100, 42, -1]
+    assert abs(float(alt1_m[0].item()) - 1.25) < 1e-5
+    assert abs(float(alt1_m[1].item()) - 0.0) < 1e-5
 
     # 2. `router_gemm_topk16_512_bf16` 64-CTA (BM=16, BN=8) full-48-SM 0-ULP batch invariance (`M=1..64`)
     rw = (torch.randn((512, 3072), dtype=torch.float32, device=device) * 0.04).to(torch.bfloat16).contiguous()

@@ -498,17 +498,59 @@ def _propose_sparkspec_tree_kernel(
         c4 = tl.load(conf_in_ptr + req * conf_in_stride + 4)
         c5 = tl.load(conf_in_ptr + req * conf_in_stride + 5)
         c6 = tl.load(conf_in_ptr + req * conf_in_stride + 6)
-        best_b1 = tl.maximum(u_a0, u_deep)
-        best_b2 = tl.maximum(u_a1, u_b0)
-        eff5 = tl.minimum(c0, tl.maximum(c5, best_b1))
-        eff6 = tl.minimum(c0, tl.maximum(c6, best_b2))
-        tl.store(av_conf_out_ptr + req * av_conf_stride + 0, c0)
-        tl.store(av_conf_out_ptr + req * av_conf_stride + 1, c1)
-        tl.store(av_conf_out_ptr + req * av_conf_stride + 2, c2)
-        tl.store(av_conf_out_ptr + req * av_conf_stride + 3, c3)
-        tl.store(av_conf_out_ptr + req * av_conf_stride + 4, c4)
-        tl.store(av_conf_out_ptr + req * av_conf_stride + 5, eff5)
-        tl.store(av_conf_out_ptr + req * av_conf_stride + 6, eff6)
+        g0 = tl.minimum(tl.maximum(c0, 0.0), 1.0)
+        g1 = g0 * tl.minimum(tl.maximum(c1, 0.0), 1.0)
+        g2 = g1 * tl.minimum(tl.maximum(c2, 0.0), 1.0)
+        g3 = g2 * tl.minimum(tl.maximum(c3, 0.0), 1.0)
+        g4 = g3 * tl.minimum(tl.maximum(c4, 0.0), 1.0)
+        g5 = g4 * tl.minimum(tl.maximum(c5, 0.0), 1.0)
+        g6 = g5 * tl.minimum(tl.maximum(c6, 0.0), 1.0)
+
+        best_b1 = tl.minimum(g0, tl.maximum(u_a0, u_deep))
+        best_b2 = tl.minimum(g0, tl.maximum(u_a1, u_b0))
+
+        t1 = best_b1
+        n1 = tl.maximum(g1, t1)
+        t1 = tl.minimum(g1, t1)
+        n2 = tl.maximum(g2, t1)
+        t1 = tl.minimum(g2, t1)
+        n3 = tl.maximum(g3, t1)
+        t1 = tl.minimum(g3, t1)
+        n4 = tl.maximum(g4, t1)
+        t1 = tl.minimum(g4, t1)
+        n5 = tl.maximum(g5, t1)
+        t1 = tl.minimum(g5, t1)
+        n6 = tl.maximum(g6, t1)
+        g1, g2, g3, g4, g5, g6 = n1, n2, n3, n4, n5, n6
+
+        t2 = best_b2
+        n1 = tl.maximum(g1, t2)
+        t2 = tl.minimum(g1, t2)
+        n2 = tl.maximum(g2, t2)
+        t2 = tl.minimum(g2, t2)
+        n3 = tl.maximum(g3, t2)
+        t2 = tl.minimum(g3, t2)
+        n4 = tl.maximum(g4, t2)
+        t2 = tl.minimum(g4, t2)
+        n5 = tl.maximum(g5, t2)
+        t2 = tl.minimum(g5, t2)
+        n6 = tl.maximum(g6, t2)
+        g1, g2, g3, g4, g5, g6 = n1, n2, n3, n4, n5, n6
+
+        ec0 = g0
+        ec1 = tl.where(g0 > 1e-6, tl.minimum(1.0, g1 / tl.maximum(g0, 1e-6)), 0.0)
+        ec2 = tl.where(g1 > 1e-6, tl.minimum(1.0, g2 / tl.maximum(g1, 1e-6)), 0.0)
+        ec3 = tl.where(g2 > 1e-6, tl.minimum(1.0, g3 / tl.maximum(g2, 1e-6)), 0.0)
+        ec4 = tl.where(g3 > 1e-6, tl.minimum(1.0, g4 / tl.maximum(g3, 1e-6)), 0.0)
+        ec5 = tl.where(g4 > 1e-6, tl.minimum(1.0, g5 / tl.maximum(g4, 1e-6)), 0.0)
+        ec6 = tl.where(g5 > 1e-6, tl.minimum(1.0, g6 / tl.maximum(g5, 1e-6)), 0.0)
+        tl.store(av_conf_out_ptr + req * av_conf_stride + 0, ec0)
+        tl.store(av_conf_out_ptr + req * av_conf_stride + 1, ec1)
+        tl.store(av_conf_out_ptr + req * av_conf_stride + 2, ec2)
+        tl.store(av_conf_out_ptr + req * av_conf_stride + 3, ec3)
+        tl.store(av_conf_out_ptr + req * av_conf_stride + 4, ec4)
+        tl.store(av_conf_out_ptr + req * av_conf_stride + 5, ec5)
+        tl.store(av_conf_out_ptr + req * av_conf_stride + 6, ec6)
 
 
 # =============================================================================
@@ -814,11 +856,10 @@ def _pair_row_first_argmax(
         i_r = tl.load(base + r * PAIR_WIDTH + 1, mask=valid, other=0.0).to(tl.int32)
         a_nan = best_v != best_v
         b_nan = v_r != v_r
-        keep = (a_nan & ((~b_nan) | (best_i < i_r))) | (
+        keep = (
             (~a_nan)
-            & (~b_nan)
-            & ((best_v > v_r) | ((best_v == v_r) & (best_i < i_r)))
-        )
+            & (b_nan | (best_v > v_r) | ((best_v == v_r) & (best_i < i_r)))
+        ) | (a_nan & b_nan & (best_i < i_r))
         best_v = tl.where(keep, best_v, v_r)
         best_i = tl.where(keep, best_i, i_r)
     return best_i.to(tl.int64)
@@ -936,7 +977,7 @@ def _greedy_multisib_tp_local_verify_kernel(
             if moved & (n_moves < 3):
                 tl.store(move_src_ptr + req * 3 + n_moves, win_row)
                 tl.store(move_dst_ptr + req * 3 + n_moves, next_acc)
-            n_moves = tl.where(moved, n_moves + 1, n_moves)
+            n_moves = tl.where(moved, tl.minimum(n_moves + 1, 3), n_moves)
 
         cur = win_row
         acc = next_acc
@@ -1511,7 +1552,7 @@ def _multisib_tp_local_verify_kernel(
             if moved & (n_moves < 3):
                 tl.store(move_src_ptr + req * 3 + n_moves, win_row)
                 tl.store(move_dst_ptr + req * 3 + n_moves, next_acc)
-            n_moves = tl.where(moved, n_moves + 1, n_moves)
+            n_moves = tl.where(moved, tl.minimum(n_moves + 1, 3), n_moves)
 
         cur = win_row
         acc = next_acc
@@ -2316,6 +2357,7 @@ def _sparkspec_full_walk_kernel(
     move_dst_ptr,
     terminal_row_ptr,
     mask_toks_ptr,          # int32 [num_reqs, 4]
+    fb_tok_ptr,             # int32 [num_reqs]
     logits_ptr,
     logits_stride,
     local_max_ptr,
@@ -2366,6 +2408,7 @@ def _sparkspec_full_walk_kernel(
     tm1 = tl.zeros((), dtype=tl.int32) - 1
     tm2 = tl.zeros((), dtype=tl.int32) - 1
     tm3 = tl.zeros((), dtype=tl.int32) - 1
+    fb_tok = tl.zeros((), dtype=tl.int32) - 1
     alive = n_nodes > 0
     tl.store(accepted_nodes_ptr + req * nodes_stride + 0, 0)
 
@@ -2446,10 +2489,25 @@ def _sparkspec_full_walk_kernel(
         tl.store(sampled_ptr + req * sampled_stride + acc, emit_tok, mask=step_ok)
 
         rej_here = alive & (~step_ok) & (~is_greedy)
-        tm0 = tl.where(rej_here & has0, c0, tm0)
-        tm1 = tl.where(rej_here & has1, c1, tm1)
-        tm2 = tl.where(rej_here & has2, c2, tm2)
-        tm3 = tl.where(rej_here & has3, c3, tm3)
+        f0 = has0 & (l0 > -float("inf"))
+        f1 = has1 & (l1 > -float("inf"))
+        f2 = has2 & (l2 > -float("inf"))
+        f3 = has3 & (l3 > -float("inf"))
+        tm0 = tl.where(rej_here & f0, c0, tm0)
+        tm1 = tl.where(rej_here & f1, c1, tm1)
+        tm2 = tl.where(rej_here & f2, c2, tm2)
+        tm3 = tl.where(rej_here & f3, c3, tm3)
+        fb_v = tl.where(f0, l0, -float("inf"))
+        fb_c = tl.where(f0, c0, -1)
+        take_f1 = f1 & (l1 > fb_v)
+        fb_v = tl.where(take_f1, l1, fb_v)
+        fb_c = tl.where(take_f1, c1, fb_c)
+        take_f2 = f2 & (l2 > fb_v)
+        fb_v = tl.where(take_f2, l2, fb_v)
+        fb_c = tl.where(take_f2, c2, fb_c)
+        take_f3 = f3 & (l3 > fb_v)
+        fb_c = tl.where(take_f3, c3, fb_c)
+        fb_tok = tl.where(rej_here, fb_c, fb_tok)
 
         next_acc = tl.where(step_ok, acc + 1, acc)
         tl.store(accepted_nodes_ptr + req * nodes_stride + next_acc, win_row, mask=step_ok)
@@ -2457,7 +2515,7 @@ def _sparkspec_full_walk_kernel(
         if moved & (n_moves < 3):
             tl.store(move_src_ptr + req * 3 + n_moves, win_row)
             tl.store(move_dst_ptr + req * 3 + n_moves, next_acc)
-        n_moves = tl.where(moved, n_moves + 1, n_moves)
+        n_moves = tl.where(moved, tl.minimum(n_moves + 1, 3), n_moves)
 
         cur = win_row
         acc = next_acc
@@ -2468,6 +2526,7 @@ def _sparkspec_full_walk_kernel(
     tl.store(mask_toks_ptr + req * 4 + 1, tm1)
     tl.store(mask_toks_ptr + req * 4 + 2, tm2)
     tl.store(mask_toks_ptr + req * 4 + 3, tm3)
+    tl.store(fb_tok_ptr + req, fb_tok)
     tl.store(num_sampled_ptr + req, acc + 1)
     tl.store(off_trunk_moves_ptr + req, n_moves)
 
@@ -2550,7 +2609,7 @@ def _sparkspec_full_gumbel_reduce_kernel(
     block_max_ptr,
     block_arg_ptr,
     blk_stride,
-    mask_toks_ptr,
+    fb_tok_ptr,
     vocab_num_blocks,
     PADDED_BLOCKS: tl.constexpr,
 ):
@@ -2567,11 +2626,7 @@ def _sparkspec_full_gumbel_reduce_kernel(
     best_blk = tl.where(best_val > -float("inf"), best_blk, 0)
     tok = tl.load(block_arg_ptr + req * blk_stride + best_blk).to(tl.int64)
     if best_val == -float("inf"):
-        m3 = tl.load(mask_toks_ptr + req * 4 + 3).to(tl.int64)
-        m2 = tl.load(mask_toks_ptr + req * 4 + 2).to(tl.int64)
-        m1 = tl.load(mask_toks_ptr + req * 4 + 1).to(tl.int64)
-        m0 = tl.load(mask_toks_ptr + req * 4 + 0).to(tl.int64)
-        fb = tl.where(m3 >= 0, m3, tl.where(m2 >= 0, m2, tl.where(m1 >= 0, m1, m0)))
+        fb = tl.load(fb_tok_ptr + req).to(tl.int64)
         tok = tl.where(fb >= 0, fb, 0)
     acc = tl.load(num_sampled_ptr + req) - 1
     if acc >= 0:
@@ -2823,7 +2878,7 @@ class Hy41YTreeManager:
             (max_num_reqs, 7), dtype=torch.float32, device=device
         )
         self.av_conf_scratch = torch.zeros(
-            (max_num_reqs, max(7, num_draft_steps)),
+            (max_num_reqs, max(7, num_draft_steps, max_verify_steps)),
             dtype=torch.float32,
             device=device,
         )
@@ -2909,6 +2964,9 @@ class Hy41YTreeManager:
         )
         self._stoch_mask_toks = torch.full(
             (YTREE_MAX_REQS, 4), -1, dtype=torch.int32, device=device
+        )
+        self._stoch_fb_tok = torch.full(
+            (YTREE_MAX_REQS,), -1, dtype=torch.int32, device=device
         )
 
         self._caches_bound = False
@@ -3233,7 +3291,20 @@ class Hy41YTreeManager:
         has_av_out = bool(
             return_av_conf and has_conf_head and confidence_probs is not None
         )
-        av_out = self.av_conf_scratch[:num_reqs] if has_av_out else conf_in
+        if has_av_out:
+            av_cols = int(confidence_probs.shape[1])
+            if av_cols > int(self.av_conf_scratch.shape[1]):
+                self.av_conf_scratch = torch.zeros(
+                    (self.max_num_reqs, av_cols),
+                    dtype=torch.float32,
+                    device=self.device,
+                )
+            av_out = self.av_conf_scratch.view(-1)[: num_reqs * av_cols].view(
+                num_reqs, av_cols
+            )
+            av_out.copy_(confidence_probs[:num_reqs])
+        else:
+            av_out = conf_in
         has_copy_state = copy_int_state is not None
 
         _propose_sparkspec_tree_kernel[(num_reqs,)](
@@ -3458,8 +3529,8 @@ class Hy41YTreeManager:
         max_depth = self.num_draft_steps if is_tree else self.max_verify_steps
         out_cols = self.max_verify_steps + 1
 
-        sampled = input_batch.cu_num_logits.new_empty(
-            (num_reqs, out_cols), dtype=torch.int64
+        sampled = input_batch.cu_num_logits.new_full(
+            (num_reqs, out_cols), -1, dtype=torch.int64
         )
         num_sampled = input_batch.cu_num_logits.new_empty(
             (num_reqs,), dtype=torch.int32
@@ -3790,8 +3861,8 @@ class Hy41YTreeManager:
         blk_stride = self._local_stoch_bmax.stride(0)
 
         out_cols = self.max_verify_steps + 1
-        sampled = input_batch.cu_num_logits.new_empty(
-            (num_reqs, out_cols), dtype=torch.int64
+        sampled = input_batch.cu_num_logits.new_full(
+            (num_reqs, out_cols), -1, dtype=torch.int64
         )
         num_sampled = input_batch.cu_num_logits.new_empty(
             (num_reqs,), dtype=torch.int32
@@ -4097,6 +4168,7 @@ class Hy41YTreeManager:
             move_dst,
             self._stoch_term_row,
             self._stoch_mask_toks,
+            self._stoch_fb_tok,
             processed_logits,
             processed_logits.stride(0),
             self._stoch_max,
@@ -4140,7 +4212,7 @@ class Hy41YTreeManager:
             self._stoch_blk_max,
             self._stoch_blk_arg,
             self._stoch_blk_max.stride(0),
-            self._stoch_mask_toks,
+            self._stoch_fb_tok,
             num_blocks,
             PADDED_BLOCKS=triton.next_power_of_2(num_blocks),
         )

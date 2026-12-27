@@ -3033,10 +3033,10 @@ __global__ __launch_bounds__(64) void dfly_combine_top2_pack_kernel(
     const int32_t ia = __float_as_int(row_g[r * 4 + 1]);
     const float vb = row_g[r * 4 + 2];
     const int32_t ib = __float_as_int(row_g[r * 4 + 3]);
-    if (ia < 0x7fffffff) {
+    if (ia >= 0 && ia < 0x7fffffff) {
       top2_insert(v1, i1, v2, i2, va, ia);
     }
-    if (ib < 0x7fffffff) {
+    if (ib >= 0 && ib < 0x7fffffff) {
       top2_insert(v1, i1, v2, i2, vb, ib);
     }
   }
@@ -3081,10 +3081,10 @@ __global__ __launch_bounds__(64) void dfly_extract_alt1_top2_pack_kernel(
     const int32_t ia = __float_as_int(row_g[r * 4 + 1]);
     const float vb = row_g[r * 4 + 2];
     const int32_t ib = __float_as_int(row_g[r * 4 + 3]);
-    if (ia < 0x7fffffff) {
+    if (ia >= 0 && ia < 0x7fffffff) {
       top2_insert(v1, i1, v2, i2, va, ia);
     }
-    if (ib < 0x7fffffff) {
+    if (ib >= 0 && ib < 0x7fffffff) {
       top2_insert(v1, i1, v2, i2, vb, ib);
     }
   }
@@ -6545,7 +6545,7 @@ void dfly_extract_alt1_top2_pack(
               "dfly_extract_alt1_top2_pack requires CUDA tensors");
   TORCH_CHECK(gathered_pack.dim() == 2 && gathered_pack.stride(1) == 1 &&
                   gathered_pack.scalar_type() == at::kFloat &&
-                  (gathered_pack.size(1) % 4 == 0),
+                  gathered_pack.size(1) > 0 && (gathered_pack.size(1) % 4 == 0),
               "dfly_extract_alt1_top2_pack expects [B, 4*TP] FP32 gathered_pack");
   const int64_t batch = gathered_pack.size(0);
   if (batch <= 0) {
@@ -6589,7 +6589,7 @@ void dfly_combine_top8_bush_step0_pack(
               "dfly_combine_top8_bush_step0_pack requires CUDA tensors");
   TORCH_CHECK(gathered_pack.dim() == 2 && gathered_pack.stride(1) == 1 &&
                   gathered_pack.scalar_type() == at::kFloat &&
-                  (gathered_pack.size(1) % 16 == 0),
+                  gathered_pack.size(1) > 0 && (gathered_pack.size(1) % 16 == 0),
               "dfly_combine_top8_bush_step0_pack expects [B, 16*TP] FP32 gathered_pack");
   const int64_t batch = gathered_pack.size(0);
   if (batch <= 0) {
@@ -14372,12 +14372,13 @@ void dfly_out_proj_add_top2_ptpc_bf16(
   TORCH_CHECK(w_scale.is_contiguous() && w_scale.numel() == local_vocab &&
                   w_scale.scalar_type() == at::kFloat,
               "dfly_out_proj_add_top2_ptpc_bf16 expects contiguous FP32 w_scale [V_local]");
-  const int64_t base_rows = local_base.size(0);
   TORCH_CHECK(local_base.dim() == 2 &&
-                  (base_rows == batch || (base_rows > 0 && 2 * base_rows == batch)) &&
+                  (local_base.size(0) == batch ||
+                   (local_base.size(0) > 0 && 2 * local_base.size(0) == batch)) &&
                   local_base.size(1) >= valid_vocab && local_base.stride(1) == 1 &&
                   local_base.scalar_type() == at::kBFloat16,
               "dfly_out_proj_add_top2_ptpc_bf16 expects BF16 local_base [B or B/2, V_local]");
+  const int64_t base_rows = local_base.size(0);
   const int64_t tiles_b16 = (batch + 15) / 16;
   const int64_t req_cnt = (batch == 1) ? 1 : tiles_b16;
   TORCH_CHECK(cta_scratch.is_contiguous() && cta_scratch.scalar_type() == at::kFloat &&
