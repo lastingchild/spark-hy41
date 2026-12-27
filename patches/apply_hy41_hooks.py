@@ -2954,6 +2954,25 @@ def patch_sm121_layer_kernels(vllm_root: Path) -> None:
     )
     _patch_once(
         p_hmoe,
+        "SPARK_HY41_HUMMING_NO_STREAM_K",
+        "        self.compute_config_str = json.dumps(self.compute_config)\n"
+        "        self.w13_tuning_config_str = json.dumps(self.w13_tuning_config)\n"
+        "        self.w2_tuning_config_str = json.dumps(self.w2_tuning_config)",
+        "        import copy as _hy41_copy\n"
+        "        import os as _hy41_os\n"
+        "        if _hy41_os.environ.get('SPARK_HY41_HUMMING_NO_STREAM_K', '1') == '1':\n"
+        "            for _attr in ('w13_tuning_config', 'w2_tuning_config'):\n"
+        "                _rows = _hy41_copy.deepcopy(getattr(self, _attr))\n"
+        "                for _row in _rows:\n"
+        "                    if isinstance(_row, (list, tuple)) and len(_row) >= 3 and isinstance(_row[2], dict):\n"
+        "                        _row[2]['use_stream_k'] = False\n"
+        "                setattr(self, _attr, _rows)\n"
+        "        self.compute_config_str = json.dumps(self.compute_config)\n"
+        "        self.w13_tuning_config_str = json.dumps(self.w13_tuning_config)\n"
+        "        self.w2_tuning_config_str = json.dumps(self.w2_tuning_config)",
+    )
+    _patch_once(
+        p_hmoe,
         "_MOE_PREFILL_WIN_M",
         "    def _workspace_shapes(self, M: int, topk: int, activation: MoEActivation):\n"
         "        buffer_metas, required_buffers = self.get_buffer_metas(M, topk, activation)",

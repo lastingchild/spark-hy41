@@ -651,6 +651,14 @@ def test_pillar4_and_bughunt_collectives_alignment_and_dockerfile() -> None:
     assert "self._ex_parity ^= 1" in sparknet_patch
     assert "self._ex_p2p_cursor + aligned" not in sparknet_patch
 
+    # 5. Verify Humming W4A16 MoE Stream-K BF16 atomicAdd corruption fix is wired with deepcopy
+    hooks_src = (REPO_ROOT / "patches" / "apply_hy41_hooks.py").read_text(encoding="utf-8")
+    assert "SPARK_HY41_HUMMING_NO_STREAM_K" in hooks_src
+    assert "_hy41_copy.deepcopy(getattr(self, _attr))" in hooks_src
+    assert "_row[2]['use_stream_k'] = False" in hooks_src
+    tp2_src = (REPO_ROOT / "scripts" / "tp2.sh").read_text(encoding="utf-8")
+    assert 'SPARK_HY41_HUMMING_NO_STREAM_K="${SPARK_HY41_HUMMING_NO_STREAM_K:-1}"' in tp2_src
+
     print(
         "[PASS] Pillar 4 & Bug-Hunt: Async SP AllGather, 16B .clone() rank-symmetry, "
         "0-leak DirectMesh RS + roce_add_sys_bf16_v4, Dockerfile symbols & ctx=4096 warmup"
