@@ -17867,6 +17867,8 @@ void linear_w8a8_ptpc_res_bf16_hy41(
     const c10::optional<at::Tensor>& bias,
     const c10::optional<at::Tensor>& residual,
     at::Tensor& out) {
+  TORCH_CHECK(x_fp8.dim() == 2 && weight_fp8.dim() == 2,
+              "linear_w8a8_ptpc_res_bf16_hy41 requires 2D x_fp8 and weight_fp8");
   const int64_t M = x_fp8.size(0);
   if (M <= 0) return;
   TORCH_CHECK(x_fp8.is_cuda() && x_scale.is_cuda() && weight_fp8.is_cuda() &&
@@ -17923,15 +17925,15 @@ void linear_w8a8_ptpc_res_bf16_hy41(
       out_beg + ((M > 1 ? static_cast<size_t>(M - 1) * static_cast<size_t>(out.stride(0)) : 0u) +
                  static_cast<size_t>(N)) *
                     sizeof(__nv_bfloat16);
-  const uintptr_t res_beg = reinterpret_cast<uintptr_t>(res_t.data_ptr());
-  const uintptr_t res_end =
-      res_beg + ((M > 1 ? static_cast<size_t>(M - 1) * static_cast<size_t>(res_t.stride(0)) : 0u) +
-                 static_cast<size_t>(N)) *
-                    sizeof(__nv_bfloat16);
-  const bool exact_inplace =
-      (res_beg == out_beg) && (M == 1 || res_t.stride(0) == out.stride(0));
-  TORCH_CHECK(exact_inplace || ranges_disjoint_hy41(res_beg, res_end, out_beg, out_end),
-              "linear_w8a8_ptpc_res_bf16_hy41 residual and out must match identically or be disjoint");
+  if (&res_t != &out) {
+    const uintptr_t res_beg = reinterpret_cast<uintptr_t>(res_t.data_ptr());
+    const uintptr_t res_end =
+        res_beg + ((M > 1 ? static_cast<size_t>(M - 1) * static_cast<size_t>(res_t.stride(0)) : 0u) +
+                   static_cast<size_t>(N)) *
+                      sizeof(__nv_bfloat16);
+    TORCH_CHECK(ranges_disjoint_hy41(res_beg, res_end, out_beg, out_end),
+                "linear_w8a8_ptpc_res_bf16_hy41 explicit residual must be disjoint from out (pass residual=None for in-place)");
+  }
 
   const uintptr_t x_beg = reinterpret_cast<uintptr_t>(x_fp8.data_ptr());
   const uintptr_t x_end =
@@ -18181,6 +18183,7 @@ void mla_uk_cat_w8a8_bf16_hy41(
     const at::Tensor& w_uk_scale,
     at::Tensor& scratch_u8,
     at::Tensor& out_q_cat) {
+  TORCH_CHECK(q.dim() == 3, "mla_uk_cat_w8a8_bf16_hy41 requires 3D q [M, H, 256]");
   const int64_t M = q.size(0);
   if (M <= 0) return;
   const int64_t H = q.size(1);
@@ -18481,6 +18484,7 @@ void mla_uv_w8a8_bf16_hy41(
     const at::Tensor& w_uv_scale,
     at::Tensor& scratch_u8,
     at::Tensor& out) {
+  TORCH_CHECK(x.dim() == 3, "mla_uv_w8a8_bf16_hy41 requires 3D x [M, H, 512]");
   const int64_t M = x.size(0);
   if (M <= 0) return;
   const int64_t H = x.size(1);
@@ -18513,14 +18517,15 @@ void mla_uv_w8a8_bf16_hy41(
   const size_t need_scr_bytes = fp8_off + sc_bytes;
   TORCH_CHECK(scratch_u8.is_contiguous() && scratch_u8.nbytes() >= need_scr_bytes,
               "mla_uv_w8a8_bf16_hy41 scratch_u8 capacity mismatch");
-  const int64_t min_out_s0 = (H == 1) ? int64_t{256} : (H * out.stride(1));
   TORCH_CHECK(out.dim() == 3 && out.size(0) == M && out.size(1) == H && out.size(2) == 256 &&
                   out.stride(2) == 1 && out.stride(0) >= 0 && out.stride(1) >= 0 &&
                   out.scalar_type() == at::kBFloat16 &&
                   (H == 1 || out.stride(1) >= 256) &&
-                  (M == 1 || out.stride(0) >= min_out_s0) &&
                   (out.stride(0) & 7) == 0 && (out.stride(1) & 7) == 0,
               "mla_uv_w8a8_bf16_hy41 expects non-overlapping 16B-aligned BF16 out [M, H, 256]");
+  const int64_t min_out_s0 = (H == 1) ? int64_t{256} : (H * out.stride(1));
+  TORCH_CHECK(M == 1 || out.stride(0) >= min_out_s0,
+              "mla_uv_w8a8_bf16_hy41 expects non-overlapping out row stride >= H * stride(1)");
 
   const uintptr_t x_beg = reinterpret_cast<uintptr_t>(x.data_ptr());
   const uintptr_t x_end =

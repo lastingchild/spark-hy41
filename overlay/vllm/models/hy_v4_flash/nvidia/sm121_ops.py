@@ -1993,18 +1993,19 @@ def _resolve_mla_w8a8_scratch_u8(
     fp8_off = (fp8_bytes + 15) & ~15
     need_bytes = fp8_off + mh * 4
     if scratch_u8 is not None:
+        if (
+            not scratch_u8.is_cuda
+            or scratch_u8.device != device
+            or not scratch_u8.is_contiguous()
+            or (int(scratch_u8.data_ptr()) & 15) != 0
+        ):
+            return None
         u8 = (
             scratch_u8
             if scratch_u8.dtype == torch.uint8
             else scratch_u8.view(torch.uint8)
         )
-        if (
-            not u8.is_cuda
-            or u8.device != device
-            or not u8.is_contiguous()
-            or u8.numel() < need_bytes
-            or (int(u8.data_ptr()) & 15) != 0
-        ):
+        if u8.numel() < need_bytes:
             return None
         return u8.reshape(-1)[:need_bytes]
     raw = _get_mla_w8a8_scratch(device, need_bytes)
@@ -2123,7 +2124,11 @@ def try_mla_uv_w8a8_bf16(
     if rows < eff_min_m or heads <= 0 or heads > 65535:
         return False
     dev = x.device
-    out_3d = out.view(rows, heads, 256) if (out.ndim == 2 and out.is_contiguous()) else out
+    out_3d = (
+        out.view(rows, heads, 256)
+        if (out.ndim == 2 and out.is_contiguous() and out.shape == (rows, heads * 256))
+        else out
+    )
     if (
         not out_3d.is_cuda
         or out_3d.device != dev
@@ -2761,6 +2766,11 @@ def maybe_quantize_indexer_onload_fp8(
                 seen_mods.add(id(mod))
                 before_bytes = int(w.numel()) * int(w.element_size())
                 method = Fp8PtpcOnlineLinearMethod()
+                # GPUModelRunner.load_model() runs after set_default_torch_dtype(bf16) exits,
+                # so OnlineLinearBase.__init__ sees torch.get_default_dtype() == float32.
+                # Pin both input_dtype and out_dtype to the module's BF16 weight dtype.
+                method.input_dtype = w.dtype
+                method.out_dtype = w.dtype
                 method.fp8_linear = init_fp8_linear_kernel(
                     activation_quant_key=method.activation_quant_key,
                     weight_quant_key=method.weight_quant_key,
@@ -2773,6 +2783,15 @@ def maybe_quantize_indexer_onload_fp8(
                 prev_attrs = {
                     aname: getattr(mod, aname, sentinel_attr)
                     for aname in (
+                        "weight",
+                        "weight_scale",
+                        "input_scale",
+                        "processed_weight_dims",
+                        "_hy41_unified_ptpc",
+                        "_hy41_w_row",
+                        "_hy41_ws_row",
+                        "_hy41_w_col",
+                        "_already_called_process_weights_after_loading",
                         "logical_widths",
                         "input_size_per_partition",
                         "output_size_per_partition",
