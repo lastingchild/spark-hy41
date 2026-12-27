@@ -2801,9 +2801,7 @@ __global__ __launch_bounds__(64) void dfly_combine_top2_pack_kernel(
   const bool has_win1 = (i1 >= 0) && (i1 < 0x7fffffff) && isfinite(v1);
   const int64_t win1 = has_win1 ? static_cast<int64_t>(i1) : 0LL;
   const bool is_act = (active_ptr[row] != 0) && has_win1;
-  if (is_act) {
-    previous_out[row] = win1;
-  }
+  previous_out[row] = win1;
   draft_tokens_out[row * draft_stride0 + step] = is_act ? win1 : -1LL;
   if (top2_id_out != nullptr) {
     const int64_t win2 =
@@ -3115,9 +3113,7 @@ __global__ __launch_bounds__(32) void dfly_combine_top8_sample_pack_kernel(
 
   if (!do_prob) {
     if (lane == 0) {
-      if (is_act) {
-        previous_out[row] = win1;
-      }
+      previous_out[row] = win1;
       draft_tokens_out[row * draft_stride0 + step] = is_act ? win1 : -1LL;
       if (top2_id_out != nullptr) {
         top2_id_out[row * top2_stride0 + step] = is_act ? win2 : -1LL;
