@@ -3148,6 +3148,104 @@ def test_wave18_phase3_fp8_alignment_ops(device: torch.device) -> None:
     print("[PASS] Wave 18 Phase 3 fused residual W8A8 & 0-B scratch-aliased Sparse W_UK/W_UV W8A8")
 
 
+def test_wave18_phase4_zero_quant_ops(device: torch.device) -> None:
+    torch.manual_seed(18400)
+
+    # 1. In-CTA SMEM mla_uk / mla_uv W8A8 kernels (M = 73 covers partial BM=32 tail).
+    m_s, h_s = 73, 4
+    q_in = (torch.randn((m_s, h_s, 256), device=device) * 0.5).to(torch.bfloat16)
+    w_uk = (torch.randn((h_s, 512, 192), device=device) * 12.0).clamp(-448, 448).to(torch.float8_e4m3fn)
+    ws_uk = (torch.rand((h_s, 512), device=device) * 0.025 + 0.004).to(torch.float32)
+    out_uk = torch.empty((m_s, h_s, 576), dtype=torch.bfloat16, device=device)
+    torch.ops.hy41_sm121.mla_uk_w8a8_smem_bm32_bn256_hy41(q_in, w_uk, ws_uk, out_uk)
+    assert torch.equal(out_uk[..., 512:], q_in[..., 192:])
+    qn_f = q_in[..., :192].float()
+    qn_sc = (qn_f.abs().amax(dim=-1, keepdim=True) / 448.0).clamp(min=1e-12)
+    qn_q = (qn_f / qn_sc).clamp(-448, 448).to(torch.float8_e4m3fn)
+    ref_uk = torch.einsum(
+        "mhk,hnk->mhn", qn_q.float() * qn_sc, w_uk.float() * ws_uk.unsqueeze(-1)
+    ).to(torch.bfloat16)
+    cos_uk = torch.nn.functional.cosine_similarity(
+        out_uk[..., :512].flatten().float(), ref_uk.flatten().float(), dim=0
+    ).item()
+    assert cos_uk > 0.9995, f"mla_uk_smem cos={cos_uk}"
+
+    x_in = (torch.randn((m_s, h_s, 512), device=device) * 0.5).to(torch.bfloat16)
+    w_uv = (torch.randn((h_s, 256, 512), device=device) * 12.0).clamp(-448, 448).to(torch.float8_e4m3fn)
+    ws_uv = (torch.rand((h_s, 256), device=device) * 0.025 + 0.004).to(torch.float32)
+    out_uv = torch.empty((m_s, h_s, 256), dtype=torch.bfloat16, device=device)
+    torch.ops.hy41_sm121.mla_uv_w8a8_smem_bm32_bn256_hy41(x_in, w_uv, ws_uv, out_uv)
+    xm_f = x_in.float()
+    xm_sc = (xm_f.abs().amax(dim=-1, keepdim=True) / 448.0).clamp(min=1e-12)
+    xm_q = (xm_f / xm_sc).clamp(-448, 448).to(torch.float8_e4m3fn)
+    ref_uv = torch.einsum(
+        "mhk,hnk->mhn", xm_q.float() * xm_sc, w_uv.float() * ws_uv.unsqueeze(-1)
+    ).to(torch.bfloat16)
+    cos_uv = torch.nn.functional.cosine_similarity(
+        out_uv.flatten().float(), ref_uv.flatten().float(), dim=0
+    ).item()
+    assert cos_uv > 0.9995, f"mla_uv_smem cos={cos_uv}"
+
+    # 2. Register-direct PTPC FP8 mrope_norm vs independent per-token quant + old fp8_ds_mla pack.
+    m_r, q_lora = 5, 1024
+    q_c = (torch.randn((m_r, q_lora), device=device) * 0.4).to(torch.bfloat16)
+    kv_lora = (torch.randn((m_r, 576), device=device) * (0.3 + 0.7 * torch.arange(m_r, device=device).float().view(-1, 1))).to(torch.bfloat16)
+    q_nw = torch.ones((q_lora,), dtype=torch.bfloat16, device=device)
+    kv_nw = torch.ones((512,), dtype=torch.bfloat16, device=device)
+    rpos = torch.arange(m_r, dtype=torch.int64, device=device)
+    cs = torch.randn((16, 64), dtype=torch.float32, device=device)
+    q_bf16 = torch.empty((m_r, q_lora), dtype=torch.bfloat16, device=device)
+    qc_fp8 = torch.empty((m_r, q_lora), dtype=torch.float8_e4m3fn, device=device)
+    qc_sc = torch.empty((m_r, 1), dtype=torch.float32, device=device)
+    kv_bf16 = torch.empty((m_r, 512), dtype=torch.bfloat16, device=device)
+    kvp_fp8 = torch.empty((m_r, 512), dtype=torch.float8_e4m3fn, device=device)
+    kvp_sc = torch.empty((m_r, 1), dtype=torch.float32, device=device)
+    pack_new = torch.empty((m_r, 656), dtype=torch.uint8, device=device)
+    pack_old = torch.empty((m_r, 656), dtype=torch.uint8, device=device)
+    q_old = torch.empty((m_r, q_lora), dtype=torch.bfloat16, device=device)
+    torch.ops.hy41_sm121.fused_mrope_norm_kv_fp8_ds_mla_ptpc_hy41(
+        q_c, q_nw, kv_lora[:, :512], kv_nw, kv_lora[:, 512:], cs, rpos,
+        q_bf16, qc_fp8, qc_sc, kv_bf16, kvp_fp8, kvp_sc, pack_new,
+        1e-6, 1e-6, 64, False,
+    )
+    torch.ops.hy41_sm121.fused_mrope_norm_kv_fp8_ds_mla_hy41(
+        q_c, kv_lora, q_nw, kv_nw, rpos, cs, 1e-6, 1e-6, False, q_old, None, pack_old,
+    )
+    assert torch.equal(q_bf16.view(torch.int16), q_old.view(torch.int16))
+    assert torch.equal(pack_new, pack_old)
+    rq_fp8 = torch.empty((m_r, q_lora), dtype=torch.float8_e4m3fn, device=device)
+    rq_sc = torch.empty((m_r, 1), dtype=torch.float32, device=device)
+    torch.ops.hy41_sm121.per_token_fp8_quant_bf16(q_bf16, rq_fp8, rq_sc)
+    assert torch.equal(qc_fp8.view(torch.uint8), rq_fp8.view(torch.uint8))
+    assert torch.equal(qc_sc, rq_sc)
+    rkv_fp8 = torch.empty((m_r, 512), dtype=torch.float8_e4m3fn, device=device)
+    rkv_sc = torch.empty((m_r, 1), dtype=torch.float32, device=device)
+    torch.ops.hy41_sm121.per_token_fp8_quant_bf16(kv_bf16, rkv_fp8, rkv_sc)
+    assert torch.equal(kvp_fp8.view(torch.uint8), rkv_fp8.view(torch.uint8))
+    assert torch.equal(kvp_sc, rkv_sc)
+
+    # 3. DirectMesh fused RS finish -> PTPC FP8.
+    m_d = 9
+    loc = (torch.randn((m_d, 1536), device=device) * 0.4).to(torch.bfloat16)
+    peer = (torch.randn((m_d, 1536), device=device) * 0.4).to(torch.bfloat16)
+    eff = 3.998
+    lat_q = torch.empty((m_d, 1536), dtype=torch.float8_e4m3fn, device=device)
+    lat_s = torch.empty((m_d,), dtype=torch.float32, device=device)
+    torch.ops.hy41_sm121.roce_add_sys_fp8_quant_bf16_hy41(loc, peer, lat_q, lat_s, eff)
+    y = (loc.float() + peer.float()) * eff
+    r_sc = (y.abs().amax(dim=-1, keepdim=True) / 448.0).clamp(min=1e-12)
+    r_q = (y / r_sc).clamp(-448, 448).to(torch.float8_e4m3fn)
+    assert torch.equal(lat_q.view(torch.uint8), r_q.view(torch.uint8))
+    assert torch.equal(lat_s.view(-1), r_sc.view(-1))
+    cos = torch.nn.functional.cosine_similarity(
+        lat_q.float().flatten() * lat_s.repeat_interleave(1536),
+        y.flatten(),
+        dim=0,
+    ).item()
+    assert cos > 0.999, f"roce_add_sys_fp8_quant cos={cos}"
+    print("[PASS] Wave 18 Phase 4 in-CTA SMEM W8A8, PTPC mrope_norm & fused RS FP8 ops")
+
+
 def main() -> None:
     so_arg = sys.argv[1] if len(sys.argv) > 1 else None
     _load_ops(so_arg)
@@ -3181,7 +3279,8 @@ def main() -> None:
     test_wave18_phase1_zero_unpack_ops(dev)
     test_wave18_phase2_prefill_ops(dev)
     test_wave18_phase3_fp8_alignment_ops(dev)
-    print("All 32 SM121 CUDA kernel numerical parity tests PASSED.")
+    test_wave18_phase4_zero_quant_ops(dev)
+    print("All 33 SM121 CUDA kernel numerical parity tests PASSED.")
 
 
 if __name__ == "__main__":

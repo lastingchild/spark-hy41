@@ -116,8 +116,8 @@ def _ref_rmsnorm_bf16(
 
 def test_p1_sparse_l2_window_and_logical_block_table_translation() -> None:
     sm121_ops, _, _ = _load_hy41_modules()
-    assert sm121_ops._SPARSE_EXTEND_WIN_M == 8448
-    # 8448 = 44 * 192 = LCM(48 SMs, 3 * 64 BM64_rows) -> 0.00% tail-wave SM idle waste
+    assert sm121_ops._SPARSE_EXTEND_WIN_M == 384
+    # Wave 18.4: 384 = 12 * BM32 = exact 48-SM / 2-CTA wave + 13.5 + 12.0 MiB L2 chaining
     assert (sm121_ops._SPARSE_EXTEND_WIN_M % 192) == 0
     assert sm121_ops._ENABLE_SPARSE_LOGICAL_EXTEND is True
     assert sm121_ops._ENABLE_MOE_L2_SUBCHUNK_TAIL is False
@@ -125,7 +125,7 @@ def test_p1_sparse_l2_window_and_logical_block_table_translation() -> None:
     sm_src = (REPO_ROOT / 'overlay/vllm/models/hy_v4_flash/nvidia/sm121_ops.py').read_text(encoding='utf-8')
     assert '_SPARSE_EXTEND_WIN_M if _SPARSE_EXTEND_WIN_M > 0 else my_valid_rows' in sm_src
 
-    # 1. Verify window tiling across default 8448 (44*192) and 192-LCM / L2 sweep points
+    # 1. Verify window tiling across default 384 (12*32) and 192-LCM / L2 sweep points
     for win_m in (sm121_ops._SPARSE_EXTEND_WIN_M, 256, 576, 2112):
         for my_valid_rows in (1, 63, 64, 256, 319, 576, 2048, 4115, 8207, 8511, 16403, 65555):
             max_win = min(my_valid_rows, win_m + 63)
@@ -1013,7 +1013,7 @@ def test_dockerfile_tp2_env_and_korean_free_invariants() -> None:
         assert var in startup_accel._AV_KEY_ENV_VARS, f"Missing {var} in startup_accel._AV_KEY_ENV_VARS"
 
     # Verify Wave 16.1 silicon-calibrated defaults in scripts/tp2.sh
-    assert 'SPARK_HY41_SPARSE_EXTEND_WIN_M="${SPARK_HY41_SPARSE_EXTEND_WIN_M:-8448}"' in tp2_text
+    assert 'SPARK_HY41_SPARSE_EXTEND_WIN_M="${SPARK_HY41_SPARSE_EXTEND_WIN_M:-384}"' in tp2_text
     assert 'SPARK_HY41_MOE_L2_SUBCHUNK_TAIL="${SPARK_HY41_MOE_L2_SUBCHUNK_TAIL:-0}"' in tp2_text
     assert 'SPARK_HY41_SWA_SP_KV_WIN_M="${SPARK_HY41_SWA_SP_KV_WIN_M:-8192}"' in tp2_text
 
