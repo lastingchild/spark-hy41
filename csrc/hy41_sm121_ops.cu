@@ -8629,10 +8629,14 @@ void unpack_quant_swa_prefix_fp8_ds_mla_hy41(
     int64_t block_stride_rows,
     int64_t prefix_cap,
     int64_t window_minus_1) {
+  TORCH_CHECK(query_start_loc.dim() == 1 && query_start_loc.numel() >= 1,
+              "unpack_quant_swa_prefix_fp8_ds_mla_hy41 expects 1D query_start_loc with numel >= 1");
   const int64_t num_reqs = query_start_loc.numel() - 1;
   if (num_reqs <= 0 || prefix_cap <= 0) {
     return;
   }
+  TORCH_CHECK(num_reqs <= INT32_MAX && prefix_cap <= 65535,
+              "unpack_quant_swa_prefix_fp8_ds_mla_hy41 grid bounds exceeded");
   TORCH_CHECK(kv_rows.is_cuda() && block_table.is_cuda() && query_start_loc.is_cuda() &&
                   seq_lens.is_cuda() && out_kv_c_fp8.is_cuda() &&
                   out_kv_c_scale.is_cuda() && out_k_pe.is_cuda(),
@@ -9414,10 +9418,14 @@ void unpack_moe_sp_route_hy41(
     const at::Tensor& pack_in_bf16,
     at::Tensor& topk_weights_out_f32,
     at::Tensor& topk_ids_out_i32) {
+  TORCH_CHECK(pack_in_bf16.dim() == 2,
+              "unpack_moe_sp_route_hy41 expects 2D pack_in_bf16 [M, 1600]");
   const int64_t M = pack_in_bf16.size(0);
   if (M <= 0) {
     return;
   }
+  TORCH_CHECK(((M + 31) >> 5) <= INT32_MAX,
+              "unpack_moe_sp_route_hy41 M exceeds 1D CUDA grid limit");
   TORCH_CHECK(pack_in_bf16.is_cuda() && topk_weights_out_f32.is_cuda() &&
                   topk_ids_out_i32.is_cuda(),
               "unpack_moe_sp_route_hy41 requires CUDA tensors");

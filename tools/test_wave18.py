@@ -359,7 +359,9 @@ def test_w18_p3_intermediate_chunk_collective_skip() -> None:
         sm121_ops.arm_sp_final_gather_plan(b_mid, None, prompt_logprob_worker=None, dummy_run=False)
         assert sm121_ops.sp_can_skip_intermediate_chunk_sync(1024) is True
 
+        # Populate stale 65,565 prior-request logical indices in snap[:32] to verify local -1 sanitization!
         snap = torch.full((512, 16), -7, dtype=torch.int32)
+        snap[:32].fill_(65565)
         fake_attn = types.SimpleNamespace(topk_snapshot=snap)
         my_topk = torch.ones((512, 16), dtype=torch.int32) * 42
         for _ in range(12):
@@ -367,12 +369,14 @@ def test_w18_p3_intermediate_chunk_collective_skip() -> None:
                 fake_attn, my_topk, b_mid.query_start_loc, 1, 1024, 512, 0
             )
         assert ag_calls["count"] == 0
-        assert (snap == -7).all().item()
+        assert (snap[:32] == -1).all().item()
+        assert (snap[32:] == -7).all().item()
 
         out_half = torch.randn((512, 64), dtype=torch.bfloat16)
         out_l41 = sm121_ops.sp_final_gather_bf16(out_half, 1024)
         assert out_l41.shape == (1024, 64) and out_l41.dtype == torch.bfloat16
         assert ag_calls["count"] == 0
+        assert (out_l41[0] == 0.0).all().item() and (out_l41[960:1024] == 0.0).all().item()
         assert sm121_ops.sp_can_skip_intermediate_chunk_sync(1024) is False  # plan cleared!
 
         # 2. Final chunk (`logits_indices` non-empty): full snapshot sync + L41 tail gather run!
@@ -1296,6 +1300,206 @@ def test_async_p2p_engine_modes_and_static_contracts() -> None:
     print("[PASS] Test 5: Async P2P DirectMesh/OneShot engine, discard cleanup, & C++/config wiring")
 
 
+def test_pass1_and_pass2_bughunt_regressions() -> None:
+    sm121_ops, _, _ = _load_hy41_modules()
+    orig_is_cuda = torch.Tensor.is_cuda
+    orig_has_op = sm121_ops.has_sm121_op
+    orig_zero_unpack = sm121_ops._ENABLE_MOE_ZERO_UNPACK
+    orig_moe_lat = sm121_ops._ENABLE_MOE_SP_LOCAL_LATENT
+    orig_skip = sm121_ops._ENABLE_SP_SKIP_INTERMEDIATE_GATHER
+    orig_tail = sm121_ops._ENABLE_SP_FINAL_TAIL_GATHER
+    orig_c = getattr(torch.ops, "_C", None)
+    try:
+        torch.Tensor.is_cuda = property(lambda self: True)  # type: ignore[assignment]
+
+        # 1. P1-1: is_pooling_model fail-closed + short-seq & COMPACT_DFLY_BUFFERS=0 stale snapshot clear + NaN-poisoned new_empty zeroing
+        class _Batch:
+            def __init__(self, n: int, qsl: list[int], logits: list[int]) -> None:
+                self.num_tokens = n
+                self.num_tokens_after_padding = n
+                self.num_reqs = len(qsl) - 1
+                self.req_ids = [f"r{i}" for i in range(self.num_reqs)]
+                self.has_prompt_logprobs = False
+                self.query_start_loc = torch.tensor(qsl, dtype=torch.int32)
+                self.logits_indices = torch.tensor(logits, dtype=torch.int32)
+
+        sm121_ops._ENABLE_SP_SKIP_INTERMEDIATE_GATHER = True
+        sm121_ops._ENABLE_SP_FINAL_TAIL_GATHER = True
+
+        # Pooling models must NEVER arm selective/skip L41 gather
+        b_pool = _Batch(1024, [0, 1024], [])
+        sm121_ops.arm_sp_final_gather_plan(
+            b_pool,
+            types.SimpleNamespace(is_pooling_model=True),
+            prompt_logprob_worker=None,
+            dummy_run=False,
+        )
+        assert sm121_ops._SP_FINAL_GATHER_PLAN is None
+
+        # Multi-request intermediate chunk + COMPACT_DFLY_BUFFERS=0 large snapshot (snap_cap = 2048 >= full_num_tokens = 1200)
+        b_multi = _Batch(1200, [0, 500, 1200], [])
+        sm121_ops.arm_sp_final_gather_plan(b_multi, None, prompt_logprob_worker=None, dummy_run=False)
+        assert sm121_ops.sp_can_skip_intermediate_chunk_sync(1200) is True
+        big_snap = torch.full((2048, 8), 99999, dtype=torch.int32)
+        fake_attn_big = types.SimpleNamespace(topk_snapshot=big_snap)
+        sm121_ops._populate_short_seq_topk_snapshot_sp(
+            fake_attn_big,
+            torch.arange(1200, dtype=torch.int32),
+            torch.ones((1200,), dtype=torch.int32),
+            b_multi.query_start_loc,
+            2,
+            1200,
+        )
+        # Both compact rows [:64] (including row 0) AND actual tail64 rows [436:500], [1136:1200] must be -1!
+        assert (big_snap[:64] == -1).all().item()
+        assert (big_snap[436:500] == -1).all().item()
+        assert (big_snap[1136:1200] == -1).all().item()
+
+        # Poison Tensor.new_empty with NaNs to prove sp_final_gather_bf16 leaves zero NaNs in row 0 & tail64 rows!
+        orig_new_empty = torch.Tensor.new_empty
+
+        def _nan_new_empty(self_t: torch.Tensor, size: Any, *a: Any, **kw: Any) -> torch.Tensor:
+            t = orig_new_empty(self_t, size, *a, **kw)
+            if t.is_floating_point():
+                t.fill_(float("nan"))
+            return t
+
+        torch.Tensor.new_empty = _nan_new_empty  # type: ignore[assignment]
+        try:
+            out_skip = sm121_ops.sp_final_gather_bf16(
+                torch.ones((600, 32), dtype=torch.bfloat16), 1200
+            )
+        finally:
+            torch.Tensor.new_empty = orig_new_empty  # type: ignore[assignment]
+        assert not torch.isnan(out_skip[0]).any().item() and (out_skip[0] == 0.0).all().item()
+        assert not torch.isnan(out_skip[436:500]).any().item() and (out_skip[436:500] == 0.0).all().item()
+        assert not torch.isnan(out_skip[1136:1200]).any().item() and (out_skip[1136:1200] == 0.0).all().item()
+
+        # 2. P1-2: Verify 16K 192-row exact-wave alignment formula (3,456 = 18*192 on Rank 0; 4,032 = 21*192 on Rank 1)
+        m_half_16k = 8208
+        k_swap_16k = sm121_ops.compute_sparse_extend_balance_swap(16414, m_half_16k, 2048)
+        q_swap_16k, q0_end_16k, _q2_end_16k, _q3_16k = sm121_ops.compute_complementary_quarter_plan(
+            16414, m_half_16k
+        )
+        q2_len_16k = m_half_16k - q_swap_16k
+        span_r0 = q0_end_16k - k_swap_16k
+        span_r1 = min(q2_len_16k, (16414 - m_half_16k) - k_swap_16k)
+        aligned_r0 = (span_r0 // 192) * 192
+        aligned_r1 = (span_r1 // 192) * 192
+        assert aligned_r0 == 3456 and (aligned_r0 % 192) == 0
+        assert aligned_r1 == 4032 and (aligned_r1 % 192) == 0
+
+        # 3. P1-3: can_moe_sp_local_latent rejects when _ENABLE_MOE_ZERO_UNPACK=False and legacy unpack op is absent,
+        #          or when down._hy41_w_col.shape[1] != 1536
+        sm121_ops._ENABLE_MOE_SP_LOCAL_LATENT = True
+        sm121_ops._ENABLE_MOE_ZERO_UNPACK = False
+        sm121_ops.has_sm121_op = lambda name: name in (
+            "pack_moe_sp_latent_route_hy41",
+            "unpack_moe_sp_route_hy41",  # present, but _ENABLE_MOE_ZERO_UNPACK is False and legacy op missing!
+        )
+        fake_mlp = types.SimpleNamespace(
+            routed_expert_down_proj=types.SimpleNamespace(_hy41_w_col=torch.empty((64, 1536))),
+            routed_expert_up_proj=types.SimpleNamespace(
+                accumulates_residual=True, _hy41_w_col=torch.empty((1536, 64))
+            ),
+            gate=lambda x: x,
+            shared_experts=types.SimpleNamespace(
+                gate_up_proj=types.SimpleNamespace(_hy41_w_col=torch.empty((64, 1536))),
+                down_proj=types.SimpleNamespace(_hy41_w_col=torch.empty((768, 64))),
+                _hy41_sp_peer_gup_w_col=torch.empty((64, 1536)),
+                _hy41_sp_peer_down_w_col=torch.empty((768, 64)),
+            ),
+            experts=types.SimpleNamespace(
+                routed_experts=types.SimpleNamespace(
+                    quant_method=types.SimpleNamespace(is_monolithic=False)
+                ),
+                router=types.SimpleNamespace(),
+                moe_config=types.SimpleNamespace(ep_size=1, tp_size=2),
+            ),
+        )
+        assert sm121_ops.can_moe_sp_local_latent(fake_mlp, 1024) is False
+        sm121_ops._ENABLE_MOE_ZERO_UNPACK = True
+        assert sm121_ops.can_moe_sp_local_latent(fake_mlp, 1024) is True
+        fake_mlp.routed_expert_down_proj._hy41_w_col = torch.empty((64, 1024))
+        assert sm121_ops.can_moe_sp_local_latent(fake_mlp, 1024) is False
+
+        # 4. P2-1: _valid_swa_prefix_inputs rejects bad block_table dtype/stride, num_reqs > 65535, and bad kv_cache width
+        sp_utils_mod = sys.modules["vllm.v1.attention.backends.mla.sparse_utils"]
+        orig_fkv = sp_utils_mod.flat_kv_row_view
+        sp_utils_mod.flat_kv_row_view = lambda kv_c, bs: (kv_c, bs)
+        try:
+            good_kv = torch.zeros((256, 656), dtype=torch.uint8)
+            good_bt = torch.zeros((4, 8), dtype=torch.int32)
+            good_meta = types.SimpleNamespace(block_table=good_bt, block_size=64)
+            assert sm121_ops._valid_swa_prefix_inputs(good_kv, good_meta, 4) is True
+            assert sm121_ops._valid_swa_prefix_inputs(good_kv, good_meta, 70000) is False
+            bad_bt_dtype = types.SimpleNamespace(
+                block_table=torch.zeros((4, 8), dtype=torch.int64), block_size=64
+            )
+            assert sm121_ops._valid_swa_prefix_inputs(good_kv, bad_bt_dtype, 4) is False
+            bad_bt_stride = types.SimpleNamespace(
+                block_table=torch.zeros((8, 4), dtype=torch.int32).t(), block_size=64
+            )
+            assert sm121_ops._valid_swa_prefix_inputs(good_kv, bad_bt_stride, 4) is False
+            bad_kv_width = torch.zeros((256, 640), dtype=torch.uint8)
+            assert sm121_ops._valid_swa_prefix_inputs(bad_kv_width, good_meta, 4) is False
+        finally:
+            sp_utils_mod.flat_kv_row_view = orig_fkv
+
+        # 5. P2-2: _run_rowwise_w8a8_gemm_bf16 packs strided w_col (stride(1) != k_dim) to column-major contiguous
+        seen_strides: list[tuple[int, int]] = []
+
+        def _strict_scaled_mm(
+            out: torch.Tensor,
+            xq: torch.Tensor,
+            wc: torch.Tensor,
+            xs: torch.Tensor,
+            ws: torch.Tensor,
+            bias: Any = None,
+        ) -> None:
+            seen_strides.append((int(wc.stride(0)), int(wc.stride(1))))
+            assert int(wc.stride(0)) == 1 and int(wc.stride(1)) == int(xq.shape[1]), (
+                f"cutlass_scaled_mm received non-packed w_col stride {wc.stride()} for K={xq.shape[1]}"
+            )
+            acc = (xq.float() * xs) @ (wc.float() * ws)
+            if bias is not None:
+                acc = acc + bias.float()
+            out.copy_(acc.to(torch.bfloat16))
+
+        torch.ops._C = types.SimpleNamespace(cutlass_scaled_mm=_strict_scaled_mm)  # type: ignore[attr-defined]
+        full_w_nk = torch.randn((64, 128), dtype=torch.float32).clamp(-2, 2).to(torch.float8_e4m3fn)
+        # Slice half along K=64 -> w_col_strided has shape (64, 64) and stride (1, 128) != (1, 64)!
+        w_col_strided = full_w_nk[:, :64].t()
+        assert w_col_strided.stride() == (1, 128)
+        xq_t = torch.randn((32, 64), dtype=torch.float32).clamp(-2, 2).to(torch.float8_e4m3fn)
+        xs_t = torch.ones((32, 1), dtype=torch.float32) * 0.05
+        ws_t = torch.ones((1, 64), dtype=torch.float32) * 0.05
+        got_strided = sm121_ops._run_rowwise_w8a8_gemm_bf16(xq_t, xs_t, w_col_strided, ws_t)
+        ref_contig = sm121_ops._run_rowwise_w8a8_gemm_bf16(
+            xq_t, xs_t, w_col_strided.t().contiguous().t(), ws_t
+        )
+        assert seen_strides[0] == (1, 64)
+        assert torch.equal(got_strided.view(torch.int16), ref_contig.view(torch.int16))
+
+        # 6. P2-3 & P1-4: Verify dynamic n_own_gup slicing + C++ dim()/gridDim.y bounds checks exist in source
+        ops_src = (REPO_ROOT / "overlay/vllm/models/hy_v4_flash/nvidia/sm121_ops.py").read_text(encoding="utf-8")
+        cu_src = (REPO_ROOT / "csrc/hy41_sm121_ops.cu").read_text(encoding="utf-8")
+        assert "both_gup_out[:, :n_own_gup]" in ops_src and "both_gup_out[:, n_own_gup:]" in ops_src
+        assert "num_reqs <= INT32_MAX && prefix_cap <= 65535" in cu_src
+        assert 'TORCH_CHECK(pack_in_bf16.dim() == 2' in cu_src
+    finally:
+        torch.Tensor.is_cuda = orig_is_cuda  # type: ignore[assignment]
+        sm121_ops.has_sm121_op = orig_has_op
+        sm121_ops._ENABLE_MOE_ZERO_UNPACK = orig_zero_unpack
+        sm121_ops._ENABLE_MOE_SP_LOCAL_LATENT = orig_moe_lat
+        sm121_ops._ENABLE_SP_SKIP_INTERMEDIATE_GATHER = orig_skip
+        sm121_ops._ENABLE_SP_FINAL_TAIL_GATHER = orig_tail
+        sm121_ops.clear_sp_final_gather_plan()
+        if orig_c is not None:
+            torch.ops._C = orig_c  # type: ignore[attr-defined]
+    print("[PASS] Test 6 (Pass-1 & Pass-2 Bug-Hunt): DFly sentinel sanitization, 192-row wave snap, prefix/strided-W8A8/dynamic-gup guards")
+
+
 def main() -> None:
     if not torch.cuda.is_available():
         torch.cuda.is_current_stream_capturing = lambda: False  # type: ignore[assignment]
@@ -1304,7 +1508,8 @@ def main() -> None:
     test_z1_and_o3_moe_sp_zero_unpack_and_overlap_tp2()
     test_o1_o2_o4_sparse_sp_full_overlap_tp2_zero_ulp()
     test_async_p2p_engine_modes_and_static_contracts()
-    print("All 5 Wave 18 Phase 1 verification & bug-hunt tests PASSED.")
+    test_pass1_and_pass2_bughunt_regressions()
+    print("All 6 Wave 18 Phase 1 verification & 2-pass bug-hunt tests PASSED.")
 
 
 if __name__ == "__main__":

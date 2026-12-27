@@ -2764,9 +2764,11 @@ def test_wave18_phase1_zero_unpack_ops(device: torch.device) -> None:
     num_phys_blocks = 24
     total_phys_rows = num_phys_blocks * block_stride_rows
     kv_rows = torch.randint(0, 256, (total_phys_rows, 656), dtype=torch.uint8, device=device)
-    # Populate realistic positive finite scales at bytes [512:528] and BF16 rope at [528:656]
+    # Populate realistic positive finite scales at bytes [512:528] and finite BF16 rope at [528:656]
     scales_view = kv_rows[:, 512:528].view(torch.float32)
     scales_view.copy_(torch.rand_like(scales_view) * 0.08 + 1e-4)
+    kpe_view = kv_rows[:, 528:656].view(torch.bfloat16)
+    kpe_view.copy_(torch.randn_like(kpe_view))
     # Avoid random FP8 NaN code 0x7F/0xFF in payload bytes [0:512] while testing full finite dynamic range
     fp8_raw = kv_rows[:, :512]
     nan_mask = (fp8_raw & 0x7F) == 0x7F
