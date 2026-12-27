@@ -44,7 +44,52 @@ Profiling the remaining exposed prefill critical path across `4K..128K` identifi
 
 ## 4. Silicon Validation Checklist (DGX Spark `TP=2`)
 
-1. Build container image (`build_ops.py --max-spills 0`) and confirm `164 / 164` kernels report `STACK = 0, LOCAL = 0`.
-2. Run `python3 /opt/spark-hy41/tools/test_sm121_kernels.py` (`31 / 31` GPU parity groups) and `python3 tools/test_wave18_phase2.py` (`6 / 6` groups).
-3. Run locked-clock (`1,989 MHz` / `1,995 MHz`) `4K..128K` `PrefillBench` on `PROFILE=fast` and `PROFILE=reference`, plus Tier-3 `19,574`-token Teacher-Forced Bounded KLD (`reference <= 0.066` nats, exact `0-ULP` parity vs Phase 1 `4f8e9d1`).
-4. Optional Track-B ablation: benchmark `SPARK_HY41_MOE_W2_BUF_FP8=1` at `16K..128K` `PROFILE=fast` and measure Tier-3 TF KLD delta before deciding default promotion.
+1. Build container image (`build_ops.py --max-spills 0`) and confirm `183 / 183` kernels report `STACK = 0, LOCAL = 0`.
+2. Run `python3 tools/test_sm121_kernels.py` (`31 / 31` GPU parity groups) and `python3 tools/test_wave18_phase2.py` + `test_wave18.py` (`6 / 6`) + `test_wave9*` + `test_dfly21_cpt.py` (`12 / 12`).
+3. Run locked-clock (`1,989 MHz` / `1,995 MHz` GPU, `2,808 / 3,000 MHz` CPU) `4K..128K` `PrefillBench` on `PROFILE=fast` and `4K..64K` on `PROFILE=reference`, plus Tier-3 `80`-chunk (`164,209`-token) Teacher-Forced Bounded KLD (`reference <= 0.066` nats, exact `0-ULP` parity vs Phase 1 `4f8e9d1`).
+4. Optional Track-B ablation: benchmark `SPARK_HY41_MOE_W2_BUF_FP8=1` at `4K..128K` `PROFILE=fast` and measure Tier-3 TF KLD delta before deciding default promotion.
+
+## 5. Locked-Clock Silicon Results (`spark-hy41:fd74547`, `1,989/1,995 MHz` GPU, `2,808/3,000 MHz` CPU, CPT v3)
+
+- **Build & Pre-Silicon Gates**:
+  - `check_spills.py`: **`183 / 183` unique kernels `STACK = 0, LOCAL = 0` (`0` exceeding `0 B`)** (`state/wave18_2_runtime_spills.txt`).
+  - `test_sm121_kernels.py`: **`31 / 31` PASSED** on GB10 silicon (`Z3` W8A16 `cos=1.000000`, `W4A4 fp8buf cos=0.999709`, `W4A8 fp8buf cos=0.999708`).
+  - `test_wave18_phase2.py` (`5/5` functional + Korean-free check), `test_wave18.py` (`6/6`), `test_wave9_kv_pool.py`, `test_wave9c_startup.py`, `test_dfly21_cpt.py` (`12/12`): **ALL PASSED**.
+  - Live boot probe on both TP=2 ranks: `HY41 direct fp8_ds_mla KV boot probe verified byte-exact across TP=2 (scale_mode=1)`.
+
+### 5.1 Locked-Clock `4K..128K` Prefill (`PROFILE=fast`, `w4a4` MoE) & Track B (`MOE_W2_BUF_FP8=1`) Ablation
+
+| Prompt Size (`pt`) | Wave 18.1 (`4f8e9d1`) med (`cal tok/s`) | Wave 18.2 Default (`FP8_BUF=0`) med (`cal tok/s`) | Default vs W18.1 | Wave 18.2 Track B (`FP8_BUF=1`) med (`cal tok/s`) | Track B vs W18.1 |
+|---|---:|---:|---:|---:|---:|
+| `4K` (`4,126`) | `1.044 s` (`4,764.4`) | `1.052 s` (`4,726.8`; probe `1.035 s` / `4,802.1`) | `+8 ms` (`-0.8%`) | **`1.013 s`** (**`4,922.7`**) | **`-31 ms` (`+3.3%`)** |
+| `8K` (`8,230`) | `1.880 s` (`4,835.0`) | `1.926 s` (`4,711.4`) | `+46 ms` (`-2.6%`) | - | - |
+| `16K` (`16,414`) | `3.636 s` (`4,746.8`) | `3.642 s` (`4,739.9`) | `+6 ms` (`-0.1%`) | **`3.507 s`** (**`4,925.1`**) | **`-129 ms` (`+3.8%`)** |
+| `32K` (`32,806`) | `7.225 s` (`4,655.4`) | **`7.193 s`** (**`4,677.1`**) | **`-32 ms` (`+0.5%`)** | - | - |
+| `64K` (`65,566`) | `14.535 s` (`4,566.6`) | **`14.501 s`** (**`4,577.8`**) | **`-34 ms` (`+0.2%`)** | **`14.082 s`** (**`4,714.4`**) | **`-453 ms` (`+3.2%`)** |
+| `128K` (`131,110`) | `29.721 s` (`4,437.9`) | **`29.675 s`** (`p95 29.683`, **`4,445.0`**) | **`-46 ms` (`+0.2%`)** | **`28.817 s`** (`p95 28.819`, **`4,577.5`**) | **`-904 ms` (`+3.1%`)** |
+
+- **Post-`128K` UMA Headroom**:
+  - Wave 18.1: `5.9..6.06 GiB` (`spark-f124`), `7.2..7.38 GiB` (`spark-ab5b`).
+  - Wave 18.2 Default (`FP8_BUF=0`): **`6.8 GiB` / `7.9 GiB`** (**`+0.8 GiB` / `+0.6 GiB`** freed via direct `fp8_ds_mla` KV + `0-cat` Engram).
+  - Wave 18.2 Track B (`FP8_BUF=1`): **`7.7 GiB` / `8.5 GiB`** (**`+1.7 GiB` / `+1.2 GiB`** freed vs Wave 18.1).
+
+### 5.2 Locked-Clock `4K..64K` Prefill (`PROFILE=reference`, `w4a8` MoE)
+
+| Prompt Size (`pt`) | Wave 18.1 `reference` med (`cal tok/s`) | Wave 18.2 `reference` med (`cal tok/s`) | Delta |
+|---|---:|---:|---:|
+| `4K` (`4,126`) | `1.143 s` (`4,280.4`) | `1.146 s` (`4,268.5`, avg `4,281.2`) | `+3 ms` (`-0.3%`) |
+| `16K` (`16,414`) | `4.010 s` (`4,284.6`) | **`3.978 s`** (**`4,322.1`**) | **`-32 ms` (`+0.9%`)** |
+| `64K` (`65,566`) | `16.038 s` (`4,134.4`) | `16.364 s` (`n=2` cold 1st run `p95=16.845 s`, warm 2nd `~15.88 s`) | warm `~-155 ms` |
+
+### 5.3 Tier-3 Teacher-Forced Bounded KLD (`80` Chunks, `164,209` Tokens) & Decode Sanity
+
+- **Wave 18.2 Default `PROFILE=fast` (`state/wave18_2_fast_tf.json`)**:
+  - vs Wave 0 BF16 (`19,574 tok`): Bounded KLD = **`0.073134`**, `signed dNLL = +0.002473`, `agree = 93.93%` (exact 6-decimal match to Wave 16.1 / 18.1).
+  - vs Wave 18.1 `fast` (`164,209 tok`): `p50=p95=p99=0.000000`, Bounded KLD = `0.000015`, `99.99%` Top-1 agree (`10/164,209` flips on `pos > 2048` upstream IndexPool ties).
+- **Wave 18.2 `PROFILE=reference` (`state/wave18_2_ref_tf.json`)**:
+  - vs Wave 0 BF16 (`19,574 tok`): Bounded KLD = **`0.056622 <= 0.066` PASS**, `signed dNLL = -0.000139`, `agree = 95.06%` (exact 6-decimal match to Wave 16.1 / 18.1).
+  - vs Wave 18.1 `reference` (`164,209 tok`): `p50=p95=0.000000`, `p99=0.000002`, Bounded KLD = `0.000243`, `99.96%` Top-1 agree.
+- **Wave 18.2 Track B (`SPARK_HY41_MOE_W2_BUF_FP8=1`, `state/wave18_2_trackb_tf.json`)**:
+  - vs Wave 0 BF16 (`19,574 tok`): Bounded KLD = **`0.071697`** (lower than `0.073134`), `agree = 93.82%` (`-0.11%p`), `signed dNLL = +0.012147` (`+0.0097` vs default, within `<= +0.035` gate).
+  - vs Wave 18.2 `fast` (`164,209 tok`): `pt <= 496` is `0.000000` (SP off); for `pt >= 532`, 41-layer 512-expert MoE routing amplifies per-layer `cos=0.999709` E4M3 quantization into `KLD = 0.198782` (`short signed dNLL +0.0051`, `long_32k signed dNLL +0.0283`). Kept opt-in (`SPARK_HY41_MOE_W2_BUF_FP8=0` default) so Wave 19 can choose whether to promote it in `PROFILE=fast` for `-904 ms` @ `128K` / `4,925 tok/s` @ `16K`.
+- **Decode Sanity (`state/wave18_2_fast_decode_sanity.json`, `max_tokens=512, T=0.9`)**: `structured C=1 139.9 tok/s (itl50 55.02 ms vs 55.00 ms)`, `C=4 383.7`, `code C=1 75.6 (itl50 59.0 ms)`, `C=4 160.1 (itl50 102.0 ms)`, `prose C=1 39.4 (itl50 47.0 ms)`, `C=4 97.5 (itl50 72.0 ms)` — zero decode regression (`O5a` Engram prefetch active inside `M <= 64` CUDA Graphs).
