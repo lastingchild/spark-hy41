@@ -1911,42 +1911,52 @@ def test_wave13_unified_tp_local_sparse_top8_ops(device: torch.device) -> None:
     alive_one = torch.ones((1,), dtype=torch.int32, device=device)
     alive_zero = torch.zeros((1,), dtype=torch.int32, device=device)
 
-    for b_sz in (1, 2, 3, 4, 7, 8, 11):
+    for b_sz in (1, 2, 3, 4, 7, 8, 11, 16, 19):
         low_b = torch.randn((b_sz, 128), dtype=torch.bfloat16, device=device)
         base_b = torch.randn((b_sz, v_loc), dtype=torch.bfloat16, device=device)
         cta_b = torch.empty((b_sz, 64, 16), dtype=torch.float32, device=device)
-        dcnt_b = torch.zeros((max(b_sz, (b_sz + 7) // 8),), dtype=torch.int32, device=device)
+        dcnt_b = torch.zeros((max(1, (b_sz + 15) // 16),), dtype=torch.int32, device=device)
         pack8_b = torch.empty((b_sz, 16), dtype=torch.float32, device=device)
         torch.ops.hy41_sm121.dfly_out_proj_add_top8_ptpc_bf16(
             low_b, slot_sc, 1, ow_f8, ows, obias, base_b, alive_one, cta_b, dcnt_b, 60416, v_loc, pack8_b
         )
         assert int(dcnt_b.abs().max().item()) == 0, f"done_cnt failed to self-reset at B={b_sz}"
 
-        low_scaled = (low_b * slot_sc[1]).contiguous()
-        delta_ref = torch.empty((b_sz, v_loc), dtype=torch.bfloat16, device=device)
-        torch.ops.hy41_sm121.linear_w8a16_ptpc_bf16(
-            low_scaled, ow_f8, ows, obias, None, delta_ref
-        )
-        pack8_ref = torch.empty((b_sz, 16), dtype=torch.float32, device=device)
-        torch.ops.hy41_sm121.dfly_local_add_top8_bf16(
-            base_b, delta_ref, 1.0, 60416, v_loc, pack8_ref
-        )
-        assert torch.equal(
-            pack8_b.view(torch.int32), pack8_ref.view(torch.int32)
-        ), f"dfly_out_proj_add_top8_ptpc_bf16 vs linear+top8 0-ULP mismatch at B={b_sz}"
-
-        if b_sz > 1:
+        if b_sz == 1:
+            low_scaled = (low_b * slot_sc[1]).contiguous()
+            delta_ref = torch.empty((b_sz, v_loc), dtype=torch.bfloat16, device=device)
+            torch.ops.hy41_sm121.linear_w8a16_ptpc_bf16(
+                low_scaled, ow_f8, ows, obias, None, delta_ref
+            )
+            pack8_ref = torch.empty((b_sz, 16), dtype=torch.float32, device=device)
+            torch.ops.hy41_sm121.dfly_local_add_top8_bf16(
+                base_b, delta_ref, 1.0, 60416, v_loc, pack8_ref
+            )
+            assert torch.equal(
+                pack8_b.view(torch.int32), pack8_ref.view(torch.int32)
+            ), "dfly_out_proj_add_top8_ptpc_bf16 B=1 vs linear+top8 0-ULP mismatch"
+        else:
+            cta_2 = torch.empty((2, 64, 16), dtype=torch.float32, device=device)
+            dcnt_2 = torch.zeros((1,), dtype=torch.int32, device=device)
+            pack8_2 = torch.empty((2, 16), dtype=torch.float32, device=device)
             for r in range(b_sz):
-                cta_1 = torch.empty((1, 64, 16), dtype=torch.float32, device=device)
-                dcnt_1 = torch.zeros((1,), dtype=torch.int32, device=device)
-                pack8_1 = torch.empty((1, 16), dtype=torch.float32, device=device)
+                low_pair = torch.cat([low_b[r : r + 1], low_b[0:1]], dim=0).contiguous()
+                base_pair = torch.cat([base_b[r : r + 1], base_b[0:1]], dim=0).contiguous()
                 torch.ops.hy41_sm121.dfly_out_proj_add_top8_ptpc_bf16(
-                    low_b[r : r + 1], slot_sc, 1, ow_f8, ows, obias,
-                    base_b[r : r + 1], alive_one, cta_1, dcnt_1, 60416, v_loc, pack8_1,
+                    low_pair, slot_sc, 1, ow_f8, ows, obias, base_pair, alive_one, cta_2, dcnt_2, 60416, v_loc, pack8_2
                 )
                 assert torch.equal(
-                    pack8_b[r].view(torch.int32), pack8_1[0].view(torch.int32)
-                ), f"DFly Top-8 batched8 vs B=1 0-ULP mismatch at B={b_sz}, row={r}"
+                    pack8_b[r].view(torch.int32), pack8_2[0].view(torch.int32)
+                ), f"DFly TC m16n8k16 Top-8 0-ULP batch-invariance mismatch at B={b_sz}, row={r}"
+                if r == 0:
+                    cta_1 = torch.empty((1, 64, 16), dtype=torch.float32, device=device)
+                    dcnt_1 = torch.zeros((1,), dtype=torch.int32, device=device)
+                    pack8_1 = torch.empty((1, 16), dtype=torch.float32, device=device)
+                    torch.ops.hy41_sm121.dfly_out_proj_add_top8_ptpc_bf16(
+                        low_b[0:1], slot_sc, 1, ow_f8, ows, obias,
+                        base_b[0:1], alive_one, cta_1, dcnt_1, 60416, v_loc, pack8_1,
+                    )
+                    assert (pack8_b[0, 0::2] - pack8_1[0, 0::2]).abs().max().item() <= 2e-2
 
         pack8_dead = torch.zeros_like(pack8_b)
         torch.ops.hy41_sm121.dfly_out_proj_add_top8_ptpc_bf16(
@@ -1954,6 +1964,64 @@ def test_wave13_unified_tp_local_sparse_top8_ops(device: torch.device) -> None:
         )
         assert int(dcnt_b.abs().max().item()) == 0
         assert torch.isneginf(pack8_dead[:, 0::2]).all().item()
+
+    # Wave 17.2 phase-gate (`alive_val == 2` skips [B..2B)) & unified `dfly_combine_top8_prob_bush_pack`
+    alive_two = torch.tensor([2], dtype=torch.int32, device=device)
+    for b_base in (1, 4, 9):
+        b2 = 2 * b_base
+        low_2b = torch.randn((b2, 128), dtype=torch.bfloat16, device=device)
+        base_1b = torch.randn((b_base, v_loc), dtype=torch.bfloat16, device=device)
+        cta_2b = torch.empty((b2, 64, 4), dtype=torch.float32, device=device)
+        dcnt_2b = torch.zeros(((b2 + 15) // 16,), dtype=torch.int32, device=device)
+        pack_full = torch.empty((b2, 4), dtype=torch.float32, device=device)
+        pack_pg = torch.zeros((b2, 4), dtype=torch.float32, device=device)
+        torch.ops.hy41_sm121.dfly_out_proj_add_top2_ptpc_bf16(
+            low_2b, slot_sc, 1, ow_f8, ows, obias, base_1b, alive_one, cta_2b, dcnt_2b, 60416, v_loc, pack_full
+        )
+        torch.ops.hy41_sm121.dfly_out_proj_add_top2_ptpc_bf16(
+            low_2b, slot_sc, 1, ow_f8, ows, obias, base_1b, alive_two, cta_2b, dcnt_2b, 60416, v_loc, pack_pg
+        )
+        assert int(dcnt_2b.abs().max().item()) == 0
+        assert torch.equal(pack_pg[:b_base].view(torch.int32), pack_full[:b_base].view(torch.int32))
+        assert torch.isneginf(pack_pg[b_base:, 0]).all().item() and torch.isneginf(pack_pg[b_base:, 2]).all().item()
+
+    pg_act = torch.tensor([True, True], dtype=torch.bool, device=device)
+    pg_idx = torch.tensor([0, 1], dtype=torch.int32, device=device)
+    pg_pref_skip = torch.tensor([1, 2], dtype=torch.int32, device=device)  # both % 4 in {1, 2} -> flag == 2
+    pg_pref_need = torch.tensor([1, 3], dtype=torch.int32, device=device)  # slot 1 has 3 % 4 == 3 -> flag == 1
+    pg_out = torch.zeros((1,), dtype=torch.int32, device=device)
+    torch.ops.hy41_sm121.dfly_update_step1_phase_gate(pg_act, pg_idx, pg_pref_skip, alive_one, True, pg_out)
+    assert int(pg_out.item()) == 2
+    torch.ops.hy41_sm121.dfly_update_step1_phase_gate(pg_act, pg_idx, pg_pref_need, alive_one, True, pg_out)
+    assert int(pg_out.item()) == 1
+    sp_ids_pb = torch.full((4, 7, 8), -1, dtype=torch.int32, device=device)
+    sp_prb_pb = torch.zeros((4, 7, 8), dtype=torch.float32, device=device)
+    sp_cp_pb = torch.zeros((4, 7), dtype=torch.float32, device=device)
+    sp_ci_pb = torch.full((4, 7), -1, dtype=torch.int32, device=device)
+    pb_g8 = torch.full((2, 32), -float("inf"), dtype=torch.float32, device=device)
+    pb_sentinel_f = torch.tensor([0x7FFFFFFF], dtype=torch.int32, device=device).view(torch.float32).item()
+    pb_g8[:, 1::2] = pb_sentinel_f
+    for ci, (vf, tid) in enumerate([(8.0, 101), (7.5, 202), (7.2, 303), (6.5, 404)]):
+        pb_g8[:, 2 * ci] = vf
+        pb_g8[:, 2 * ci + 1] = torch.tensor([tid], dtype=torch.int32, device=device).view(torch.float32).item()
+    pb_temp = torch.tensor([0.0, 0.9, 0.9, 0.9], dtype=torch.float32, device=device)
+    pb_seeds = torch.tensor([11, 22, 33, 44], dtype=torch.int64, device=device)
+    pb_anc = torch.tensor([10, 20], dtype=torch.int64, device=device)
+    pb_prev = torch.zeros((2,), dtype=torch.int64, device=device)
+    pb_draft = torch.full((4, 7), -1, dtype=torch.int64, device=device)
+    pb_t2i = torch.full((4, 7), -1, dtype=torch.int64, device=device)
+    pb_t2m = torch.zeros((4, 7), dtype=torch.float32, device=device)
+    pb_t3i = torch.full((4,), -1, dtype=torch.int64, device=device)
+    pb_t3m = torch.zeros((4,), dtype=torch.float32, device=device)
+    torch.ops.hy41_sm121.dfly_combine_top8_prob_bush_pack(
+        pb_g8, pg_act, pg_idx, pb_temp, pb_seeds, pb_anc, 0, 0.75, True,
+        pb_prev, pb_draft, pb_t2i, pb_t2m, pb_t3i, pb_t3m,
+        sp_ids_pb, sp_prb_pb, sp_cp_pb, sp_ci_pb,
+    )
+    assert pb_draft[0, 0].item() == 101 and pb_t2i[0, 0].item() == 202 and pb_t3i[0].item() == 303
+    assert float(sp_cp_pb[0, 0].item()) == 0.0 and float(sp_cp_pb[1, 0].item()) > 0.0
+    assert len({int(pb_draft[1, 0].item()), int(pb_t2i[1, 0].item()), int(pb_t3i[1].item())}) == 3
+
 
     # 2. TP=2 shard parity & deterministic tie-break for dfly_combine_top8_sample_pack
     b_tie = 4

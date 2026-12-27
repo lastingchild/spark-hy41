@@ -7670,7 +7670,7 @@ def try_dfly_out_proj_add_top8_ptpc_bf16(
     w_row = getattr(out_proj, "_hy41_w_row", None)
     ws_row = getattr(out_proj, "_hy41_ws_row", None)
     b_rows = int(low.shape[0]) if low.ndim >= 1 else 0
-    req_cnt = 1 if b_rows == 1 else ((b_rows + 7) // 8)
+    req_cnt = 1 if b_rows == 1 else ((b_rows + 15) // 16)
     if (
         not isinstance(w_row, torch.Tensor)
         or not isinstance(ws_row, torch.Tensor)

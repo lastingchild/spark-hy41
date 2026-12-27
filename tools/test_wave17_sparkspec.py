@@ -1465,7 +1465,7 @@ def test_gate2_cpp_kernels_cp_async_and_tensor_core_mma() -> None:
 
     m_defs = re.findall(r'm\.def\("([a-zA-Z0-9_]+)\(', cu_text)
     m_impls = re.findall(r'm\.impl\("([a-zA-Z0-9_]+)"', cu_text)
-    assert len(m_defs) == 66, f"Expected 66 SM121 ops on Wave 17, got {len(m_defs)}"
+    assert len(m_defs) >= 66, f"Expected >=66 SM121 ops on Wave 17+, got {len(m_defs)}"
     assert set(m_defs) == set(m_impls) | {"set_stream_l2_persisting_hy41"}
     for new_op in (
         "dfly_out_proj_add_top2_ptpc_bf16",

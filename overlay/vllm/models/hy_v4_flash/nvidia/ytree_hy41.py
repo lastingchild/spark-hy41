@@ -53,6 +53,19 @@ from vllm.v1.worker.gpu.sample.gumbel import (
     spec_step_seed,
     tl_rand32,
 )
+from vllm.models.hy_v4_flash.nvidia.sparkspec_core import (
+    BlockPooledIndexAdapter,
+    SparkSpecAttentionAdapter,
+    SparkSpecConfig,
+    SparkSpecDCSController,
+    SparkSpecDCSModulation,
+    SparkSpecStepStateSchema,
+    UnconstrainedStandardKVAdapter,
+    spark_hy41_sparkspec_dcs_decay,
+    spark_hy41_sparkspec_dcs_enabled,
+    spark_hy41_sparkspec_phase_gate_enabled,
+    spark_hy41_sparkspec_prob_tree_enabled,
+)
 
 YTREE_MAX_Q: int = 8
 YTREE_MAX_REQS: int = 4
@@ -321,6 +334,9 @@ def _propose_sparkspec_tree_kernel(
     HAS_BUSH_CANDS: tl.constexpr,
     HAS_AV_OUT: tl.constexpr,
     PROB_DRAFT_ACTIVE: tl.constexpr = False,
+    dcs_ema_ptr=None,
+    ALLOW_PROB_TREE: tl.constexpr = False,
+    ENABLE_DCS: tl.constexpr = False,
 ):
     req = tl.program_id(0)
     state = tl.load(idx_mapping_ptr + req)
@@ -346,7 +362,7 @@ def _propose_sparkspec_tree_kernel(
 
     next_prefix_len = tl.load(next_prefix_len_ptr + state)
     temp = tl.load(temperature_ptr + state).to(tl.float32)
-    if PROB_DRAFT_ACTIVE:
+    if PROB_DRAFT_ACTIVE and (not ALLOW_PROB_TREE):
         if temp > 0.0:
             tl.store(req_has_tree_ptr + state, 0)
             return
@@ -355,6 +371,27 @@ def _propose_sparkspec_tree_kernel(
     inv_t = tl.where(use_temp_cal, 1.0 / tl.maximum(temp, 1e-4), 1.0)
     step_mass = tl.where(use_temp_cal, 1.0 / (1.0 + temp_beta * temp), 1.0)
     tau_util = tl.where(temp <= 0.0, tau_util_t0, tau_util_t1)
+
+    if ENABLE_DCS:
+        alpha_ema = tl.clamp(tl.load(dcs_ema_ptr + state * 2 + 0), 0.0, 1.0)
+        rescue_ema = tl.clamp(tl.load(dcs_ema_ptr + state * 2 + 1), 0.0, 1.0)
+        dcs_high = tl.clamp((alpha_ema - 0.72) / 0.28, 0.0, 1.0)
+        dcs_low = tl.clamp((0.55 - alpha_ema) / 0.35, 0.0, 1.0)
+        logit_tau_split = logit_tau_split - 1.10 * dcs_high + 0.55 * dcs_low
+        tau_split = tl.clamp(tau_split - 0.16 * dcs_high + 0.06 * dcs_low, 0.05, 0.98)
+        util_scale = (1.0 + 0.55 * dcs_high) * tl.maximum(
+            0.65, 1.0 - 0.28 * dcs_low - 0.10 * rescue_ema
+        )
+        tau_util = tau_util * util_scale
+        tail_scale = 1.0 - 0.18 * dcs_low
+        av_boost_eff = av_boost_scale * tl.clamp(
+            1.0 + 1.50 * rescue_ema - 0.65 * dcs_high - 0.45 * dcs_low,
+            0.0,
+            1.30,
+        )
+    else:
+        tail_scale = 1.0
+        av_boost_eff = av_boost_scale
 
     m0_raw = tl.load(margins_ptr + req * margin_stride + 0)
     m1_raw = tl.load(margins_ptr + req * margin_stride + 1)
@@ -412,9 +449,9 @@ def _propose_sparkspec_tree_kernel(
     s1 = s0 * q1
     s2 = s1 * q2
     s3 = s2 * q3
-    s4 = s3 * q4
-    s5 = s4 * q5
-    s6 = s5 * q6
+    s4 = s3 * (q4 * tail_scale)
+    s5 = s4 * (q5 * tail_scale)
+    s6 = s5 * (q6 * tail_scale)
 
     ts_base = req_trunk_surv_ptr + state * 7
     tl.store(ts_base + 0, s0)
@@ -495,7 +532,7 @@ def _propose_sparkspec_tree_kernel(
     tl.store(req_deep_split_ptr + state, deep_d)
     tl.store(req_has_tree_ptr + state, 1)
 
-    if HAS_AV_OUT and (has_conf_head != 0) and (av_boost_scale > 0.0):
+    if HAS_AV_OUT and ((has_conf_head != 0) & (av_boost_eff > 0.0)):
         c0 = tl.load(conf_in_ptr + req * conf_in_stride + 0)
         c1 = tl.load(conf_in_ptr + req * conf_in_stride + 1)
         c2 = tl.load(conf_in_ptr + req * conf_in_stride + 2)
@@ -527,8 +564,8 @@ def _propose_sparkspec_tree_kernel(
             tl.minimum(rem0, u_deep * g0 / tl.maximum(q0, 1e-4)),
             0.0,
         )
-        best_b1 = av_boost_scale * tl.minimum(g0, tl.maximum(cal_a0, cal_deep))
-        best_b2 = av_boost_scale * tl.minimum(g0, tl.maximum(cal_a1, cal_b0))
+        best_b1 = av_boost_eff * tl.minimum(g0, tl.maximum(cal_a0, cal_deep))
+        best_b2 = av_boost_eff * tl.minimum(g0, tl.maximum(cal_a1, cal_b0))
 
         ins1 = best_b1
         n1 = tl.maximum(g1, ins1)
@@ -616,6 +653,8 @@ def _prepare_sparkspec_batch_kernel(
     force_linear,           # int32
     ALLOW_BUSH: tl.constexpr,
     MAX_Q: tl.constexpr,    # 8
+    dcs_ema_ptr=None,
+    ENABLE_DCS: tl.constexpr = False,
 ):
     req = tl.program_id(0)
     st_base = step_state_ptr + req * 8
@@ -736,6 +775,13 @@ def _prepare_sparkspec_batch_kernel(
         -1.0,
     )
 
+    if ENABLE_DCS:
+        a_ema = tl.clamp(tl.load(dcs_ema_ptr + state * 2 + 0, mask=can_eval, other=0.65), 0.0, 1.0)
+        dcs_h = tl.clamp((a_ema - 0.72) / 0.28, 0.0, 1.0)
+        two_alt_hurdle = 1.0e-4 + 0.14 * dcs_h
+    else:
+        two_alt_hurdle = 1.0e-4
+
     best_topo = tl.zeros((), dtype=tl.int32)
     best_e = e0 + 1.0e-4
     take1 = e1 > best_e
@@ -746,11 +792,13 @@ def _prepare_sparkspec_batch_kernel(
     best_topo = tl.where(take4, 4, best_topo)
     best_e = tl.where(take4, e4, best_e)
 
-    take2 = e2 > best_e
+    one_alt_best = best_e
+    hurdle_2 = tl.maximum(e0 + two_alt_hurdle, one_alt_best + (two_alt_hurdle - 1.0e-4))
+    take2 = (e2 > best_e) & (e2 > hurdle_2)
     best_topo = tl.where(take2, 2, best_topo)
     best_e = tl.where(take2, e2, best_e)
 
-    take3 = (e3 >= best_e - 1.0e-6) & (e3 > e0 + 1.0e-4)
+    take3 = (e3 >= best_e - 1.0e-6) & (e3 > hurdle_2)
     best_topo = tl.where(take3, 3, best_topo)
 
     use_tree = best_topo != 0
@@ -907,10 +955,13 @@ def _greedy_multisib_tp_local_verify_kernel(
     child_tok_ptr,          # int32 [max_logits, 4]
     child_row_ptr,          # int32 [max_logits, 4]
     child_stride0,
-    IS_TREE_STEP: tl.constexpr,
-    MAX_DEPTH: tl.constexpr,
-    PAIR_WIDTH: tl.constexpr,
-    TP_SIZE: tl.constexpr,
+    dcs_ema_ptr=None,
+    dcs_decay=0.85,
+    IS_TREE_STEP: tl.constexpr = False,
+    MAX_DEPTH: tl.constexpr = 7,
+    PAIR_WIDTH: tl.constexpr = 4,
+    TP_SIZE: tl.constexpr = 2,
+    UPDATE_DCS: tl.constexpr = False,
 ):
     req = tl.program_id(0)
     l_start = tl.load(cu_num_logits_ptr + req)
@@ -1012,6 +1063,18 @@ def _greedy_multisib_tp_local_verify_kernel(
     tl.store(num_sampled_ptr + req, acc + 1)
     if IS_TREE_STEP:
         tl.store(off_trunk_moves_ptr + req, n_moves)
+    if UPDATE_DCS:
+        if past_prefill & (n_nodes > 1) & (state >= 0):
+            step_alpha = tl.clamp(
+                acc.to(tl.float32) / tl.maximum(n_nodes - 1, 1).to(tl.float32),
+                0.0,
+                1.0,
+            )
+            step_rescue = tl.where(n_moves > 0, 1.0, 0.0)
+            old_a = tl.load(dcs_ema_ptr + state * 2 + 0)
+            old_r = tl.load(dcs_ema_ptr + state * 2 + 1)
+            tl.store(dcs_ema_ptr + state * 2 + 0, dcs_decay * old_a + (1.0 - dcs_decay) * step_alpha)
+            tl.store(dcs_ema_ptr + state * 2 + 1, dcs_decay * old_r + (1.0 - dcs_decay) * step_rescue)
 
 
 @triton.jit
@@ -1436,9 +1499,12 @@ def _multisib_tp_local_verify_kernel(
     child_tok_ptr,
     child_row_ptr,
     child_stride0,
-    IS_TREE_STEP: tl.constexpr,
-    MAX_DEPTH: tl.constexpr,
-    TP_SIZE: tl.constexpr,
+    dcs_ema_ptr=None,
+    dcs_decay=0.85,
+    IS_TREE_STEP: tl.constexpr = False,
+    MAX_DEPTH: tl.constexpr = 7,
+    TP_SIZE: tl.constexpr = 2,
+    UPDATE_DCS: tl.constexpr = False,
 ):
     req = tl.program_id(0)
     l_start = tl.load(cu_num_logits_ptr + req)
@@ -1560,7 +1626,7 @@ def _multisib_tp_local_verify_kernel(
             r0,
             tl.where(take1, r1, tl.where(take2, r2, tl.where(take3, r3, cur))),
         )
-        tl.store(sampled_ptr + req * sampled_stride + acc, emit_tok, mask=alive)
+        tl.store(sampled_ptr + req * sampled_stride + acc, emit_tok.to(tl.int64), mask=alive)
 
         next_acc = tl.where(step_ok, acc + 1, acc)
         if IS_TREE_STEP:
@@ -1595,6 +1661,769 @@ def _multisib_tp_local_verify_kernel(
     tl.store(num_sampled_ptr + req, acc + 1)
     if IS_TREE_STEP:
         tl.store(off_trunk_moves_ptr + req, n_moves)
+    if UPDATE_DCS:
+        if past_prefill & (n_nodes > 1) & (state >= 0):
+            step_alpha = tl.clamp(
+                acc.to(tl.float32) / tl.maximum(n_nodes - 1, 1).to(tl.float32),
+                0.0,
+                1.0,
+            )
+            step_rescue = tl.where(n_moves > 0, 1.0, 0.0)
+            old_a = tl.load(dcs_ema_ptr + state * 2 + 0)
+            old_r = tl.load(dcs_ema_ptr + state * 2 + 1)
+            tl.store(dcs_ema_ptr + state * 2 + 0, dcs_decay * old_a + (1.0 - dcs_decay) * step_alpha)
+            tl.store(dcs_ema_ptr + state * 2 + 1, dcs_decay * old_r + (1.0 - dcs_decay) * step_rescue)
+
+
+
+
+# =============================================================================
+# 3b. Unified 64 B/row Plackett-Luce Probabilistic Multi-Sibling (`W <= 4`) Kernels
+# =============================================================================
+
+
+@triton.jit
+def _resolve_multisib_prob_row_meta(
+    row_i32,
+    num_reqs,
+    cu_num_logits_ptr,
+    query_start_loc_ptr,
+    idx_mapping_ptr,
+    prefill_len_ptr,
+    positions_ptr,
+    input_ids_ptr,
+    step_state_ptr,
+    child_tok_ptr,
+    child_row_ptr,
+    child_stride0,
+    sparse_chosen_prob_ptr,
+):
+    lo = tl.zeros((), dtype=tl.int32)
+    hi = num_reqs
+    while lo + 1 < hi:
+        mid = (lo + hi) >> 1
+        c_mid = tl.load(
+            cu_num_logits_ptr + mid, mask=mid <= num_reqs, other=0x7FFFFFFF
+        )
+        take_hi = c_mid <= row_i32
+        lo = tl.where(take_hi, mid, lo)
+        hi = tl.where(take_hi, hi, mid)
+    req = lo
+    l_start = tl.load(cu_num_logits_ptr + req)
+    l_end = tl.load(cu_num_logits_ptr + req + 1)
+    n_nodes = tl.maximum(l_end - l_start, 1)
+    local_u = row_i32 - l_start
+
+    q_start = tl.load(query_start_loc_ptr + req)
+    q_end = tl.load(query_start_loc_ptr + req + 1)
+    first_tok_row = q_end - n_nodes
+    tok_row = tl.maximum(first_tok_row + local_u, q_start)
+
+    state = tl.load(idx_mapping_ptr + req)
+    prefill_len = tl.load(prefill_len_ptr + state)
+    step_pos = tl.load(positions_ptr + tok_row).to(tl.int64)
+    past_prefill = step_pos >= prefill_len
+
+    c_base = row_i32.to(tl.int64) * child_stride0
+    c0 = tl.load(child_tok_ptr + c_base + 0)
+    r0 = tl.load(child_row_ptr + c_base + 0)
+    c1 = tl.load(child_tok_ptr + c_base + 1)
+    r1 = tl.load(child_row_ptr + c_base + 1)
+    c2 = tl.load(child_tok_ptr + c_base + 2)
+    r2 = tl.load(child_row_ptr + c_base + 2)
+    c3 = tl.load(child_tok_ptr + c_base + 3)
+    r3 = tl.load(child_row_ptr + c_base + 3)
+
+    has0 = past_prefill & (c0 >= 0) & (r0 > local_u)
+    c0 = tl.where(has0, c0, -1)
+    c1 = tl.where(has0 & (c1 >= 0) & (r1 > local_u) & (c1 != c0), c1, -1)
+    c2 = tl.where(has0 & (c2 >= 0) & (r2 > local_u) & (c2 != c0) & (c2 != c1), c2, -1)
+    c3 = tl.where(
+        has0 & (c3 >= 0) & (r3 > local_u) & (c3 != c0) & (c3 != c1) & (c3 != c2),
+        c3,
+        -1,
+    )
+
+    in_yt = (req >= 0) & (req < 4)
+    st_base = step_state_ptr + tl.where(in_yt, req, 0) * 8
+    ydrop = tl.load(st_base + 0, mask=in_yt, other=0)
+    st_qlen = tl.load(st_base + 2, mask=in_yt, other=0)
+    trunk_len = tl.where(ydrop > 0, st_qlen - ydrop, n_nodes)
+
+    in_trunk = has0 & (state >= 0) & (local_u >= 0) & (local_u < trunk_len) & (local_u < 7)
+    q_off = (
+        tl.maximum(state, 0).to(tl.int64) * 7
+        + tl.minimum(tl.maximum(local_u, 0), 6).to(tl.int64)
+    )
+    q_chosen = tl.load(sparse_chosen_prob_ptr + q_off, mask=in_trunk, other=0.0).to(tl.float32)
+    is_prob_trunk = in_trunk & (q_chosen > 0.0)
+    return state, step_pos, c0, c1, c2, c3, local_u, has0, is_prob_trunk, q_off
+
+
+@triton.jit
+def _tp_local_multisib_prob_block_kernel(
+    local_logits_ptr,
+    logits_stride,
+    bmax_ptr,
+    bsum_ptr,
+    gval_ptr,
+    gtok_ptr,
+    blk_stride,
+    cu_num_logits_ptr,
+    query_start_loc_ptr,
+    idx_mapping_ptr,
+    prefill_len_ptr,
+    positions_ptr,
+    input_ids_ptr,
+    seeds_ptr,
+    temperature_ptr,
+    step_state_ptr,
+    child_tok_ptr,
+    child_row_ptr,
+    child_stride0,
+    sparse_ids_ptr,
+    sparse_chosen_prob_ptr,
+    num_reqs,
+    vocab_start,
+    valid_vocab,
+    VOCAB_BLOCK: tl.constexpr,
+):
+    row_i32 = tl.program_id(0)
+    row = row_i32.to(tl.int64)
+    blk = tl.program_id(1)
+
+    state, step_pos, c0, c1, c2, c3, _local_u, has0, is_prob_trunk, q_off = (
+        _resolve_multisib_prob_row_meta(
+            row_i32,
+            num_reqs,
+            cu_num_logits_ptr,
+            query_start_loc_ptr,
+            idx_mapping_ptr,
+            prefill_len_ptr,
+            positions_ptr,
+            input_ids_ptr,
+            step_state_ptr,
+            child_tok_ptr,
+            child_row_ptr,
+            child_stride0,
+            sparse_chosen_prob_ptr,
+        )
+    )
+
+    raw_temp = tl.load(temperature_ptr + state).to(tl.float32)
+    is_greedy = raw_temp <= 0.0
+    temp = tl.maximum(raw_temp, 1e-6)
+
+    offs = blk * VOCAB_BLOCK + tl.arange(0, VOCAB_BLOCK)
+    m = offs < valid_vocab
+    global_offs = vocab_start + offs
+
+    vals = tl.load(
+        local_logits_ptr + row * logits_stride + offs,
+        mask=m,
+        other=-float("inf"),
+    ).to(tl.float32)
+    vals = tl.where(is_greedy, vals, vals * (1.0 / temp))
+    vals = tl.where(vals != vals, -float("inf"), vals)
+
+    bmax = tl.max(vals, axis=0)
+    bsum = tl.where(
+        (~is_greedy) & (bmax > -float("inf")),
+        tl.sum(tl.exp(vals - bmax), axis=0),
+        0.0,
+    )
+
+    if is_greedy:
+        bv_g = bmax
+        li_g = tl.min(
+            tl.where(m & (vals == bmax), tl.arange(0, VOCAB_BLOCK), VOCAB_BLOCK),
+            axis=0,
+        )
+        bi_g = tl.where(
+            bmax > -float("inf"),
+            (vocab_start + blk * VOCAB_BLOCK + li_g).to(tl.int32),
+            -1,
+        )
+    else:
+        base_seed = tl.load(seeds_ptr + state)
+        g_seed = spec_step_seed(base_seed, 1)
+        bv_b, li_b = gumbel_noised_argmax(
+            vals,
+            global_offs,
+            m,
+            g_seed,
+            step_pos,
+            temp,
+            IS_DRAFTING=False,
+            USE_FP64=False,
+            APPLY_TEMPERATURE=False,
+        )
+        bi_b = tl.where(
+            bv_b > -float("inf"),
+            (vocab_start + blk * VOCAB_BLOCK + li_b).to(tl.int32),
+            -1,
+        )
+        if is_prob_trunk:
+            s0 = tl.load(sparse_ids_ptr + q_off * 8 + 0)
+            s1 = tl.load(sparse_ids_ptr + q_off * 8 + 1)
+            s2 = tl.load(sparse_ids_ptr + q_off * 8 + 2)
+            s3 = tl.load(sparse_ids_ptr + q_off * 8 + 3)
+            s4 = tl.load(sparse_ids_ptr + q_off * 8 + 4)
+            s5 = tl.load(sparse_ids_ptr + q_off * 8 + 5)
+            s6 = tl.load(sparse_ids_ptr + q_off * 8 + 6)
+            s7 = tl.load(sparse_ids_ptr + q_off * 8 + 7)
+            hit_s8 = (
+                ((s0 >= 0) & (bi_b == s0))
+                | ((s1 >= 0) & (bi_b == s1))
+                | ((s2 >= 0) & (bi_b == s2))
+                | ((s3 >= 0) & (bi_b == s3))
+                | ((s4 >= 0) & (bi_b == s4))
+                | ((s5 >= 0) & (bi_b == s5))
+                | ((s6 >= 0) & (bi_b == s6))
+                | ((s7 >= 0) & (bi_b == s7))
+            )
+            if hit_s8:
+                is_s8 = (
+                    ((s0 >= 0) & (global_offs == s0))
+                    | ((s1 >= 0) & (global_offs == s1))
+                    | ((s2 >= 0) & (global_offs == s2))
+                    | ((s3 >= 0) & (global_offs == s3))
+                    | ((s4 >= 0) & (global_offs == s4))
+                    | ((s5 >= 0) & (global_offs == s5))
+                    | ((s6 >= 0) & (global_offs == s6))
+                    | ((s7 >= 0) & (global_offs == s7))
+                )
+                vals_r = tl.where(is_s8, -float("inf"), vals)
+                bv_r, li_r = gumbel_noised_argmax(
+                    vals_r,
+                    global_offs,
+                    m,
+                    g_seed,
+                    step_pos,
+                    temp,
+                    IS_DRAFTING=False,
+                    USE_FP64=False,
+                    APPLY_TEMPERATURE=False,
+                )
+                bv_g = bv_r
+                bi_g = tl.where(
+                    bv_r > -float("inf"),
+                    (vocab_start + blk * VOCAB_BLOCK + li_r).to(tl.int32),
+                    -1,
+                )
+            else:
+                bv_g = bv_b
+                bi_g = bi_b
+        else:
+            hit_c = (
+                has0
+                & (
+                    ((c0 >= 0) & (bi_b == c0))
+                    | ((c1 >= 0) & (bi_b == c1))
+                    | ((c2 >= 0) & (bi_b == c2))
+                    | ((c3 >= 0) & (bi_b == c3))
+                )
+            )
+            if hit_c:
+                is_c = (
+                    ((c0 >= 0) & (global_offs == c0))
+                    | ((c1 >= 0) & (global_offs == c1))
+                    | ((c2 >= 0) & (global_offs == c2))
+                    | ((c3 >= 0) & (global_offs == c3))
+                )
+                vals_r = tl.where(is_c, -float("inf"), vals)
+                bv_r, li_r = gumbel_noised_argmax(
+                    vals_r,
+                    global_offs,
+                    m,
+                    g_seed,
+                    step_pos,
+                    temp,
+                    IS_DRAFTING=False,
+                    USE_FP64=False,
+                    APPLY_TEMPERATURE=False,
+                )
+                bv_g = bv_r
+                bi_g = tl.where(
+                    bv_r > -float("inf"),
+                    (vocab_start + blk * VOCAB_BLOCK + li_r).to(tl.int32),
+                    -1,
+                )
+            else:
+                bv_g = bv_b
+                bi_g = bi_b
+
+    out_idx = row * blk_stride + blk
+    tl.store(bmax_ptr + out_idx, bmax)
+    tl.store(bsum_ptr + out_idx, bsum)
+    tl.store(gval_ptr + out_idx, bv_g)
+    tl.store(gtok_ptr + out_idx, bi_g)
+
+
+@triton.jit
+def _tp_local_multisib_prob_pack_kernel(
+    local_logits_ptr,
+    logits_stride,
+    bmax_ptr,
+    bsum_ptr,
+    gval_ptr,
+    gtok_ptr,
+    blk_stride,
+    pack_out_ptr,           # float32 [num_logits, 16] (64 B/row)
+    pack_stride,
+    cu_num_logits_ptr,
+    query_start_loc_ptr,
+    idx_mapping_ptr,
+    prefill_len_ptr,
+    positions_ptr,
+    input_ids_ptr,
+    temperature_ptr,
+    step_state_ptr,
+    child_tok_ptr,
+    child_row_ptr,
+    child_stride0,
+    sparse_ids_ptr,
+    sparse_chosen_prob_ptr,
+    num_reqs,
+    vocab_start,
+    valid_vocab,
+    num_shard_blks,
+    PADDED_BLOCKS: tl.constexpr,
+):
+    row_i32 = tl.program_id(0)
+    row = row_i32.to(tl.int64)
+
+    state, _step_pos, c0, c1, c2, c3, _local_u, _has0, is_prob_trunk, q_off = (
+        _resolve_multisib_prob_row_meta(
+            row_i32,
+            num_reqs,
+            cu_num_logits_ptr,
+            query_start_loc_ptr,
+            idx_mapping_ptr,
+            prefill_len_ptr,
+            positions_ptr,
+            input_ids_ptr,
+            step_state_ptr,
+            child_tok_ptr,
+            child_row_ptr,
+            child_stride0,
+            sparse_chosen_prob_ptr,
+        )
+    )
+
+    raw_temp = tl.load(temperature_ptr + state).to(tl.float32)
+    is_greedy = raw_temp <= 0.0
+    temp = tl.maximum(raw_temp, 1e-6)
+    inv_temp = tl.where(is_greedy, 1.0, 1.0 / temp)
+
+    blk_offs = tl.arange(0, PADDED_BLOCKS)
+    b_mask = blk_offs < num_shard_blks
+    base_b = row * blk_stride + blk_offs
+
+    bmaxs = tl.load(bmax_ptr + base_b, mask=b_mask, other=-float("inf"))
+    bsums = tl.load(bsum_ptr + base_b, mask=b_mask, other=0.0)
+    shard_max = tl.max(bmaxs, axis=0)
+    shard_sum = tl.where(
+        shard_max > -float("inf"),
+        tl.sum(
+            tl.where(bmaxs > -float("inf"), bsums * tl.exp(bmaxs - shard_max), 0.0),
+            axis=0,
+        ),
+        0.0,
+    )
+
+    gv = tl.load(gval_ptr + base_b, mask=b_mask, other=-float("inf"))
+    best_v = tl.max(gv, axis=0)
+    blk_g = tl.min(
+        tl.where(b_mask & (gv == best_v), blk_offs, PADDED_BLOCKS),
+        axis=0,
+    )
+    best_t = tl.where(
+        best_v > -float("inf"),
+        tl.load(gtok_ptr + row * blk_stride + tl.minimum(blk_g, num_shard_blks - 1)),
+        -1,
+    )
+
+    c0_loc = c0 - vocab_start
+    in0 = (c0 >= vocab_start) & (c0_loc < valid_vocab)
+    lc0 = tl.load(local_logits_ptr + row * logits_stride + tl.maximum(c0_loc, 0), mask=in0, other=-float("inf")).to(tl.float32)
+    lc0 = tl.where(in0 & (lc0 == lc0), lc0 * inv_temp, -float("inf"))
+
+    c1_loc = c1 - vocab_start
+    in1 = (c1 >= vocab_start) & (c1_loc < valid_vocab)
+    lc1 = tl.load(local_logits_ptr + row * logits_stride + tl.maximum(c1_loc, 0), mask=in1, other=-float("inf")).to(tl.float32)
+    lc1 = tl.where(in1 & (lc1 == lc1), lc1 * inv_temp, -float("inf"))
+
+    c2_loc = c2 - vocab_start
+    in2 = (c2 >= vocab_start) & (c2_loc < valid_vocab)
+    lc2 = tl.load(local_logits_ptr + row * logits_stride + tl.maximum(c2_loc, 0), mask=in2, other=-float("inf")).to(tl.float32)
+    lc2 = tl.where(in2 & (lc2 == lc2), lc2 * inv_temp, -float("inf"))
+
+    c3_loc = c3 - vocab_start
+    in3 = (c3 >= vocab_start) & (c3_loc < valid_vocab)
+    lc3 = tl.load(local_logits_ptr + row * logits_stride + tl.maximum(c3_loc, 0), mask=in3, other=-float("inf")).to(tl.float32)
+    lc3 = tl.where(in3 & (lc3 == lc3), lc3 * inv_temp, -float("inf"))
+
+    use_sp8 = (~is_greedy) & is_prob_trunk
+    offs8 = tl.arange(0, 8)
+    ck = tl.load(sparse_ids_ptr + q_off * 8 + offs8, mask=use_sp8, other=-1)
+    ck_loc = ck - vocab_start
+    ck_in = use_sp8 & (ck >= vocab_start) & (ck_loc < valid_vocab)
+    lk = tl.load(
+        local_logits_ptr + row * logits_stride + tl.maximum(ck_loc, 0),
+        mask=ck_in,
+        other=-float("inf"),
+    ).to(tl.float32)
+    lk = tl.where(ck_in & (lk == lk), lk * inv_temp, -float("inf"))
+
+    p_base = pack_out_ptr + row * pack_stride
+    tl.store(p_base + 0, shard_max)
+    tl.store(p_base + 1, shard_sum)
+    tl.store(p_base + 2, best_v)
+    tl.store(p_base + 3, best_t.to(tl.float32))
+    tl.store(p_base + 4 + offs8, lk)
+    tl.store(p_base + 12, lc0)
+    tl.store(p_base + 13, lc1)
+    tl.store(p_base + 14, lc2)
+    tl.store(p_base + 15, lc3)
+
+
+@triton.jit
+def _combine_multisib_prob_pack_row(
+    pack_ptr,
+    row_idx,
+    pack_stride,
+    valid,
+    TP_SIZE: tl.constexpr,
+):
+    base = pack_ptr + tl.cast(row_idx, tl.int64) * pack_stride
+    gmax = tl.load(base + 0, mask=valid, other=-float("inf"))
+    best_v = tl.load(base + 2, mask=valid, other=-float("inf"))
+    best_t = tl.load(base + 3, mask=valid, other=-1.0).to(tl.int32)
+    lc0 = tl.load(base + 12, mask=valid, other=-float("inf"))
+    lc1 = tl.load(base + 13, mask=valid, other=-float("inf"))
+    lc2 = tl.load(base + 14, mask=valid, other=-float("inf"))
+    lc3 = tl.load(base + 15, mask=valid, other=-float("inf"))
+
+    for r in tl.static_range(1, TP_SIZE):
+        off = r * 16
+        m_r = tl.load(base + off + 0, mask=valid, other=-float("inf"))
+        vg_r = tl.load(base + off + 2, mask=valid, other=-float("inf"))
+        tg_r = tl.load(base + off + 3, mask=valid, other=-1.0).to(tl.int32)
+        l0_r = tl.load(base + off + 12, mask=valid, other=-float("inf"))
+        l1_r = tl.load(base + off + 13, mask=valid, other=-float("inf"))
+        l2_r = tl.load(base + off + 14, mask=valid, other=-float("inf"))
+        l3_r = tl.load(base + off + 15, mask=valid, other=-float("inf"))
+
+        gmax = tl.maximum(gmax, m_r)
+        lc0 = tl.maximum(lc0, l0_r)
+        lc1 = tl.maximum(lc1, l1_r)
+        lc2 = tl.maximum(lc2, l2_r)
+        lc3 = tl.maximum(lc3, l3_r)
+
+        take_g = (tg_r >= 0) & (
+            (best_t < 0)
+            | (vg_r > best_v)
+            | ((vg_r == best_v) & (tg_r < best_t))
+        )
+        best_v = tl.where(take_g, vg_r, best_v)
+        best_t = tl.where(take_g, tg_r, best_t)
+
+    gsum = tl.zeros((), dtype=tl.float32)
+    for r in tl.static_range(0, TP_SIZE):
+        off = r * 16
+        m_r = tl.load(base + off + 0, mask=valid, other=-float("inf"))
+        s_r = tl.load(base + off + 1, mask=valid, other=0.0)
+        gsum += tl.where(
+            valid & (gmax > -float("inf")) & (m_r > -float("inf")),
+            s_r * tl.exp(m_r - gmax),
+            0.0,
+        )
+    lse = tl.where(gmax > -float("inf"), gmax + tl.log(gsum), 0.0)
+    has_g = (best_t >= 0) & (best_v > -float("inf"))
+    raw_vr = tl.where(has_g, best_v, -float("inf"))
+    out_t = tl.where(has_g, best_t, -1)
+    return lse, lc0, lc1, lc2, lc3, raw_vr, out_t.to(tl.int64)
+
+
+@triton.jit
+def _multisib_prob_tp_local_verify_kernel(
+    sampled_ptr,
+    sampled_stride,
+    num_sampled_ptr,
+    accepted_nodes_ptr,
+    nodes_stride,
+    off_trunk_moves_ptr,
+    move_src_ptr,
+    move_dst_ptr,
+    gathered_pack_ptr,
+    pack_stride,
+    input_ids_ptr,
+    positions_ptr,
+    query_start_loc_ptr,
+    cu_num_logits_ptr,
+    idx_mapping_ptr,
+    prefill_len_ptr,
+    seeds_ptr,
+    temperature_ptr,
+    step_state_ptr,
+    child_tok_ptr,
+    child_row_ptr,
+    child_stride0,
+    sparse_ids_ptr,
+    sparse_probs_ptr,
+    sparse_chosen_prob_ptr,
+    dcs_ema_ptr,
+    dcs_decay,
+    MAX_DEPTH: tl.constexpr,
+    TP_SIZE: tl.constexpr,
+    UPDATE_DCS: tl.constexpr = False,
+):
+    req = tl.program_id(0)
+    l_start = tl.load(cu_num_logits_ptr + req)
+    l_end = tl.load(cu_num_logits_ptr + req + 1)
+    n_nodes = l_end - l_start
+    max_node = tl.maximum(n_nodes - 1, 0)
+
+    q_start = tl.load(query_start_loc_ptr + req)
+    q_end = tl.load(query_start_loc_ptr + req + 1)
+    first_tok_row = q_end - n_nodes
+    state = tl.load(idx_mapping_ptr + req)
+    prefill_len = tl.load(prefill_len_ptr + state)
+    root_pos = tl.load(positions_ptr + tl.maximum(first_tok_row, q_start))
+    past_prefill = root_pos >= prefill_len
+
+    in_yt = (req >= 0) & (req < 4)
+    st_base = step_state_ptr + tl.where(in_yt, req, 0) * 8
+    ydrop = tl.load(st_base + 0, mask=in_yt, other=0)
+    st_qlen = tl.load(st_base + 2, mask=in_yt, other=0)
+    trunk_len = tl.where(ydrop > 0, st_qlen - ydrop, n_nodes)
+
+    base_seed = tl.load(seeds_ptr + state)
+    raw_temp = tl.load(temperature_ptr + state).to(tl.float32)
+    is_greedy = raw_temp <= 0.0
+    temp_eff = tl.maximum(raw_temp, 1e-6)
+
+    for col in tl.static_range(0, MAX_DEPTH + 1):
+        tl.store(sampled_ptr + req * sampled_stride + col, -1)
+    tl.store(accepted_nodes_ptr + req * nodes_stride + 0, 0)
+    for m in tl.static_range(0, 3):
+        tl.store(move_src_ptr + req * 3 + m, -1)
+        tl.store(move_dst_ptr + req * 3 + m, -1)
+
+    cur = tl.zeros((), dtype=tl.int32)
+    acc = tl.zeros((), dtype=tl.int32)
+    n_moves = tl.zeros((), dtype=tl.int32)
+    alive = n_nodes > 0
+    offs8 = tl.arange(0, 8)
+
+    for _ in tl.static_range(0, MAX_DEPTH):
+        safe_cur = tl.minimum(cur, max_node)
+        g_cur = l_start + safe_cur
+        lse, lc0, lc1, lc2, lc3, raw_vr, tok_g = _combine_multisib_prob_pack_row(
+            gathered_pack_ptr,
+            g_cur,
+            pack_stride,
+            alive,
+            TP_SIZE,
+        )
+        c_base = g_cur * child_stride0
+        c0 = tl.load(child_tok_ptr + c_base + 0, mask=alive, other=-1).to(tl.int64)
+        r0 = tl.load(child_row_ptr + c_base + 0, mask=alive, other=-1)
+        c1 = tl.load(child_tok_ptr + c_base + 1, mask=alive, other=-1).to(tl.int64)
+        r1 = tl.load(child_row_ptr + c_base + 1, mask=alive, other=-1)
+        c2 = tl.load(child_tok_ptr + c_base + 2, mask=alive, other=-1).to(tl.int64)
+        r2 = tl.load(child_row_ptr + c_base + 2, mask=alive, other=-1)
+        c3 = tl.load(child_tok_ptr + c_base + 3, mask=alive, other=-1).to(tl.int64)
+        r3 = tl.load(child_row_ptr + c_base + 3, mask=alive, other=-1)
+
+        has0 = alive & (c0 >= 0) & (r0 > cur)
+        has1 = has0 & (c1 >= 0) & (r1 > cur) & (c1 != c0)
+        has2 = has1 & (c2 >= 0) & (r2 > cur) & (c2 != c0) & (c2 != c1)
+        has3 = has2 & (c3 >= 0) & (r3 > cur) & (c3 != c0) & (c3 != c1) & (c3 != c2)
+
+        if is_greedy:
+            take0 = has0 & (tok_g == c0)
+            take1 = has1 & (~take0) & (tok_g == c1)
+            take2 = has2 & (~take0) & (~take1) & (tok_g == c2)
+            take3 = has3 & (~take0) & (~take1) & (~take2) & (tok_g == c3)
+            rej_tok = tl.where(tok_g >= 0, tok_g, tl.maximum(c0, 0))
+        else:
+            tok_pos_row = tl.maximum(first_tok_row + safe_cur, q_start)
+            step_pos = tl.load(positions_ptr + tok_pos_row, mask=alive, other=0).to(tl.int64)
+
+            in_trunk = has0 & (state >= 0) & (safe_cur >= 0) & (safe_cur < trunk_len) & (safe_cur < 7)
+            q_off = (
+                tl.maximum(state, 0).to(tl.int64) * 7
+                + tl.minimum(tl.maximum(safe_cur, 0), 6).to(tl.int64)
+            )
+            q_chosen = tl.load(sparse_chosen_prob_ptr + q_off, mask=in_trunk, other=0.0).to(tl.float32)
+            is_prob_trunk = in_trunk & (q_chosen > 0.0)
+
+            fb_tok = c0
+            fb_l = lc0
+            fb_tok = tl.where(has1 & (lc1 > fb_l), c1, fb_tok)
+            fb_l = tl.where(has1 & (lc1 > fb_l), lc1, fb_l)
+            fb_tok = tl.where(has2 & (lc2 > fb_l), c2, fb_tok)
+            fb_l = tl.where(has2 & (lc2 > fb_l), lc2, fb_l)
+            fb_tok = tl.where(has3 & (lc3 > fb_l), c3, fb_tok)
+
+            if is_prob_trunk:
+                g_base = gathered_pack_ptr + tl.cast(g_cur, tl.int64) * pack_stride
+                lk = tl.load(g_base + 4 + offs8)
+                for r in tl.static_range(1, TP_SIZE):
+                    lk = tl.maximum(lk, tl.load(g_base + r * 16 + 4 + offs8))
+                ck = tl.load(sparse_ids_ptr + q_off * 8 + offs8).to(tl.int32)
+                qk = tl.load(sparse_probs_ptr + q_off * 8 + offs8).to(tl.float32)
+                valid_k = (ck >= 0) & (qk > 0.0)
+                tp_k = tl.where((ck >= 0) & (lk > -float("inf")), tl.exp(lk - lse), 0.0)
+                rem_k = valid_k
+                log_M = tl.zeros((), dtype=tl.float32)
+
+                # Round 0 (c0)
+                q_rem0 = tl.sum(tl.where(rem_k, qk, 0.0), axis=0)
+                qb0 = tl.where(rem_k & (q_rem0 > 0.0), qk / tl.maximum(q_rem0, 1e-38), 0.0)
+                tp_c0 = tl.sum(tl.where(ck == c0, tp_k, 0.0), axis=0)
+                qb_c0 = tl.sum(tl.where(ck == c0, qb0, 0.0), axis=0)
+                u0 = tl_rand32(spec_step_seed(base_seed, 0), step_pos, False)
+                take0 = has0 & (qb_c0 > 0.0) & ((u0 * qb_c0) < tp_c0)
+                if ~take0:
+                    beta0 = tl.sum(tl.minimum(tp_k, qb0), axis=0)
+                    omb0 = tl.maximum(1.0 - beta0, 1e-38)
+                    tp_k = tl.maximum(0.0, tp_k - qb0) / omb0
+                    log_M = log_M - tl.log(omb0)
+                    rem_k = rem_k & (ck != c0)
+
+                # Round 1 (c1)
+                q_rem1 = tl.sum(tl.where(rem_k, qk, 0.0), axis=0)
+                qb1 = tl.where(rem_k & (q_rem1 > 0.0), qk / tl.maximum(q_rem1, 1e-38), 0.0)
+                tp_c1 = tl.sum(tl.where(ck == c1, tp_k, 0.0), axis=0)
+                qb_c1 = tl.sum(tl.where(ck == c1, qb1, 0.0), axis=0)
+                u1_r = tl_rand32(spec_step_seed(base_seed, 4), step_pos, False)
+                try1 = has1 & (~take0) & (qb_c1 > 0.0)
+                take1 = try1 & ((u1_r * qb_c1) < tp_c1)
+                if try1 & (~take1):
+                    beta1 = tl.sum(tl.minimum(tp_k, qb1), axis=0)
+                    omb1 = tl.maximum(1.0 - beta1, 1e-38)
+                    tp_k = tl.maximum(0.0, tp_k - qb1) / omb1
+                    log_M = log_M - tl.log(omb1)
+                    rem_k = rem_k & (ck != c1)
+
+                # Round 2 (c2)
+                q_rem2 = tl.sum(tl.where(rem_k, qk, 0.0), axis=0)
+                qb2 = tl.where(rem_k & (q_rem2 > 0.0), qk / tl.maximum(q_rem2, 1e-38), 0.0)
+                tp_c2 = tl.sum(tl.where(ck == c2, tp_k, 0.0), axis=0)
+                qb_c2 = tl.sum(tl.where(ck == c2, qb2, 0.0), axis=0)
+                u2_r = tl_rand32(spec_step_seed(base_seed, 8), step_pos, False)
+                try2 = has2 & (~take0) & (~take1) & (qb_c2 > 0.0)
+                take2 = try2 & ((u2_r * qb_c2) < tp_c2)
+                if try2 & (~take2):
+                    beta2 = tl.sum(tl.minimum(tp_k, qb2), axis=0)
+                    omb2 = tl.maximum(1.0 - beta2, 1e-38)
+                    tp_k = tl.maximum(0.0, tp_k - qb2) / omb2
+                    log_M = log_M - tl.log(omb2)
+
+                take3 = tl.zeros((), dtype=tl.int1)
+                if ~(take0 | take1 | take2):
+                    keep_k = (ck >= 0) & (tp_k > 1e-38) & (lk > -float("inf"))
+                    res_lk = tl.where(
+                        keep_k,
+                        lse + tl.log(tl.maximum(tp_k, 1e-38)) - log_M,
+                        -float("inf"),
+                    )
+                    g_seed = spec_step_seed(base_seed, 1)
+                    cand_v, cand_idx = gumbel_noised_argmax(
+                        res_lk,
+                        tl.maximum(ck.to(tl.int32), 0),
+                        keep_k,
+                        g_seed,
+                        step_pos,
+                        temp_eff,
+                        IS_DRAFTING=False,
+                        USE_FP64=False,
+                        APPLY_TEMPERATURE=False,
+                    )
+                    cand_tok = tl.sum(tl.where(offs8 == cand_idx, ck, 0), axis=0)
+                    take_s8 = (cand_v > -float("inf")) & (
+                        (tok_g < 0)
+                        | (cand_v > raw_vr)
+                        | ((cand_v == raw_vr) & (cand_tok < tok_g))
+                    )
+                    rej_tok = tl.where(
+                        take_s8,
+                        cand_tok,
+                        tl.where(tok_g >= 0, tok_g, tl.maximum(fb_tok, 0)),
+                    )
+                else:
+                    rej_tok = tl.maximum(fb_tok, 0)
+            else:
+                p0 = tl.where(has0 & (lc0 > -float("inf")), tl.exp(lc0 - lse), 0.0)
+                p1 = tl.where(has1 & (lc1 > -float("inf")), tl.exp(lc1 - lse), 0.0)
+                p2 = tl.where(has2 & (lc2 > -float("inf")), tl.exp(lc2 - lse), 0.0)
+                p3 = tl.where(has3 & (lc3 > -float("inf")), tl.exp(lc3 - lse), 0.0)
+                u = tl_rand32(spec_step_seed(base_seed, 0), step_pos, False)
+                take0 = has0 & (u < p0)
+                take1 = has1 & (~take0) & (u < (p0 + p1))
+                take2 = has2 & (~take0) & (~take1) & (u < (p0 + p1 + p2))
+                take3 = has3 & (~take0) & (~take1) & (~take2) & (u < (p0 + p1 + p2 + p3))
+                rej_tok = tl.where(tok_g >= 0, tok_g, tl.maximum(fb_tok, 0))
+
+        step_ok = take0 | take1 | take2 | take3
+        emit_tok = tl.where(
+            take0,
+            c0,
+            tl.where(take1, c1, tl.where(take2, c2, tl.where(take3, c3, rej_tok))),
+        )
+        win_row = tl.where(
+            take0,
+            r0,
+            tl.where(take1, r1, tl.where(take2, r2, tl.where(take3, r3, cur))),
+        )
+        tl.store(sampled_ptr + req * sampled_stride + acc, emit_tok.to(tl.int64), mask=alive)
+
+        next_acc = tl.where(step_ok, acc + 1, acc)
+        tl.store(
+            accepted_nodes_ptr + req * nodes_stride + next_acc,
+            win_row,
+            mask=step_ok,
+        )
+        moved = step_ok & (win_row != next_acc)
+        if moved & (n_moves < 3):
+            tl.store(move_src_ptr + req * 3 + n_moves, win_row)
+            tl.store(move_dst_ptr + req * 3 + n_moves, next_acc)
+        n_moves = tl.where(moved, tl.minimum(n_moves + 1, 3), n_moves)
+
+        cur = win_row
+        acc = next_acc
+        alive = step_ok
+
+    safe_leaf = tl.minimum(cur, max_node)
+    _lse_l, _l0_l, _l1_l, _l2_l, _l3_l, _rv_l, tok_leaf = _combine_multisib_prob_pack_row(
+        gathered_pack_ptr,
+        l_start + safe_leaf,
+        pack_stride,
+        alive,
+        TP_SIZE,
+    )
+    tl.store(
+        sampled_ptr + req * sampled_stride + acc,
+        tl.maximum(tok_leaf, 0),
+        mask=alive,
+    )
+    tl.store(num_sampled_ptr + req, acc + 1)
+    tl.store(off_trunk_moves_ptr + req, n_moves)
+    if UPDATE_DCS:
+        if past_prefill & (n_nodes > 1) & (state >= 0):
+            step_alpha = tl.clamp(
+                acc.to(tl.float32) / tl.maximum(n_nodes - 1, 1).to(tl.float32),
+                0.0,
+                1.0,
+            )
+            step_rescue = tl.where(n_moves > 0, 1.0, 0.0)
+            old_a = tl.load(dcs_ema_ptr + state * 2 + 0)
+            old_r = tl.load(dcs_ema_ptr + state * 2 + 1)
+            tl.store(dcs_ema_ptr + state * 2 + 0, dcs_decay * old_a + (1.0 - dcs_decay) * step_alpha)
+            tl.store(dcs_ema_ptr + state * 2 + 1, dcs_decay * old_r + (1.0 - dcs_decay) * step_rescue)
 
 
 # =============================================================================
@@ -2278,7 +3107,7 @@ def _stochastic_tp_local_verify_kernel(
 
         step_ok = take_p | take_a
         emit_tok = tl.where(take_p, p_tok, tl.where(take_a, a_tok, rej_tok))
-        tl.store(sampled_ptr + req * sampled_stride + acc, emit_tok, mask=alive)
+        tl.store(sampled_ptr + req * sampled_stride + acc, emit_tok.to(tl.int64), mask=alive)
 
         next_cur = tl.where(take_p, p_row, tl.where(take_a, a_row, cur))
         next_acc = tl.where(step_ok, acc + 1, acc)
@@ -2394,9 +3223,20 @@ def _sparkspec_full_walk_kernel(
     temperature_ptr,
     prefix_lens_ptr,
     vocab_num_blocks,
-    PADDED_BLOCKS: tl.constexpr,
-    MAX_DEPTH: tl.constexpr,
-    APPLY_TEMP: tl.constexpr,
+    step_state_ptr=None,
+    sparse_ids_ptr=None,
+    sparse_probs_ptr=None,
+    sparse_chosen_prob_ptr=None,
+    res_use_s8_ptr=None,
+    res_s8_ids_ptr=None,
+    res_s8_logits_ptr=None,
+    dcs_ema_ptr=None,
+    dcs_decay=0.85,
+    PADDED_BLOCKS: tl.constexpr = 32,
+    MAX_DEPTH: tl.constexpr = 7,
+    APPLY_TEMP: tl.constexpr = False,
+    HAS_PROB_TREE: tl.constexpr = False,
+    UPDATE_DCS: tl.constexpr = False,
 ):
     req = tl.program_id(0)
     l_start = tl.load(cu_num_logits_ptr + req)
@@ -2430,8 +3270,19 @@ def _sparkspec_full_walk_kernel(
     tm2 = tl.zeros((), dtype=tl.int32) - 1
     tm3 = tl.zeros((), dtype=tl.int32) - 1
     fb_tok = tl.zeros((), dtype=tl.int32) - 1
+    used_s8 = tl.zeros((), dtype=tl.int32)
     alive = n_nodes > 0
     tl.store(accepted_nodes_ptr + req * nodes_stride + 0, 0)
+    if HAS_PROB_TREE:
+        in_yt = (req >= 0) & (req < 4)
+        st_b = step_state_ptr + tl.where(in_yt, req, 0) * 8
+        yd = tl.load(st_b + 0, mask=in_yt, other=0)
+        sq = tl.load(st_b + 2, mask=in_yt, other=0)
+        trunk_len = tl.where(yd > 0, sq - yd, n_nodes)
+        offs8 = tl.arange(0, 8)
+        tl.store(res_use_s8_ptr + req, 0)
+        tl.store(res_s8_ids_ptr + req * 8 + offs8, -1)
+        tl.store(res_s8_logits_ptr + req * 8 + offs8, -float("inf"))
 
     blk_offs = tl.arange(0, PADDED_BLOCKS)
     blk_mask = blk_offs < vocab_num_blocks
@@ -2493,12 +3344,83 @@ def _sparkspec_full_walk_kernel(
         p3 = tl.where(has3 & (~is_greedy) & (l3 > -float("inf")), tl.exp(l3 - lse), 0.0)
 
         step_pos = (prefix_len + acc).to(tl.int64)
-        u = tl_rand32(spec_step_seed(base_seed, 0), step_pos, False)
+        is_prob_node = tl.zeros((), dtype=tl.int1)
+        if HAS_PROB_TREE:
+            in_tr = has0 & (~is_greedy) & (state >= 0) & (safe_cur >= 0) & (safe_cur < trunk_len) & (safe_cur < 7)
+            q_off = tl.maximum(state, 0).to(tl.int64) * 7 + tl.minimum(tl.maximum(safe_cur, 0), 6).to(tl.int64)
+            qc = tl.load(sparse_chosen_prob_ptr + q_off, mask=in_tr, other=0.0).to(tl.float32)
+            is_prob_node = in_tr & (qc > 0.0)
+            if is_prob_node:
+                ck = tl.load(sparse_ids_ptr + q_off * 8 + offs8)
+                qk = tl.load(sparse_probs_ptr + q_off * 8 + offs8).to(tl.float32)
+                lk_s8 = tl.load(
+                    logits_ptr + g_cur.to(tl.int64) * logits_stride + tl.maximum(ck, 0),
+                    mask=(ck >= 0),
+                    other=-float("inf"),
+                ).to(tl.float32) * inv_temp
+                tp_k = tl.where((ck >= 0) & (lk_s8 > -float("inf")), tl.exp(lk_s8 - lse), 0.0)
+                rem_k = (ck >= 0) & (qk > 0.0)
+                log_M = tl.zeros((), dtype=tl.float32)
 
-        take0 = has0 & tl.where(is_greedy, greedy_tok == c0, u < p0)
-        take1 = has1 & (~take0) & tl.where(is_greedy, greedy_tok == c1, u < (p0 + p1))
-        take2 = has2 & (~take0) & (~take1) & tl.where(is_greedy, greedy_tok == c2, u < (p0 + p1 + p2))
-        take3 = has3 & (~take0) & (~take1) & (~take2) & tl.where(is_greedy, greedy_tok == c3, u < (p0 + p1 + p2 + p3))
+                qr0 = tl.sum(tl.where(rem_k, qk, 0.0), axis=0)
+                qb0 = tl.where(rem_k & (qr0 > 0.0), qk / tl.maximum(qr0, 1e-38), 0.0)
+                tp_c0 = tl.sum(tl.where(ck == c0, tp_k, 0.0), axis=0)
+                qb_c0 = tl.sum(tl.where(ck == c0, qb0, 0.0), axis=0)
+                u0 = tl_rand32(spec_step_seed(base_seed, 0), step_pos, False)
+                take0 = has0 & (qb_c0 > 0.0) & ((u0 * qb_c0) < tp_c0)
+                if ~take0:
+                    b0_m = tl.sum(tl.minimum(tp_k, qb0), axis=0)
+                    omb0 = tl.maximum(1.0 - b0_m, 1e-38)
+                    tp_k = tl.maximum(0.0, tp_k - qb0) / omb0
+                    log_M = log_M - tl.log(omb0)
+                    rem_k = rem_k & (ck != c0)
+
+                qr1 = tl.sum(tl.where(rem_k, qk, 0.0), axis=0)
+                qb1 = tl.where(rem_k & (qr1 > 0.0), qk / tl.maximum(qr1, 1e-38), 0.0)
+                tp_c1 = tl.sum(tl.where(ck == c1, tp_k, 0.0), axis=0)
+                qb_c1 = tl.sum(tl.where(ck == c1, qb1, 0.0), axis=0)
+                u1_r = tl_rand32(spec_step_seed(base_seed, 4), step_pos, False)
+                try1 = has1 & (~take0) & (qb_c1 > 0.0)
+                take1 = try1 & ((u1_r * qb_c1) < tp_c1)
+                if try1 & (~take1):
+                    b1_m = tl.sum(tl.minimum(tp_k, qb1), axis=0)
+                    omb1 = tl.maximum(1.0 - b1_m, 1e-38)
+                    tp_k = tl.maximum(0.0, tp_k - qb1) / omb1
+                    log_M = log_M - tl.log(omb1)
+                    rem_k = rem_k & (ck != c1)
+
+                qr2 = tl.sum(tl.where(rem_k, qk, 0.0), axis=0)
+                qb2 = tl.where(rem_k & (qr2 > 0.0), qk / tl.maximum(qr2, 1e-38), 0.0)
+                tp_c2 = tl.sum(tl.where(ck == c2, tp_k, 0.0), axis=0)
+                qb_c2 = tl.sum(tl.where(ck == c2, qb2, 0.0), axis=0)
+                u2_r = tl_rand32(spec_step_seed(base_seed, 8), step_pos, False)
+                try2 = has2 & (~take0) & (~take1) & (qb_c2 > 0.0)
+                take2 = try2 & ((u2_r * qb_c2) < tp_c2)
+                if try2 & (~take2):
+                    b2_m = tl.sum(tl.minimum(tp_k, qb2), axis=0)
+                    omb2 = tl.maximum(1.0 - b2_m, 1e-38)
+                    tp_k = tl.maximum(0.0, tp_k - qb2) / omb2
+                    log_M = log_M - tl.log(omb2)
+                take3 = tl.zeros((), dtype=tl.int1)
+                if ~(take0 | take1 | take2):
+                    keep_k = (ck >= 0) & (tp_k > 1e-38) & (lk_s8 > -float("inf"))
+                    res_lk = tl.where(keep_k, lse + tl.log(tl.maximum(tp_k, 1e-38)) - log_M, -float("inf"))
+                    used_s8 = tl.full((), 1, dtype=tl.int32)
+                    tl.store(res_s8_ids_ptr + req * 8 + offs8, ck)
+                    tl.store(res_s8_logits_ptr + req * 8 + offs8, res_lk)
+            else:
+                u = tl_rand32(spec_step_seed(base_seed, 0), step_pos, False)
+                take0 = has0 & tl.where(is_greedy, greedy_tok == c0, u < p0)
+                take1 = has1 & (~take0) & tl.where(is_greedy, greedy_tok == c1, u < (p0 + p1))
+                take2 = has2 & (~take0) & (~take1) & tl.where(is_greedy, greedy_tok == c2, u < (p0 + p1 + p2))
+                take3 = has3 & (~take0) & (~take1) & (~take2) & tl.where(is_greedy, greedy_tok == c3, u < (p0 + p1 + p2 + p3))
+        else:
+            u = tl_rand32(spec_step_seed(base_seed, 0), step_pos, False)
+            take0 = has0 & tl.where(is_greedy, greedy_tok == c0, u < p0)
+            take1 = has1 & (~take0) & tl.where(is_greedy, greedy_tok == c1, u < (p0 + p1))
+            take2 = has2 & (~take0) & (~take1) & tl.where(is_greedy, greedy_tok == c2, u < (p0 + p1 + p2))
+            take3 = has3 & (~take0) & (~take1) & (~take2) & tl.where(is_greedy, greedy_tok == c3, u < (p0 + p1 + p2 + p3))
+
         step_ok = take0 | take1 | take2 | take3
 
         emit_tok = tl.where(
@@ -2509,7 +3431,7 @@ def _sparkspec_full_walk_kernel(
         )
         tl.store(sampled_ptr + req * sampled_stride + acc, emit_tok, mask=step_ok)
 
-        rej_here = alive & (~step_ok) & (~is_greedy)
+        rej_here = alive & (~step_ok) & (~is_greedy) & (~is_prob_node)
         f0 = has0 & (l0 > -float("inf"))
         f1 = has1 & (l1 > -float("inf"))
         f2 = has2 & (l2 > -float("inf"))
@@ -2548,8 +3470,22 @@ def _sparkspec_full_walk_kernel(
     tl.store(mask_toks_ptr + req * 4 + 2, tm2)
     tl.store(mask_toks_ptr + req * 4 + 3, tm3)
     tl.store(fb_tok_ptr + req, fb_tok)
+    if HAS_PROB_TREE:
+        tl.store(res_use_s8_ptr + req, used_s8)
     tl.store(num_sampled_ptr + req, acc + 1)
     tl.store(off_trunk_moves_ptr + req, n_moves)
+    if UPDATE_DCS:
+        if (n_nodes > 1) & (state >= 0):
+            step_alpha = tl.clamp(
+                acc.to(tl.float32) / tl.maximum(n_nodes - 1, 1).to(tl.float32),
+                0.0,
+                1.0,
+            )
+            step_rescue = tl.where(n_moves > 0, 1.0, 0.0)
+            old_a = tl.load(dcs_ema_ptr + state * 2 + 0)
+            old_r = tl.load(dcs_ema_ptr + state * 2 + 1)
+            tl.store(dcs_ema_ptr + state * 2 + 0, dcs_decay * old_a + (1.0 - dcs_decay) * step_alpha)
+            tl.store(dcs_ema_ptr + state * 2 + 1, dcs_decay * old_r + (1.0 - dcs_decay) * step_rescue)
 
 
 @triton.jit
@@ -2567,8 +3503,11 @@ def _sparkspec_full_gumbel_block_kernel(
     block_arg_ptr,
     blk_stride,
     vocab_size,
-    VOCAB_BLOCK: tl.constexpr,
-    APPLY_TEMP: tl.constexpr,
+    res_use_s8_ptr=None,
+    res_s8_ids_ptr=None,
+    VOCAB_BLOCK: tl.constexpr = 4096,
+    APPLY_TEMP: tl.constexpr = False,
+    HAS_PROB_TREE: tl.constexpr = False,
 ):
     req = tl.program_id(0)
     blk = tl.program_id(1)
@@ -2593,6 +3532,11 @@ def _sparkspec_full_gumbel_block_kernel(
         vals = tl.where(is_greedy, vals, vals * (1.0 / temp))
 
     is_masked = (offs == m0) | (offs == m1) | (offs == m2) | (offs == m3) | (vals != vals)
+    if HAS_PROB_TREE:
+        if tl.load(res_use_s8_ptr + req) != 0:
+            for k in tl.static_range(0, 8):
+                sk = tl.load(res_s8_ids_ptr + req * 8 + k)
+                is_masked = is_masked | ((sk >= 0) & (offs == sk))
     vals = tl.where(is_masked, -float("inf"), vals)
 
     if is_greedy:
@@ -2632,7 +3576,15 @@ def _sparkspec_full_gumbel_reduce_kernel(
     blk_stride,
     fb_tok_ptr,
     vocab_num_blocks,
-    PADDED_BLOCKS: tl.constexpr,
+    idx_mapping_ptr=None,
+    seeds_ptr=None,
+    temperature_ptr=None,
+    prefix_lens_ptr=None,
+    res_use_s8_ptr=None,
+    res_s8_ids_ptr=None,
+    res_s8_logits_ptr=None,
+    PADDED_BLOCKS: tl.constexpr = 32,
+    HAS_PROB_TREE: tl.constexpr = False,
 ):
     req = tl.program_id(0)
     offs = tl.arange(0, PADDED_BLOCKS)
@@ -2646,10 +3598,40 @@ def _sparkspec_full_gumbel_reduce_kernel(
     )
     best_blk = tl.where(best_val > -float("inf"), best_blk, 0)
     tok = tl.load(block_arg_ptr + req * blk_stride + best_blk).to(tl.int64)
+    acc = tl.load(num_sampled_ptr + req) - 1
+    if HAS_PROB_TREE:
+        if tl.load(res_use_s8_ptr + req) != 0:
+            offs8 = tl.arange(0, 8)
+            ck = tl.load(res_s8_ids_ptr + req * 8 + offs8)
+            rlk = tl.load(res_s8_logits_ptr + req * 8 + offs8)
+            keep_k = (ck >= 0) & (rlk > -float("inf"))
+            state = tl.load(idx_mapping_ptr + req)
+            base_seed = tl.load(seeds_ptr + state)
+            temp_eff = tl.maximum(tl.load(temperature_ptr + state).to(tl.float32), 1e-6)
+            pos = (tl.load(prefix_lens_ptr + req) + tl.maximum(acc, 0)).to(tl.int64)
+            g_seed = spec_step_seed(base_seed, 1)
+            cand_v, cand_idx = gumbel_noised_argmax(
+                rlk,
+                tl.maximum(ck, 0),
+                keep_k,
+                g_seed,
+                pos,
+                temp_eff,
+                IS_DRAFTING=False,
+                USE_FP64=False,
+                APPLY_TEMPERATURE=False,
+            )
+            cand_tok = tl.sum(tl.where(offs8 == cand_idx, ck, 0), axis=0).to(tl.int64)
+            take_s8 = (cand_v > -float("inf")) & (
+                (best_val == -float("inf"))
+                | (cand_v > best_val)
+                | ((cand_v == best_val) & (cand_tok < tok))
+            )
+            best_val = tl.where(take_s8, cand_v, best_val)
+            tok = tl.where(take_s8, cand_tok, tok)
     if best_val == -float("inf"):
         fb = tl.load(fb_tok_ptr + req).to(tl.int64)
         tok = tl.where(fb >= 0, fb, 0)
-    acc = tl.load(num_sampled_ptr + req) - 1
     if acc >= 0:
         tl.store(sampled_ptr + req * sampled_stride + acc, tok)
 
@@ -2989,6 +3971,21 @@ class Hy41YTreeManager:
         self._stoch_fb_tok = torch.full(
             (YTREE_MAX_REQS,), -1, dtype=torch.int32, device=device
         )
+        self.sparkspec_cfg = SparkSpecConfig.from_env(
+            default_max_reqs=YTREE_MAX_REQS, default_max_q=YTREE_MAX_Q
+        )
+        self.attn_adapter: SparkSpecAttentionAdapter = BlockPooledIndexAdapter(ratio=4)
+        self.dcs_controller = SparkSpecDCSController(max_num_reqs, device)
+        self.req_dcs_ema = self.dcs_controller.ema_state
+        self._stoch_use_s8 = torch.zeros(
+            YTREE_MAX_REQS, dtype=torch.int32, device=device
+        )
+        self._stoch_res_s8_ids = torch.full(
+            (YTREE_MAX_REQS, 8), -1, dtype=torch.int32, device=device
+        )
+        self._stoch_res_s8_logits = torch.full(
+            (YTREE_MAX_REQS, 8), -float("inf"), dtype=torch.float32, device=device
+        )
 
         self._caches_bound = False
         self._mla_layer_names: list[str] = []
@@ -3136,6 +4133,7 @@ class Hy41YTreeManager:
                 self._pending_clears, dtype=torch.int64, device=self.device
             )
             self.req_has_tree.index_fill_(0, idx, 0)
+            self.dcs_controller.reset_slots(idx)
             self._pending_clears.clear()
         if self._pending_disallow_writes:
             items = list(self._pending_disallow_writes.items())
@@ -3296,7 +4294,9 @@ class Hy41YTreeManager:
 
         _sp_state = get_active_sparse_prob_draft_state()
         prob_draft_active = bool(_sp_state is not None and _sp_state.enabled)
-        if prob_draft_active and idx_mapping_np is not None:
+        prob_tree_ok = spark_hy41_sparkspec_prob_tree_enabled()
+        dcs_ok = spark_hy41_sparkspec_dcs_enabled()
+        if prob_draft_active and (not prob_tree_ok) and idx_mapping_np is not None:
             valid_slots = [int(s) for s in idx_mapping_np[:num_reqs] if int(s) >= 0]
             if valid_slots and any(self.req_temp_np[si] > 0.0 for si in valid_slots):
                 self.clear_batch_trees(idx_mapping, idx_mapping_np)
@@ -3359,23 +4359,27 @@ class Hy41YTreeManager:
             float(spark_hy41_ytree_temp_calib_beta()),
             float(spark_hy41_ytree_av_boost_scale()),
             HAS_COPY_STATE=has_copy_state,
+            dcs_ema_ptr=self.req_dcs_ema,
             HAS_BUSH_CANDS=has_bush,
             HAS_AV_OUT=has_av_out,
             PROB_DRAFT_ACTIVE=prob_draft_active,
+            ALLOW_PROB_TREE=prob_tree_ok,
+            ENABLE_DCS=dcs_ok,
         )
+        block_prob_t = prob_draft_active and (not prob_tree_ok)
         if idx_mapping_np is not None:
             for s in idx_mapping_np:
                 si = int(s)
                 if (
                     si >= 0
                     and not self.req_disallow_tree_np[si]
-                    and not (prob_draft_active and self.req_temp_np[si] > 0.0)
+                    and not (block_prob_t and self.req_temp_np[si] > 0.0)
                 ):
                     self._pending_tree_slots.add(si)
         else:
             for si in range(self.max_num_reqs):
                 if not self.req_disallow_tree_np[si] and not (
-                    prob_draft_active and self.req_temp_np[si] > 0.0
+                    block_prob_t and self.req_temp_np[si] > 0.0
                 ):
                     self._pending_tree_slots.add(si)
         if return_av_conf:
@@ -3448,7 +4452,7 @@ class Hy41YTreeManager:
             valid_slots = [int(s) for s in idx_np[:num_reqs] if int(s) >= 0]
             if valid_slots:
                 has_any_pending = any(s in self._pending_tree_slots for s in valid_slots)
-                if prob_draft_active:
+                if prob_draft_active and not spark_hy41_sparkspec_prob_tree_enabled():
                     all_prob_blocked = any(self.req_temp_np[s] > 0.0 for s in valid_slots)
 
         if (
@@ -3507,6 +4511,8 @@ class Hy41YTreeManager:
             0,
             ALLOW_BUSH=spark_hy41_sparkspec_bush_enabled(),
             MAX_Q=YTREE_MAX_Q,
+            dcs_ema_ptr=self.req_dcs_ema,
+            ENABLE_DCS=spark_hy41_sparkspec_dcs_enabled(),
         )
         if idx_np is not None and self._pending_tree_slots:
             self._pending_tree_slots.difference_update(
@@ -3588,10 +4594,13 @@ class Hy41YTreeManager:
             self.child_tok,
             self.child_row,
             self.child_tok.stride(0),
+            self.req_dcs_ema,
+            float(spark_hy41_sparkspec_dcs_decay()),
             IS_TREE_STEP=is_tree,
             MAX_DEPTH=max_depth,
             PAIR_WIDTH=4,
             TP_SIZE=self.tp_size,
+            UPDATE_DCS=spark_hy41_sparkspec_dcs_enabled(),
         )
         if is_tree:
             self.pending_verdict = Hy41YTreeVerdict(
@@ -3740,9 +4749,12 @@ class Hy41YTreeManager:
                 self.child_tok,
                 self.child_row,
                 self.child_tok.stride(0),
+                self.req_dcs_ema,
+                float(spark_hy41_sparkspec_dcs_decay()),
                 IS_TREE_STEP=is_tr,
                 MAX_DEPTH=self.num_draft_steps if is_tr else self.max_verify_steps,
                 TP_SIZE=self.tp_size,
+                UPDATE_DCS=spark_hy41_sparkspec_dcs_enabled(),
             )
 
         # Also pre-warm Sparse Top-8 linear variant
@@ -3849,6 +4861,97 @@ class Hy41YTreeManager:
             TP_SIZE=self.tp_size,
             HAS_SPARSE_TOP8=True,
         )
+        if spark_hy41_sparkspec_prob_tree_enabled():
+            dcs_on = spark_hy41_sparkspec_dcs_enabled()
+            dcs_dec = float(spark_hy41_sparkspec_dcs_decay())
+            _tp_local_multisib_prob_block_kernel[(2, self._num_shard_blks)](
+                d_logits,
+                d_logits.stride(0),
+                self._local_stoch_bmax,
+                self._local_stoch_bsum,
+                self._local_stoch_gval_r,
+                self._local_stoch_gtok_r,
+                blk_stride,
+                d_cu,
+                d_qsl,
+                d_idx,
+                d_pref,
+                d_pos,
+                d_ids,
+                d_seeds,
+                d_temp,
+                self.step_state,
+                self.child_tok,
+                self.child_row,
+                self.child_tok.stride(0),
+                d_sp_ids,
+                d_sp_cprob,
+                1,
+                self.vocab_start,
+                self.valid_vocab,
+                VOCAB_BLOCK=1024,
+            )
+            _tp_local_multisib_prob_pack_kernel[(2,)](
+                d_logits,
+                d_logits.stride(0),
+                self._local_stoch_bmax,
+                self._local_stoch_bsum,
+                self._local_stoch_gval_r,
+                self._local_stoch_gtok_r,
+                blk_stride,
+                d_pack16,
+                d_pack16.stride(0),
+                d_cu,
+                d_qsl,
+                d_idx,
+                d_pref,
+                d_pos,
+                d_ids,
+                d_temp,
+                self.step_state,
+                self.child_tok,
+                self.child_row,
+                self.child_tok.stride(0),
+                d_sp_ids,
+                d_sp_cprob,
+                1,
+                self.vocab_start,
+                self.valid_vocab,
+                self._num_shard_blks,
+                PADDED_BLOCKS=self._padded_shard_blks,
+            )
+            _multisib_prob_tp_local_verify_kernel[(1,)](
+                d_samp,
+                d_samp.stride(0),
+                d_nsamp,
+                d_nodes,
+                d_nodes.stride(0),
+                d_moves,
+                d_msrc,
+                d_msrc,
+                d_gpack16,
+                d_gpack16.stride(0),
+                d_ids,
+                d_pos,
+                d_qsl,
+                d_cu,
+                d_idx,
+                d_pref,
+                d_seeds,
+                d_temp,
+                self.step_state,
+                self.child_tok,
+                self.child_row,
+                self.child_tok.stride(0),
+                d_sp_ids,
+                d_sp_probs,
+                d_sp_cprob,
+                self.req_dcs_ema,
+                dcs_dec,
+                MAX_DEPTH=self.num_draft_steps,
+                TP_SIZE=self.tp_size,
+                UPDATE_DCS=dcs_on,
+            )
 
     def verify_stochastic_tp_local(
         self,
@@ -3874,11 +4977,15 @@ class Hy41YTreeManager:
             if sparse_state is not None
             else get_active_sparse_prob_draft_state()
         )
-        has_sp = bool(
-            spd is not None and getattr(spd, "enabled", False) and not is_tree
+        spd_on = bool(spd is not None and getattr(spd, "enabled", False))
+        has_sp_tree = bool(
+            spd_on and is_tree and spark_hy41_sparkspec_prob_tree_enabled()
         )
+        has_sp = bool(spd_on and not is_tree)
         self._ensure_local_stoch_scratch(num_logits)
         blk_stride = self._local_stoch_bmax.stride(0)
+        dcs_on = spark_hy41_sparkspec_dcs_enabled()
+        dcs_dec = float(spark_hy41_sparkspec_dcs_decay())
 
         out_cols = self.max_verify_steps + 1
         sampled = input_batch.cu_num_logits.new_full(
@@ -3887,6 +4994,127 @@ class Hy41YTreeManager:
         num_sampled = input_batch.cu_num_logits.new_empty(
             (num_reqs,), dtype=torch.int32
         )
+
+        if has_sp_tree:
+            pack16 = (
+                self._local_stoch_pack_buf.view(-1)[: num_logits * 16].view(
+                    num_logits, 16
+                )
+            )
+            _tp_local_multisib_prob_block_kernel[(num_logits, self._num_shard_blks)](
+                local_logits,
+                local_logits.stride(0),
+                self._local_stoch_bmax,
+                self._local_stoch_bsum,
+                self._local_stoch_gval_r,
+                self._local_stoch_gtok_r,
+                blk_stride,
+                input_batch.cu_num_logits,
+                input_batch.query_start_loc,
+                input_batch.idx_mapping,
+                prefill_len_gpu,
+                input_batch.positions,
+                input_batch.input_ids,
+                seeds_gpu,
+                temperature_gpu,
+                self.step_state,
+                self.child_tok,
+                self.child_row,
+                self.child_tok.stride(0),
+                spd.sparse_ids,
+                spd.sparse_chosen_prob,
+                num_reqs,
+                self.vocab_start,
+                self.valid_vocab,
+                VOCAB_BLOCK=1024,
+            )
+            _tp_local_multisib_prob_pack_kernel[(num_logits,)](
+                local_logits,
+                local_logits.stride(0),
+                self._local_stoch_bmax,
+                self._local_stoch_bsum,
+                self._local_stoch_gval_r,
+                self._local_stoch_gtok_r,
+                blk_stride,
+                pack16,
+                pack16.stride(0),
+                input_batch.cu_num_logits,
+                input_batch.query_start_loc,
+                input_batch.idx_mapping,
+                prefill_len_gpu,
+                input_batch.positions,
+                input_batch.input_ids,
+                temperature_gpu,
+                self.step_state,
+                self.child_tok,
+                self.child_row,
+                self.child_tok.stride(0),
+                spd.sparse_ids,
+                spd.sparse_chosen_prob,
+                num_reqs,
+                self.vocab_start,
+                self.valid_vocab,
+                self._num_shard_blks,
+                PADDED_BLOCKS=self._padded_shard_blks,
+            )
+            gathered16 = (
+                tensor_model_parallel_all_gather(pack16, dim=-1)
+                if self.tp_size > 1
+                else pack16
+            )
+            accepted_nodes = input_batch.cu_num_logits.new_empty(
+                (num_reqs, YTREE_MAX_Q), dtype=torch.int32
+            )
+            off_trunk_moves = input_batch.cu_num_logits.new_zeros(
+                (num_reqs,), dtype=torch.int32
+            )
+            move_src = input_batch.cu_num_logits.new_empty(
+                (num_reqs, SPARKSPEC_MAX_MOVES), dtype=torch.int32
+            )
+            move_dst = input_batch.cu_num_logits.new_empty(
+                (num_reqs, SPARKSPEC_MAX_MOVES), dtype=torch.int32
+            )
+            _multisib_prob_tp_local_verify_kernel[(num_reqs,)](
+                sampled,
+                sampled.stride(0),
+                num_sampled,
+                accepted_nodes,
+                accepted_nodes.stride(0),
+                off_trunk_moves,
+                move_src,
+                move_dst,
+                gathered16,
+                gathered16.stride(0),
+                input_batch.input_ids,
+                input_batch.positions,
+                input_batch.query_start_loc,
+                input_batch.cu_num_logits,
+                input_batch.idx_mapping,
+                prefill_len_gpu,
+                seeds_gpu,
+                temperature_gpu,
+                self.step_state,
+                self.child_tok,
+                self.child_row,
+                self.child_tok.stride(0),
+                spd.sparse_ids,
+                spd.sparse_probs,
+                spd.sparse_chosen_prob,
+                self.req_dcs_ema,
+                dcs_dec,
+                MAX_DEPTH=self.num_draft_steps,
+                TP_SIZE=self.tp_size,
+                UPDATE_DCS=dcs_on,
+            )
+            self.pending_verdict = Hy41YTreeVerdict(
+                accepted_nodes=accepted_nodes,
+                alt_branch_won=off_trunk_moves,
+                move_src_rel=move_src,
+                move_dst_rel=move_dst,
+                prefix_lens=self.prefix_lens[:num_reqs],
+                is_ytree_step=True,
+            )
+            return sampled, num_sampled
 
         if has_sp:
             pack16 = (
@@ -4105,9 +5333,12 @@ class Hy41YTreeManager:
             self.child_tok,
             self.child_row,
             self.child_tok.stride(0),
+            self.req_dcs_ema,
+            dcs_dec,
             IS_TREE_STEP=is_tree,
             MAX_DEPTH=max_depth,
             TP_SIZE=self.tp_size,
+            UPDATE_DCS=dcs_on,
         )
         if is_tree:
             self.pending_verdict = Hy41YTreeVerdict(
@@ -4128,6 +5359,7 @@ class Hy41YTreeManager:
         temperature_gpu: torch.Tensor,
         *,
         apply_temperature: bool = False,
+        sparse_state: Any = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Full-vocab processed-logits fallback (`top_p < 1.0` / `top_k` / mixed
         `T = 0` + `T > 0` batches) for `1 <= C <= 4` multi-sibling bush/star trees."""
@@ -4177,6 +5409,23 @@ class Hy41YTreeManager:
             (num_reqs, SPARKSPEC_MAX_MOVES), dtype=torch.int32
         )
 
+        from vllm.models.hy_v4_flash.nvidia.sparse_prob_draft import (
+            get_active_sparse_prob_draft_state,
+        )
+
+        spd = (
+            sparse_state
+            if sparse_state is not None
+            else get_active_sparse_prob_draft_state()
+        )
+        has_prob_tr = bool(
+            spd is not None
+            and getattr(spd, "enabled", False)
+            and spark_hy41_sparkspec_prob_tree_enabled()
+        )
+        dcs_on = spark_hy41_sparkspec_dcs_enabled()
+        dcs_dec = float(spark_hy41_sparkspec_dcs_decay())
+
         _sparkspec_full_walk_kernel[(num_reqs,)](
             sampled,
             sampled.stride(0),
@@ -4204,9 +5453,20 @@ class Hy41YTreeManager:
             temperature_gpu,
             self.prefix_lens,
             num_blocks,
+            self.step_state,
+            spd.sparse_ids if has_prob_tr else self.step_state,
+            spd.sparse_probs if has_prob_tr else self.req_dcs_ema,
+            spd.sparse_chosen_prob if has_prob_tr else self.req_dcs_ema,
+            self._stoch_use_s8,
+            self._stoch_res_s8_ids,
+            self._stoch_res_s8_logits,
+            self.req_dcs_ema,
+            dcs_dec,
             PADDED_BLOCKS=triton.next_power_of_2(num_blocks),
             MAX_DEPTH=self.num_draft_steps,
             APPLY_TEMP=bool(apply_temperature),
+            HAS_PROB_TREE=has_prob_tr,
+            UPDATE_DCS=dcs_on,
         )
         _sparkspec_full_gumbel_block_kernel[(num_reqs, num_blocks)](
             processed_logits,
@@ -4222,8 +5482,11 @@ class Hy41YTreeManager:
             self._stoch_blk_arg,
             self._stoch_blk_max.stride(0),
             vocab_size,
+            self._stoch_use_s8,
+            self._stoch_res_s8_ids,
             VOCAB_BLOCK=v_blk,
             APPLY_TEMP=bool(apply_temperature),
+            HAS_PROB_TREE=has_prob_tr,
         )
         _sparkspec_full_gumbel_reduce_kernel[(num_reqs,)](
             sampled,
@@ -4234,7 +5497,15 @@ class Hy41YTreeManager:
             self._stoch_blk_max.stride(0),
             self._stoch_fb_tok,
             num_blocks,
+            input_batch.idx_mapping,
+            seeds_gpu,
+            temperature_gpu,
+            self.prefix_lens,
+            self._stoch_use_s8,
+            self._stoch_res_s8_ids,
+            self._stoch_res_s8_logits,
             PADDED_BLOCKS=triton.next_power_of_2(num_blocks),
+            HAS_PROB_TREE=has_prob_tr,
         )
         self.pending_verdict = Hy41YTreeVerdict(
             accepted_nodes=accepted_nodes,
