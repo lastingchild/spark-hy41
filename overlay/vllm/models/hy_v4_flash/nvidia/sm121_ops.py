@@ -92,8 +92,15 @@ _ENABLE_IHC_INPLACE: bool = _parse_flag("SPARK_HY41_SM121_IHC_INPLACE", "1")
 _IHC_MIN_ROWS: int = max(1, _parse_int("SPARK_HY41_SM121_IHC_MIN_ROWS", 1))
 _ENABLE_MLA_BMM_FP8: bool = _parse_flag("SPARK_HY41_MLA_BMM_FP8", "1")
 _MLA_BMM_W8A16_MAX_M: int = max(0, _parse_int("SPARK_HY41_MLA_BMM_W8A16_MAX_M", 0))
+_ENABLE_SPARSE_MLA_BMM_W8A8: bool = _parse_flag(
+    "SPARK_HY41_SPARSE_MLA_BMM_W8A8", "1"
+)
+_SPARSE_MLA_BMM_W8A8_MIN_M: int = max(
+    1, _parse_int("SPARK_HY41_SPARSE_MLA_BMM_W8A8_MIN_M", 65)
+)
 _MLA_DEQUANT_BUF_CACHE: dict[int, torch.Tensor] = {}
 _MLA_UK_DEQUANT_BUF_CACHE: dict[int, torch.Tensor] = {}
+_MLA_W8A8_SCRATCH_CACHE: dict[int, torch.Tensor] = {}
 _PTPC_DEQUANT_BUF_CACHE: dict[int, torch.Tensor] = {}
 _W8A8_RES_BUF_CACHE: dict[int, torch.Tensor] = {}
 _W8A8_WPACK_BUF_CACHE: dict[int, torch.Tensor] = {}
@@ -226,6 +233,11 @@ _ENABLE_LATENT_UP_RS_OVERLAP: bool = _parse_flag(
 _LATENT_UP_DIRECT_W8A16_MAX_M: int = max(
     0, _parse_int("SPARK_HY41_LATENT_UP_DIRECT_W8A16_MAX_M", 0)
 )
+_ENABLE_LATENT_UP_W8A8: bool = _parse_flag("SPARK_HY41_LATENT_UP_W8A8", "1")
+_ENABLE_W8A8_FUSED_RESIDUAL: bool = _parse_flag(
+    "SPARK_HY41_W8A8_FUSED_RESIDUAL", "1"
+)
+_ENABLE_INDEXER_PROJ_FP8: bool = _parse_flag("SPARK_HY41_INDEXER_PROJ_FP8", "1")
 _ARMED_IHC_FP8: tuple[bool, bool] | None = None
 _LAST_IHC_PREQUANT: (
     tuple[int, int, torch.Tensor, torch.Tensor, bool]
@@ -269,6 +281,12 @@ def _load_hy41_sm121_library() -> bool:
         return _LIB_LOADED
     _LIB_LOADED = False
     return False
+
+
+def _has_live_sm121_op(op_name: str) -> bool:
+    return has_sm121_op(op_name) and hasattr(
+        getattr(torch.ops, "hy41_sm121", None), op_name
+    )
 
 
 def has_sm121_op(op_name: str) -> bool:
@@ -1949,6 +1967,187 @@ def _get_mla_dequant_scratch(
     return buf[:numel]
 
 
+def _get_mla_w8a8_scratch(device: torch.device, nbytes: int) -> torch.Tensor:
+    dev_idx = -1 if device.index is None else int(device.index)
+    aligned = (int(nbytes) + 15) & ~15
+    buf = _MLA_W8A8_SCRATCH_CACHE.get(dev_idx)
+    if buf is None or buf.numel() < aligned:
+        cap = max(aligned, 512 * 32 * 528)
+        buf = torch.empty(cap, dtype=torch.uint8, device=device)
+        _MLA_W8A8_SCRATCH_CACHE[dev_idx] = buf
+    return buf[:aligned]
+
+
+def _slice_mla_w8a8_scratch(
+    device: torch.device,
+    rows: int,
+    heads: int,
+    fp8_cols: int,
+    scratch_u8: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    mh = int(rows) * int(heads)
+    fp8_bytes = mh * int(fp8_cols)
+    fp8_off = (fp8_bytes + 15) & ~15
+    sc_bytes = mh * 4
+    need_bytes = fp8_off + sc_bytes
+    raw: torch.Tensor
+    if scratch_u8 is not None:
+        u8 = (
+            scratch_u8
+            if scratch_u8.dtype == torch.uint8
+            else scratch_u8.view(torch.uint8)
+        )
+        if (
+            not u8.is_cuda
+            or not u8.is_contiguous()
+            or u8.numel() < need_bytes
+            or (int(u8.data_ptr()) & 15) != 0
+        ):
+            return None
+        raw = u8.reshape(-1)
+    else:
+        raw = _get_mla_w8a8_scratch(device, need_bytes)
+        if (int(raw.data_ptr()) & 15) != 0:
+            return None
+    fp8_buf = raw[:fp8_bytes]
+    sc_buf = raw[fp8_off : fp8_off + sc_bytes].view(torch.float32)
+    return fp8_buf, sc_buf
+
+
+def try_mla_uk_cat_w8a8_bf16(
+    mqa_q: torch.Tensor,
+    w_uk_fp8: torch.Tensor | None,
+    w_uk_scale: torch.Tensor | None,
+    *,
+    out: torch.Tensor | None = None,
+    scratch_u8: torch.Tensor | None = None,
+) -> torch.Tensor | None:
+    """Zero-spill SM121 m16n8k32 W8A8 `q_nope @ W_UK^T` + fused `q_pe` concat -> `[M, H, 576]`."""
+    if (
+        not _ENABLE_MLA_BMM_FP8
+        or not _ENABLE_SPARSE_MLA_BMM_W8A8
+        or w_uk_fp8 is None
+        or w_uk_scale is None
+        or (scratch_u8 is None and torch.cuda.is_current_stream_capturing())
+        or not _has_live_sm121_op("mla_uk_cat_w8a8_bf16_hy41")
+    ):
+        return None
+    if (
+        not mqa_q.is_cuda
+        or mqa_q.dtype != torch.bfloat16
+        or mqa_q.ndim != 3
+        or mqa_q.shape[2] != 256
+        or mqa_q.stride(2) != 1
+        or mqa_q.stride(0) < 0
+        or mqa_q.stride(1) < 0
+        or (mqa_q.stride(0) & 7) != 0
+        or (mqa_q.stride(1) & 7) != 0
+    ):
+        return None
+    rows, heads, _ = (int(mqa_q.shape[0]), int(mqa_q.shape[1]), int(mqa_q.shape[2]))
+    if rows < _SPARSE_MLA_BMM_W8A8_MIN_M or heads <= 0:
+        return None
+    if (
+        not w_uk_fp8.is_cuda
+        or w_uk_fp8.dtype != torch.float8_e4m3fn
+        or w_uk_fp8.shape != (heads, 512, 192)
+        or not w_uk_fp8.is_contiguous()
+        or not w_uk_scale.is_cuda
+        or w_uk_scale.dtype != torch.float32
+        or w_uk_scale.shape != (heads, 512)
+        or not w_uk_scale.is_contiguous()
+    ):
+        return None
+    if out is not None:
+        if (
+            not out.is_cuda
+            or not out.is_contiguous()
+            or out.dtype != torch.bfloat16
+            or out.shape != (rows, heads, 576)
+        ):
+            return None
+    else:
+        out = mqa_q.new_empty((rows, heads, 576))
+    if ((int(mqa_q.data_ptr()) | int(w_uk_fp8.data_ptr()) | int(out.data_ptr())) & 15) != 0:
+        return None
+    sc_pair = _slice_mla_w8a8_scratch(mqa_q.device, rows, heads, 192, scratch_u8)
+    if sc_pair is None:
+        return None
+    q_fp8_buf, q_sc_buf = sc_pair
+    torch.ops.hy41_sm121.mla_uk_cat_w8a8_bf16_hy41(
+        mqa_q, w_uk_fp8, w_uk_scale, q_fp8_buf, q_sc_buf, out
+    )
+    return out
+
+
+def try_mla_uv_w8a8_bf16(
+    x: torch.Tensor,
+    w_uv_fp8: torch.Tensor | None,
+    w_uv_scale: torch.Tensor | None,
+    out: torch.Tensor,
+    *,
+    scratch_u8: torch.Tensor | None = None,
+) -> bool:
+    """Zero-spill SM121 m16n8k32 W8A8 `attn_out @ W_UV` -> `[M, H, 256]`."""
+    if (
+        not _ENABLE_MLA_BMM_FP8
+        or not _ENABLE_SPARSE_MLA_BMM_W8A8
+        or w_uv_fp8 is None
+        or w_uv_scale is None
+        or (scratch_u8 is None and torch.cuda.is_current_stream_capturing())
+        or not _has_live_sm121_op("mla_uv_w8a8_bf16_hy41")
+    ):
+        return False
+    if (
+        not x.is_cuda
+        or x.dtype != torch.bfloat16
+        or x.ndim != 3
+        or x.shape[2] != 512
+        or x.stride(2) != 1
+        or x.stride(0) < 0
+        or x.stride(1) < 0
+        or (x.stride(0) & 7) != 0
+        or (x.stride(1) & 7) != 0
+    ):
+        return False
+    rows, heads, _ = (int(x.shape[0]), int(x.shape[1]), int(x.shape[2]))
+    if rows < _SPARSE_MLA_BMM_W8A8_MIN_M or heads <= 0:
+        return False
+    out_3d = out.view(rows, heads, 256) if out.ndim == 2 else out
+    if (
+        not out_3d.is_cuda
+        or out_3d.dtype != torch.bfloat16
+        or out_3d.shape != (rows, heads, 256)
+        or out_3d.stride(2) != 1
+        or (heads > 1 and out_3d.stride(1) < 256)
+        or (rows > 1 and out_3d.stride(0) < heads * out_3d.stride(1))
+        or (out_3d.stride(0) & 7) != 0
+        or (out_3d.stride(1) & 7) != 0
+    ):
+        return False
+    if (
+        not w_uv_fp8.is_cuda
+        or w_uv_fp8.dtype != torch.float8_e4m3fn
+        or w_uv_fp8.shape != (heads, 256, 512)
+        or not w_uv_fp8.is_contiguous()
+        or not w_uv_scale.is_cuda
+        or w_uv_scale.dtype != torch.float32
+        or w_uv_scale.shape != (heads, 256)
+        or not w_uv_scale.is_contiguous()
+    ):
+        return False
+    if ((int(x.data_ptr()) | int(w_uv_fp8.data_ptr()) | int(out_3d.data_ptr())) & 15) != 0:
+        return False
+    sc_pair = _slice_mla_w8a8_scratch(x.device, rows, heads, 512, scratch_u8)
+    if sc_pair is None:
+        return False
+    x_fp8_buf, x_sc_buf = sc_pair
+    torch.ops.hy41_sm121.mla_uv_w8a8_bf16_hy41(
+        x, w_uv_fp8, w_uv_scale, x_fp8_buf, x_sc_buf, out_3d
+    )
+    return True
+
+
 def hoist_mla_uk_uv_dequant_bf16(
     total_rows: int,
     w_uk_fp8: torch.Tensor | None,
@@ -2070,6 +2269,10 @@ def try_mla_uk_cat_w8a16_bf16(
         return None
     if ((mqa_q.data_ptr() | w_uk_fp8.data_ptr() | out.data_ptr()) & 15) != 0:
         return None
+    if _ENABLE_SPARSE_MLA_BMM_W8A8 and rows >= _SPARSE_MLA_BMM_W8A8_MIN_M:
+        w8a8_out = try_mla_uk_cat_w8a8_bf16(mqa_q, w_uk_fp8, w_uk_scale, out=out)
+        if w8a8_out is not None:
+            return w8a8_out
     if (
         _MLA_BMM_W8A16_MAX_M > 0
         and rows > _MLA_BMM_W8A16_MAX_M
@@ -2154,6 +2357,9 @@ def try_mla_uv_w8a16_bf16(
         return False
     if ((x.data_ptr() | w_uv_fp8.data_ptr() | out_3d.data_ptr()) & 15) != 0:
         return False
+    if _ENABLE_SPARSE_MLA_BMM_W8A8 and rows >= _SPARSE_MLA_BMM_W8A8_MIN_M:
+        if try_mla_uv_w8a8_bf16(x, w_uv_fp8, w_uv_scale, out_3d):
+            return True
     if (
         _MLA_BMM_W8A16_MAX_M > 0
         and rows > _MLA_BMM_W8A16_MAX_M
@@ -2458,6 +2664,115 @@ def maybe_quantize_target_lm_head_fp8(model: torch.nn.Module) -> bool:
         (n_dim * k_dim) / 1048576.0,
     )
     return True
+
+
+def maybe_quantize_indexer_onload_fp8(
+    model: torch.nn.Module,
+    vllm_config: Any = None,
+) -> int:
+    """W18.3-P3 (`SPARK_HY41_INDEXER_PROJ_FP8=1`): quantize `FlashCompressedIndexer`
+    `query_projection` and `token_key_projection` across the 12 Sparse MLA layers to
+    unified PTPC FP8 prior to 256-MiB slab compaction, keeping sensitivity-critical
+    `head_weight_projection` and `key_projection` in BF16."""
+    if (
+        not _ENABLE_INDEXER_PROJ_FP8
+        or not _ENABLE_UNIFIED_PTPC_FP8
+        or model is None
+        or getattr(model, "_hy41_indexer_fp8_done", False)
+    ):
+        return 0
+
+    from contextlib import nullcontext
+    import logging
+
+    from vllm.model_executor.kernels.linear import init_fp8_linear_kernel
+    from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
+    from vllm.model_executor.layers.quantization.online.fp8 import (
+        Fp8PtpcOnlineLinearMethod,
+    )
+
+    eff_vcfg = vllm_config
+    if eff_vcfg is None:
+        eff_vcfg = getattr(model, "_vllm_config", None)
+    if eff_vcfg is None and hasattr(model, "get_language_model"):
+        eff_vcfg = getattr(model.get_language_model(), "_vllm_config", None)
+
+    ctx_mgr: Any = nullcontext()
+    if eff_vcfg is not None:
+        try:
+            from vllm.config import set_current_vllm_config
+
+            ctx_mgr = set_current_vllm_config(eff_vcfg)
+        except Exception:
+            ctx_mgr = nullcontext()
+
+    converted = 0
+    saved_bytes = 0
+    seen_mods: set[int] = set()
+    with ctx_mgr, torch.no_grad():
+        for sub in model.modules():
+            if sub.__class__.__name__ != "FlashCompressedIndexer":
+                continue
+            for attr_name in ("query_projection", "token_key_projection"):
+                mod = getattr(sub, attr_name, None)
+                if (
+                    mod is None
+                    or id(mod) in seen_mods
+                    or not isinstance(mod, LinearBase)
+                    or getattr(mod, "_hy41_unified_ptpc", False)
+                    or not isinstance(
+                        getattr(mod, "quant_method", None), UnquantizedLinearMethod
+                    )
+                ):
+                    continue
+                w = getattr(mod, "weight", None)
+                if (
+                    not isinstance(w, torch.Tensor)
+                    or not w.is_cuda
+                    or w.dtype != torch.bfloat16
+                    or w.ndim != 2
+                    or int(w.shape[0]) < 64
+                    or (int(w.shape[0]) & 63) != 0
+                    or int(w.shape[1]) < 64
+                    or (int(w.shape[1]) & 63) != 0
+                ):
+                    continue
+                seen_mods.add(id(mod))
+                before_bytes = int(w.numel()) * int(w.element_size())
+                method = Fp8PtpcOnlineLinearMethod()
+                mod.logical_widths = list(
+                    getattr(mod, "output_sizes", None) or [int(w.shape[0])]
+                )
+                mod.input_size_per_partition = int(w.shape[1])
+                mod.output_size_per_partition = int(w.shape[0])
+                mod.orig_dtype = w.dtype
+                mod.weight_block_size = None
+                if not hasattr(mod, "quant_config"):
+                    mod.quant_config = None
+                method.fp8_linear = init_fp8_linear_kernel(
+                    activation_quant_key=method.activation_quant_key,
+                    weight_quant_key=method.weight_quant_key,
+                    weight_shape=w.shape,
+                    input_dtype=method.input_dtype,
+                    out_dtype=method.out_dtype,
+                    module_name=method.__class__.__name__,
+                )
+                mod.quant_method = method
+                method.process_weights_after_loading(mod)
+                after_bytes = int(mod.weight.numel()) * int(mod.weight.element_size())
+                saved_bytes += max(0, before_bytes - after_bytes)
+                converted += 1
+
+    model._hy41_indexer_fp8_done = True
+    if converted > 0:
+        logging.getLogger(__name__).info(
+            "HY41 W18.3-P3 FlashCompressedIndexer on-load PTPC FP8 quantized %d "
+            "projections (query_projection + token_key_projection; freed %.1f MiB/rank "
+            "prior to slab compaction; head_weight_projection & key_projection pinned BF16).",
+            converted,
+            saved_bytes / (1024.0 * 1024.0),
+        )
+    return converted
 
 
 def try_linear_w8a16_ptpc_pair_bf16(
@@ -3108,6 +3423,77 @@ def _run_rowwise_w8a8_gemm_bf16(
     rows = int(xq.shape[0])
     k_dim = int(xq.shape[1])
     n_dim = int(w_col.shape[1])
+    mc = _PREFILL_W8A8_SUBCHUNK_M
+    if residual is not None:
+        if rows == 0:
+            return residual
+        res_2d = residual.view(rows, n_dim)
+        w_row = w_col.t()
+        if (
+            _ENABLE_W8A8_FUSED_RESIDUAL
+            and k_dim >= 64
+            and (k_dim & 63) == 0
+            and n_dim >= 16
+            and (n_dim & 15) == 0
+            and xq.is_cuda
+            and xq.dtype == torch.float8_e4m3fn
+            and int(xq.stride(1)) == 1
+            and (rows == 1 or int(xq.stride(0)) >= k_dim)
+            and (int(xq.stride(0)) & 15) == 0
+            and (int(xq.data_ptr()) & 15) == 0
+            and xs.is_cuda
+            and xs.dtype == torch.float32
+            and xs.is_contiguous()
+            and int(xs.numel()) == rows
+            and (int(xs.data_ptr()) & 3) == 0
+            and w_row.is_cuda
+            and w_row.dtype == torch.float8_e4m3fn
+            and int(w_row.stride(1)) == 1
+            and int(w_row.stride(0)) >= k_dim
+            and (int(w_row.stride(0)) & 15) == 0
+            and (int(w_row.data_ptr()) & 15) == 0
+            and ws_row.is_cuda
+            and ws_row.dtype == torch.float32
+            and ws_row.is_contiguous()
+            and int(ws_row.numel()) == n_dim
+            and (int(ws_row.data_ptr()) & 3) == 0
+            and res_2d.is_cuda
+            and res_2d.dtype == torch.bfloat16
+            and int(res_2d.stride(1)) == 1
+            and (rows == 1 or int(res_2d.stride(0)) >= n_dim)
+            and (int(res_2d.stride(0)) & 7) == 0
+            and (int(res_2d.data_ptr()) & 15) == 0
+            and (
+                bias is None
+                or (
+                    bias.is_cuda
+                    and bias.dtype == torch.bfloat16
+                    and bias.is_contiguous()
+                    and int(bias.numel()) == n_dim
+                    and (int(bias.data_ptr()) & 1) == 0
+                )
+            )
+            and _has_live_sm121_op("linear_w8a8_ptpc_res_bf16_hy41")
+        ):
+            step_m = (
+                mc
+                if (mc > 0 and rows > mc and n_dim * k_dim > 16 * 1024 * 1024)
+                else rows
+            )
+            xs_1d = xs.view(-1)
+            ws_1d = ws_row.view(-1)
+            for s in range(0, rows, step_m):
+                e = min(s + step_m, rows)
+                torch.ops.hy41_sm121.linear_w8a8_ptpc_res_bf16_hy41(
+                    xq[s:e],
+                    xs_1d[s:e],
+                    w_row,
+                    ws_1d,
+                    bias,
+                    res_2d[s:e],
+                    res_2d[s:e],
+                )
+            return residual
     if rows > 0 and (
         int(w_col.stride(0)) != 1
         or int(w_col.stride(1)) != k_dim
@@ -3118,7 +3504,6 @@ def _run_rowwise_w8a8_gemm_bf16(
         )
         w_pack_nk.copy_(w_col.t())
         w_col = w_pack_nk.t()
-    mc = _PREFILL_W8A8_SUBCHUNK_M
     if residual is not None:
         res_2d = residual.view(rows, n_dim)
         chunk_rows = min(rows, mc)
@@ -3203,9 +3588,21 @@ def try_linear_prefill_w8a8_bf16(
         or not residual.is_contiguous()
     ):
         return None
+    use_latent_up_w8a8 = (
+        residual is not None
+        and _ENABLE_LATENT_UP_W8A8
+        and _ENABLE_W8A8_FUSED_RESIDUAL
+        and k_dim >= 64
+        and (k_dim & 63) == 0
+        and n_dim >= 16
+        and (n_dim & 15) == 0
+        and (int(residual.data_ptr()) & 15) == 0
+        and _has_live_sm121_op("linear_w8a8_ptpc_res_bf16_hy41")
+    )
     # Z3: Optional direct rn_bf16(fp8 * ws) Tensor-Core W8A16 + fused residual for small M
     if (
         residual is not None
+        and not use_latent_up_w8a8
         and _LATENT_UP_DIRECT_W8A16_MAX_M > 0
         and rows <= _LATENT_UP_DIRECT_W8A16_MAX_M
         and n_dim * k_dim <= 3072 * 1536
@@ -3225,10 +3622,10 @@ def try_linear_prefill_w8a8_bf16(
                 x_2d, w_row_c, ws_row.view(-1), bias, res_2d, res_2d
             )
             return residual
-    # For LatentUpProjection ([1536 -> 3072] + in-place residual, 9.0 MiB BF16 L2-resident),
-    # 1x L2 dequant + cuBLAS addmm_ beats W8A8 + separate residual.add_ by -26.4 ms/16K and is 0-ULP W8A16 exact.
+    # Legacy Phase-2 fallback (`SPARK_HY41_LATENT_UP_W8A8=0`): 1x L2 BF16 dequant + cuBLAS addmm_.
     if (
         residual is not None
+        and not use_latent_up_w8a8
         and n_dim * k_dim <= 3072 * 1536
         and w_col.stride() == (1, k_dim)
         and has_sm121_op("dequant_fp8_rowscale_bf16")
@@ -6804,16 +7201,25 @@ def run_sparse_sp_full_heads_bf16(
         hoisted_w_uv: torch.Tensor | None = None
         hoisted_ready = False
 
+        use_sparse_bmm_w8a8 = (
+            _ENABLE_MLA_BMM_FP8
+            and _ENABLE_SPARSE_MLA_BMM_W8A8
+            and my_valid_rows >= _SPARSE_MLA_BMM_W8A8_MIN_M
+            and _has_live_sm121_op("mla_uk_cat_w8a8_bf16_hy41")
+            and _has_live_sm121_op("mla_uv_w8a8_bf16_hy41")
+        )
+
         def _ensure_hoisted() -> None:
             nonlocal hoisted_w_uk, hoisted_w_uv, hoisted_ready
             if not hoisted_ready and my_valid_rows > 0:
-                hoisted_w_uk, hoisted_w_uv = hoist_mla_uk_uv_dequant_bf16(
-                    m_half,
-                    mla_attn._hy41_sp_w_uk_fp8,
-                    mla_attn._hy41_sp_w_uk_scale,
-                    mla_attn._hy41_sp_w_uv_fp8,
-                    mla_attn._hy41_sp_w_uv_scale,
-                )
+                if not use_sparse_bmm_w8a8:
+                    hoisted_w_uk, hoisted_w_uv = hoist_mla_uk_uv_dequant_bf16(
+                        m_half,
+                        mla_attn._hy41_sp_w_uk_fp8,
+                        mla_attn._hy41_sp_w_uk_scale,
+                        mla_attn._hy41_sp_w_uv_fp8,
+                        mla_attn._hy41_sp_w_uv_scale,
+                    )
                 hoisted_ready = True
 
         def _run_extend_subrange(
@@ -6831,13 +7237,24 @@ def run_sparse_sp_full_heads_bf16(
                 w_rows = we_cur - ws_cur
                 q_cat_w = q_cat_buf[:w_rows]
                 mqa_w = mqa_buf[:w_rows]
-                q_cat_res = try_mla_uk_cat_w8a16_bf16(
-                    q_32h[ws_cur:we_cur],
-                    mla_attn._hy41_sp_w_uk_fp8,
-                    mla_attn._hy41_sp_w_uk_scale,
-                    out=q_cat_w,
-                    w_uk_bf16=hoisted_w_uk,
-                )
+                q_cat_res: torch.Tensor | None = None
+                if use_sparse_bmm_w8a8 and w_rows >= _SPARSE_MLA_BMM_W8A8_MIN_M:
+                    # W18.3-P2: 0 B extra UMA scratch by aliasing dead `mqa_w` (1,024 B >= 196 B per (m, h))
+                    q_cat_res = try_mla_uk_cat_w8a8_bf16(
+                        q_32h[ws_cur:we_cur],
+                        mla_attn._hy41_sp_w_uk_fp8,
+                        mla_attn._hy41_sp_w_uk_scale,
+                        out=q_cat_w,
+                        scratch_u8=mqa_w.view(torch.uint8),
+                    )
+                if q_cat_res is None:
+                    q_cat_res = try_mla_uk_cat_w8a16_bf16(
+                        q_32h[ws_cur:we_cur],
+                        mla_attn._hy41_sp_w_uk_fp8,
+                        mla_attn._hy41_sp_w_uk_scale,
+                        out=q_cat_w,
+                        w_uk_bf16=hoisted_w_uk,
+                    )
                 assert q_cat_res is not None
                 if use_logical_extend:
                     assert kv_u8_rows is not None and req_ids_my is not None and bt_2d is not None
@@ -6863,13 +7280,24 @@ def run_sparse_sp_full_heads_bf16(
                         mqa_w,
                         sm_scale,
                     )
-                ok_uv = try_mla_uv_w8a16_bf16(
-                    mqa_w,
-                    mla_attn._hy41_sp_w_uv_fp8,
-                    mla_attn._hy41_sp_w_uv_scale,
-                    attn_out_32h[ws_cur:we_cur],
-                    w_uv_bf16=hoisted_w_uv,
-                )
+                ok_uv = False
+                if use_sparse_bmm_w8a8 and w_rows >= _SPARSE_MLA_BMM_W8A8_MIN_M:
+                    # W18.3-P2: 0 B extra UMA scratch by aliasing dead `q_cat_w` (1,152 B >= 516 B per (m, h))
+                    ok_uv = try_mla_uv_w8a8_bf16(
+                        mqa_w,
+                        mla_attn._hy41_sp_w_uv_fp8,
+                        mla_attn._hy41_sp_w_uv_scale,
+                        attn_out_32h[ws_cur:we_cur],
+                        scratch_u8=q_cat_w.view(torch.uint8),
+                    )
+                if not ok_uv:
+                    ok_uv = try_mla_uv_w8a16_bf16(
+                        mqa_w,
+                        mla_attn._hy41_sp_w_uv_fp8,
+                        mla_attn._hy41_sp_w_uv_scale,
+                        attn_out_32h[ws_cur:we_cur],
+                        w_uv_bf16=hoisted_w_uv,
+                    )
                 assert ok_uv
                 ws_cur = we_cur
 
@@ -7760,11 +8188,20 @@ def run_moe_sp_local_latent_bf16(
             )
             del act1_q, act1_s
             act1_done_in_rs = True
-            # Z3: Hoist 9.0 MiB LatentUpProjection FP8->BF16 dequantization INSIDE the active RoCE
-            # ReduceScatter window (when m_half > _LATENT_UP_DIRECT_W8A16_MAX_M), achieving 0.00 ms
-            # critical-path dequant cost and 100% 0-ULP bit-identity with cuBLAS addmm_!
+            can_latent_up_w8a8 = (
+                _ENABLE_PREFILL_DENSE_W8A8
+                and _ENABLE_LATENT_UP_W8A8
+                and _ENABLE_W8A8_FUSED_RESIDUAL
+                and m_half >= _PREFILL_W8A8_MIN_M
+                and not torch.cuda.is_current_stream_capturing()
+                and _has_live_sm121_op("per_token_fp8_quant_bf16")
+                and _has_live_sm121_op("linear_w8a8_ptpc_res_bf16_hy41")
+            )
+            # Z3 fallback (`SPARK_HY41_LATENT_UP_W8A8=0`): Hoist 9.0 MiB LatentUpProjection FP8->BF16
+            # dequantization INSIDE the active RoCE ReduceScatter window.
             if (
-                _ENABLE_LATENT_UP_RS_OVERLAP
+                not can_latent_up_w8a8
+                and _ENABLE_LATENT_UP_RS_OVERLAP
                 and rs_state is not None
                 and not (
                     _LATENT_UP_DIRECT_W8A16_MAX_M > 0

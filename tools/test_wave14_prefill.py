@@ -610,7 +610,8 @@ def test_wave14_static_invariants() -> None:
     assert 'elif stag in ("sp_uk32", "sp_uv32"):' in ops_text
     assert "_hy41_slab_packed" in ops_text
     assert "rope_pos.ndim == 1" in ops_text
-    assert "chunk_rows = max(8, ((64 * 1024 * 1024) // max(row_bytes, 2)) & ~7)" in ops_text
+    assert "chunk_rows = max(8, (max_ag_half // max(row_bytes, 2)) & ~7)" in ops_text
+    assert "chunk_rows = max(8, (p2p_half_cap // max(row_bytes, 2)) & ~7)" in ops_text
 
     glp_text = (
         REPO_ROOT / "overlay" / "vllm" / "models" / "hy_v4_flash" / "glp.py"
