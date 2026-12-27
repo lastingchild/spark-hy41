@@ -86,6 +86,7 @@ _IHC_MIN_ROWS: int = max(1, _parse_int("SPARK_HY41_SM121_IHC_MIN_ROWS", 1))
 _ENABLE_MLA_BMM_FP8: bool = _parse_flag("SPARK_HY41_MLA_BMM_FP8", "1")
 _MLA_BMM_W8A16_MAX_M: int = max(0, _parse_int("SPARK_HY41_MLA_BMM_W8A16_MAX_M", 0))
 _MLA_DEQUANT_BUF_CACHE: dict[int, torch.Tensor] = {}
+_MLA_UK_DEQUANT_BUF_CACHE: dict[int, torch.Tensor] = {}
 _PTPC_DEQUANT_BUF_CACHE: dict[int, torch.Tensor] = {}
 _W8A8_RES_BUF_CACHE: dict[int, torch.Tensor] = {}
 _W8A8_WPACK_BUF_CACHE: dict[int, torch.Tensor] = {}
@@ -172,8 +173,11 @@ _ENABLE_SP_FINAL_TAIL_GATHER: bool = _parse_flag(
     "SPARK_HY41_SP_FINAL_TAIL_GATHER", "1"
 )
 _MOE_PREFILL_WIN_M: int = max(0, _parse_int("SPARK_HY41_MOE_PREFILL_WIN_M", 8448))
-_SPARSE_EXTEND_WIN_M: int = max(
-    64, (_parse_int("SPARK_HY41_SPARSE_EXTEND_WIN_M", 256) + 63) & ~63
+_RAW_SPARSE_EXTEND_WIN_M: int = _parse_int("SPARK_HY41_SPARSE_EXTEND_WIN_M", 8448)
+_SPARSE_EXTEND_WIN_M: int = (
+    0
+    if _RAW_SPARSE_EXTEND_WIN_M <= 0
+    else max(64, (_RAW_SPARSE_EXTEND_WIN_M + 63) & ~63)
 )
 _ENABLE_SPARSE_LOGICAL_EXTEND: bool = _parse_flag(
     "SPARK_HY41_SPARSE_LOGICAL_EXTEND", "1"
@@ -183,14 +187,18 @@ _ENABLE_SWIGLU_FP8_FUSED: bool = _parse_flag(
     "SPARK_HY41_SM121_SWIGLU_FP8_FUSED", "1"
 )
 _ENABLE_MOE_L2_SUBCHUNK_TAIL: bool = _parse_flag(
-    "SPARK_HY41_MOE_L2_SUBCHUNK_TAIL", "1"
+    "SPARK_HY41_MOE_L2_SUBCHUNK_TAIL", "0"
 )
 _ENABLE_DENSE_MLP_SP: bool = _parse_flag("SPARK_HY41_DENSE_MLP_SP", "1")
 _SWA_SP_KV_WIN_M: int = max(
-    0, (_parse_int("SPARK_HY41_SWA_SP_KV_WIN_M", 1024) + 63) & ~63
+    0, (_parse_int("SPARK_HY41_SWA_SP_KV_WIN_M", 8192) + 63) & ~63
 )
 _ARMED_IHC_FP8: tuple[bool, bool] | None = None
-_LAST_IHC_PREQUANT: tuple[int, int, torch.Tensor, torch.Tensor] | None = None
+_LAST_IHC_PREQUANT: (
+    tuple[int, int, torch.Tensor, torch.Tensor, bool]
+    | tuple[int, int, torch.Tensor, torch.Tensor]
+    | None
+) = None
 _SWA_PREFIX_BUF_CACHE: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
 _SP_FINAL_GATHER_OFFS_CACHE: dict[int, torch.Tensor] = {}
 _SPARSE_SP_TOPK_ARANGE_CACHE: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
@@ -1618,15 +1626,75 @@ def try_ihc_boundary_h3072_hc4_bf16(
     )
 
 
-def _get_mla_dequant_scratch(device: torch.device, numel: int) -> torch.Tensor:
+def _get_mla_dequant_scratch(
+    device: torch.device, numel: int, *, slot: str = "uv"
+) -> torch.Tensor:
     dev_idx = -1 if device.index is None else int(device.index)
-    buf = _MLA_DEQUANT_BUF_CACHE.get(dev_idx)
+    if slot == "uk":
+        cache = _MLA_UK_DEQUANT_BUF_CACHE
+        min_cap = 32 * 512 * 192  # 3,145,728 BF16 (6.00 MiB)
+    else:
+        cache = _MLA_DEQUANT_BUF_CACHE
+        min_cap = 32 * 256 * 512  # 4,194,304 BF16 (8.00 MiB)
+    buf = cache.get(dev_idx)
     if buf is None or buf.numel() < numel:
-        # Max MLA BMM weight per layer is [32, 256, 512] = 4,194,304 BF16 (8 MiB).
-        cap = max(numel, 32 * 256 * 512)
+        cap = max(numel, min_cap)
         buf = torch.empty(cap, dtype=torch.bfloat16, device=device)
-        _MLA_DEQUANT_BUF_CACHE[dev_idx] = buf
+        cache[dev_idx] = buf
     return buf[:numel]
+
+
+def hoist_mla_uk_uv_dequant_bf16(
+    total_rows: int,
+    w_uk_fp8: torch.Tensor | None,
+    w_uk_scale: torch.Tensor | None,
+    w_uv_fp8: torch.Tensor | None,
+    w_uv_scale: torch.Tensor | None,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    """Hoist 1x per-layer W_UK & W_UV BF16 dequant outside Sparse MLA window loops."""
+    if (
+        not _ENABLE_MLA_BMM_FP8
+        or _MLA_BMM_W8A16_MAX_M <= 0
+        or total_rows <= _MLA_BMM_W8A16_MAX_M
+        or w_uk_fp8 is None
+        or w_uk_scale is None
+        or w_uv_fp8 is None
+        or w_uv_scale is None
+        or torch.cuda.is_current_stream_capturing()
+        or not has_sm121_op("dequant_fp8_rowscale_bf16")
+    ):
+        return None, None
+    if (
+        not w_uk_fp8.is_cuda
+        or w_uk_fp8.dtype != torch.float8_e4m3fn
+        or w_uk_fp8.ndim != 3
+        or w_uk_fp8.shape[1:] != (512, 192)
+        or not w_uk_fp8.is_contiguous()
+        or not w_uk_scale.is_cuda
+        or w_uk_scale.dtype != torch.float32
+        or w_uk_scale.shape != (w_uk_fp8.shape[0], 512)
+        or not w_uk_scale.is_contiguous()
+        or not w_uv_fp8.is_cuda
+        or w_uv_fp8.dtype != torch.float8_e4m3fn
+        or w_uv_fp8.shape != (w_uk_fp8.shape[0], 256, 512)
+        or not w_uv_fp8.is_contiguous()
+        or not w_uv_scale.is_cuda
+        or w_uv_scale.dtype != torch.float32
+        or w_uv_scale.shape != (w_uk_fp8.shape[0], 256)
+        or not w_uv_scale.is_contiguous()
+        or ((w_uk_fp8.data_ptr() | w_uv_fp8.data_ptr()) & 15) != 0
+    ):
+        return None, None
+    heads = int(w_uk_fp8.shape[0])
+    w_uk_bf16 = _get_mla_dequant_scratch(
+        w_uk_fp8.device, w_uk_fp8.numel(), slot="uk"
+    ).view(heads, 512, 192)
+    torch.ops.hy41_sm121.dequant_fp8_rowscale_bf16(w_uk_fp8, w_uk_scale, w_uk_bf16)
+    w_uv_bf16 = _get_mla_dequant_scratch(
+        w_uv_fp8.device, w_uv_fp8.numel(), slot="uv"
+    ).view(heads, 256, 512)
+    torch.ops.hy41_sm121.dequant_fp8_rowscale_bf16(w_uv_fp8, w_uv_scale, w_uv_bf16)
+    return w_uk_bf16, w_uv_bf16
 
 
 def try_mla_uk_cat_w8a16_bf16(
@@ -1635,14 +1703,10 @@ def try_mla_uk_cat_w8a16_bf16(
     w_uk_scale: torch.Tensor | None,
     *,
     out: torch.Tensor | None = None,
+    w_uk_bf16: torch.Tensor | None = None,
 ) -> torch.Tensor | None:
     """Zero-spill SM121 W8A16 `q_nope @ W_UK^T` + fused `q_pe` concat -> `[M, H, 576]`."""
-    if (
-        not _ENABLE_MLA_BMM_FP8
-        or w_uk_fp8 is None
-        or w_uk_scale is None
-        or not has_sm121_op("mla_uk_cat_w8a16_bf16")
-    ):
+    if not _ENABLE_MLA_BMM_FP8:
         return None
     if (
         not mqa_q.is_cuda
@@ -1655,17 +1719,6 @@ def try_mla_uk_cat_w8a16_bf16(
     ):
         return None
     rows, heads, _ = mqa_q.shape
-    if (
-        not w_uk_fp8.is_cuda
-        or w_uk_fp8.dtype != torch.float8_e4m3fn
-        or w_uk_fp8.shape != (heads, 512, 192)
-        or not w_uk_fp8.is_contiguous()
-        or not w_uk_scale.is_cuda
-        or w_uk_scale.dtype != torch.float32
-        or w_uk_scale.shape != (heads, 512)
-        or not w_uk_scale.is_contiguous()
-    ):
-        return None
     if out is not None:
         if (
             not out.is_cuda
@@ -1678,6 +1731,38 @@ def try_mla_uk_cat_w8a16_bf16(
         out = mqa_q.new_empty((rows, heads, 576))
     if rows == 0:
         return out
+    if w_uk_bf16 is not None:
+        if (
+            not w_uk_bf16.is_cuda
+            or w_uk_bf16.dtype != torch.bfloat16
+            or w_uk_bf16.shape != (heads, 512, 192)
+            or not w_uk_bf16.is_contiguous()
+            or ((mqa_q.data_ptr() | w_uk_bf16.data_ptr() | out.data_ptr()) & 15) != 0
+        ):
+            return None
+        q_nope_h = mqa_q[..., :192].transpose(0, 1)
+        torch.bmm(
+            q_nope_h, w_uk_bf16.transpose(1, 2), out=out[..., :512].transpose(0, 1)
+        )
+        out[..., 512:].copy_(mqa_q[..., 192:])
+        return out
+    if (
+        w_uk_fp8 is None
+        or w_uk_scale is None
+        or not has_sm121_op("mla_uk_cat_w8a16_bf16")
+    ):
+        return None
+    if (
+        not w_uk_fp8.is_cuda
+        or w_uk_fp8.dtype != torch.float8_e4m3fn
+        or w_uk_fp8.shape != (heads, 512, 192)
+        or not w_uk_fp8.is_contiguous()
+        or not w_uk_scale.is_cuda
+        or w_uk_scale.dtype != torch.float32
+        or w_uk_scale.shape != (heads, 512)
+        or not w_uk_scale.is_contiguous()
+    ):
+        return None
     if ((mqa_q.data_ptr() | w_uk_fp8.data_ptr() | out.data_ptr()) & 15) != 0:
         return None
     if (
@@ -1686,9 +1771,9 @@ def try_mla_uk_cat_w8a16_bf16(
         and not torch.cuda.is_current_stream_capturing()
         and has_sm121_op("dequant_fp8_rowscale_bf16")
     ):
-        w_bf16 = _get_mla_dequant_scratch(w_uk_fp8.device, w_uk_fp8.numel()).view(
-            heads, 512, 192
-        )
+        w_bf16 = _get_mla_dequant_scratch(
+            w_uk_fp8.device, w_uk_fp8.numel(), slot="uk"
+        ).view(heads, 512, 192)
         torch.ops.hy41_sm121.dequant_fp8_rowscale_bf16(w_uk_fp8, w_uk_scale, w_bf16)
         q_nope_h = mqa_q[..., :192].transpose(0, 1)
         torch.bmm(q_nope_h, w_bf16.transpose(1, 2), out=out[..., :512].transpose(0, 1))
@@ -1703,14 +1788,11 @@ def try_mla_uv_w8a16_bf16(
     w_uv_fp8: torch.Tensor | None,
     w_uv_scale: torch.Tensor | None,
     out: torch.Tensor,
+    *,
+    w_uv_bf16: torch.Tensor | None = None,
 ) -> bool:
     """Zero-spill SM121 W8A16 `attn_out @ W_UV` -> `[M, H, 256]`."""
-    if (
-        not _ENABLE_MLA_BMM_FP8
-        or w_uv_fp8 is None
-        or w_uv_scale is None
-        or not has_sm121_op("mla_uv_w8a16_bf16")
-    ):
+    if not _ENABLE_MLA_BMM_FP8:
         return False
     if (
         not x.is_cuda
@@ -1733,6 +1815,27 @@ def try_mla_uv_w8a16_bf16(
         or (out_3d.stride(1) & 7) != 0
     ):
         return False
+    if rows == 0:
+        return True
+    if w_uv_bf16 is not None:
+        if (
+            not w_uv_bf16.is_cuda
+            or w_uv_bf16.dtype != torch.bfloat16
+            or w_uv_bf16.shape != (heads, 256, 512)
+            or not w_uv_bf16.is_contiguous()
+            or ((x.data_ptr() | w_uv_bf16.data_ptr() | out_3d.data_ptr()) & 15) != 0
+        ):
+            return False
+        torch.bmm(
+            x.transpose(0, 1), w_uv_bf16.transpose(1, 2), out=out_3d.transpose(0, 1)
+        )
+        return True
+    if (
+        w_uv_fp8 is None
+        or w_uv_scale is None
+        or not has_sm121_op("mla_uv_w8a16_bf16")
+    ):
+        return False
     if (
         not w_uv_fp8.is_cuda
         or w_uv_fp8.dtype != torch.float8_e4m3fn
@@ -1744,8 +1847,6 @@ def try_mla_uv_w8a16_bf16(
         or not w_uv_scale.is_contiguous()
     ):
         return False
-    if rows == 0:
-        return True
     if ((x.data_ptr() | w_uv_fp8.data_ptr() | out_3d.data_ptr()) & 15) != 0:
         return False
     if (
@@ -1754,9 +1855,9 @@ def try_mla_uv_w8a16_bf16(
         and not torch.cuda.is_current_stream_capturing()
         and has_sm121_op("dequant_fp8_rowscale_bf16")
     ):
-        w_bf16 = _get_mla_dequant_scratch(w_uv_fp8.device, w_uv_fp8.numel()).view(
-            heads, 256, 512
-        )
+        w_bf16 = _get_mla_dequant_scratch(
+            w_uv_fp8.device, w_uv_fp8.numel(), slot="uv"
+        ).view(heads, 256, 512)
         torch.ops.hy41_sm121.dequant_fp8_rowscale_bf16(w_uv_fp8, w_uv_scale, w_bf16)
         torch.bmm(x.transpose(0, 1), w_bf16.transpose(1, 2), out=out_3d.transpose(0, 1))
         return True
@@ -5594,9 +5695,11 @@ def run_sparse_sp_full_heads_bf16(
                 )
                 del rx_ext
 
-            # L2-windowed WIN_M=256 [mla_uk_cat -> sink_mla_extend -> mla_uv] pipeline:
-            # q_cat_buf (9.0-11.2 MiB) + mqa_buf (8.0-10.0 MiB) = 17.0-21.2 MiB <= 24 MiB GB10 L2!
-            win_m = _SPARSE_EXTEND_WIN_M
+            # Exact-wave 192-row-LCM (default WIN_M=8448 = 44*192) [mla_uk_cat -> sink_mla_extend -> mla_uv]
+            # pipeline with 1x loop-invariant W_UK/W_UV BF16 hoisting when MLA_BMM_W8A16_MAX_M > 0:
+            win_m = (
+                _SPARSE_EXTEND_WIN_M if _SPARSE_EXTEND_WIN_M > 0 else my_valid_rows
+            )
             max_win = min(my_valid_rows, win_m + 63)
             q_cat_buf = q_32h.new_empty((max_win, 32, 576))
             mqa_buf = q_32h.new_empty((max_win, 32, 512))
@@ -5608,6 +5711,13 @@ def run_sparse_sp_full_heads_bf16(
                 kv_flat_u8 = kv_u8_rows.as_strided(
                     (total_strided_pages, 64 * 656), (64 * 656, 1)
                 )
+            hoisted_w_uk, hoisted_w_uv = hoist_mla_uk_uv_dequant_bf16(
+                my_valid_rows,
+                mla_attn._hy41_sp_w_uk_fp8,
+                mla_attn._hy41_sp_w_uk_scale,
+                mla_attn._hy41_sp_w_uv_fp8,
+                mla_attn._hy41_sp_w_uv_scale,
+            )
             ws = 0
             while ws < my_valid_rows:
                 we = min(ws + win_m, my_valid_rows)
@@ -5621,6 +5731,7 @@ def run_sparse_sp_full_heads_bf16(
                     mla_attn._hy41_sp_w_uk_fp8,
                     mla_attn._hy41_sp_w_uk_scale,
                     out=q_cat_w,
+                    w_uk_bf16=hoisted_w_uk,
                 )
                 assert q_cat_res is not None
                 if use_logical_extend:
@@ -5651,6 +5762,7 @@ def run_sparse_sp_full_heads_bf16(
                     mla_attn._hy41_sp_w_uv_fp8,
                     mla_attn._hy41_sp_w_uv_scale,
                     attn_out_32h[ws:we],
+                    w_uv_bf16=hoisted_w_uv,
                 )
                 assert ok_uv
                 ws = we

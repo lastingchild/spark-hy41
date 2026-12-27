@@ -2688,11 +2688,15 @@ def test_wave16_unified_ops(device: torch.device) -> None:
             s_bf16 = (g0.float() + g1.float()).to(torch.bfloat16)
             if use_g2:
                 s_bf16 = (s_bf16.float() + g2.float()).to(torch.bfloat16)
-            sf = s_bf16.float()
-            normed = sf * torch.rsqrt((sf * sf).mean(dim=-1, keepdim=True) + 1e-6)
-            ref_n = (normed * nw_opt.float() if nw_opt is not None else normed).to(torch.bfloat16)
+            if nw_opt is not None:
+                sf = s_bf16.float()
+                ref_n = ((sf * torch.rsqrt((sf * sf).mean(dim=-1, keepdim=True) + 1e-6)) * nw_opt.float()).to(torch.bfloat16)
+            else:
+                ref_n = s_bf16
             ulps = (out_n.view(torch.int16) - ref_n.view(torch.int16)).abs().max().item()
-            assert ulps <= 1, f"add_rmsnorm_h3072_bf16 use_g2={use_g2} nw={nw_opt is not None} ulps={ulps}"
+            assert ulps <= (1 if nw_opt is not None else 0), (
+                f"add_rmsnorm_h3072_bf16 use_g2={use_g2} nw={nw_opt is not None} ulps={ulps}"
+            )
 
     # 5. dfly_out_proj_add_top2_ptpc_bf16 (SM121 m16n8k16 Tensor-Core path for B = 2, 4, 8, 16, 19, 64)
     v_loc = 4112

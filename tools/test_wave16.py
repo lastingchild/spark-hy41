@@ -116,35 +116,43 @@ def _ref_rmsnorm_bf16(
 
 def test_p1_sparse_l2_window_and_logical_block_table_translation() -> None:
     sm121_ops, _, _ = _load_hy41_modules()
-    assert sm121_ops._SPARSE_EXTEND_WIN_M == 256
+    assert sm121_ops._SPARSE_EXTEND_WIN_M == 8448
+    # 8448 = 44 * 192 = LCM(48 SMs, 3 * 64 BM64_rows) -> 0.00% tail-wave SM idle waste
+    assert (sm121_ops._SPARSE_EXTEND_WIN_M % 192) == 0
     assert sm121_ops._ENABLE_SPARSE_LOGICAL_EXTEND is True
+    assert sm121_ops._ENABLE_MOE_L2_SUBCHUNK_TAIL is False
+    # Verify SPARK_HY41_SPARSE_EXTEND_WIN_M=0 disables windowing (1 full pass) instead of clamping to 64
+    sm_src = (REPO_ROOT / 'overlay/vllm/models/hy_v4_flash/nvidia/sm121_ops.py').read_text(encoding='utf-8')
+    assert '_SPARSE_EXTEND_WIN_M if _SPARSE_EXTEND_WIN_M > 0 else my_valid_rows' in sm_src
 
-    # 1. Verify WIN_M=256 (<64 tail coalesced -> <=319 rows) fits strictly inside 24 MiB GB10 L2
-    win_m = sm121_ops._SPARSE_EXTEND_WIN_M
-    for my_valid_rows in (1, 63, 64, 256, 319, 320, 2048, 4115, 8207, 65555):
-        max_win = min(my_valid_rows, win_m + 63)
-        q_cat_bytes = max_win * 32 * 576 * 2
-        mqa_bytes = max_win * 32 * 512 * 2
-        total_l2_bytes = q_cat_bytes + mqa_bytes
-        assert max_win <= 319
-        assert total_l2_bytes <= 22 * 1024 * 1024, (
-            f"L2 working set {total_l2_bytes} exceeded 24 MiB budget!"
-        )
-        ws = 0
-        covered = []
-        while ws < my_valid_rows:
-            we = min(ws + win_m, my_valid_rows)
-            if my_valid_rows - we < 64:
-                we = my_valid_rows
-            w_rows = we - ws
-            assert 1 <= w_rows <= max_win
-            if we < my_valid_rows:
-                assert w_rows == win_m and (w_rows % 64) == 0
-            covered.append((ws, we))
-            ws = we
-        assert covered[0][0] == 0 and covered[-1][1] == my_valid_rows
-        for idx in range(len(covered) - 1):
-            assert covered[idx][1] == covered[idx + 1][0]
+    # 1. Verify window tiling across default 8448 (44*192) and 192-LCM / L2 sweep points
+    for win_m in (sm121_ops._SPARSE_EXTEND_WIN_M, 256, 576, 2112):
+        for my_valid_rows in (1, 63, 64, 256, 319, 576, 2048, 4115, 8207, 8511, 16403, 65555):
+            max_win = min(my_valid_rows, win_m + 63)
+            q_cat_bytes = max_win * 32 * 576 * 2
+            mqa_bytes = max_win * 32 * 512 * 2
+            total_buf_bytes = q_cat_bytes + mqa_bytes
+            assert max_win <= win_m + 63
+            if win_m == 256:
+                assert total_buf_bytes <= 22 * 1024 * 1024
+            elif win_m == 8448:
+                # Cuts 128K Sparse intermediate peak from 4.25 GiB -> <=565.2 MiB (-3.70 GiB/rank)
+                assert total_buf_bytes <= 566 * 1024 * 1024
+            ws = 0
+            covered = []
+            while ws < my_valid_rows:
+                we = min(ws + win_m, my_valid_rows)
+                if my_valid_rows - we < 64:
+                    we = my_valid_rows
+                w_rows = we - ws
+                assert 1 <= w_rows <= max_win
+                if we < my_valid_rows:
+                    assert w_rows == win_m and (w_rows % 64) == 0
+                covered.append((ws, we))
+                ws = we
+            assert covered[0][0] == 0 and covered[-1][1] == my_valid_rows
+            for idx in range(len(covered) - 1):
+                assert covered[idx][1] == covered[idx + 1][0]
 
     # 2. Verify translate_logical_kv_row_hy41 direct [num_kv_rows, 656] row addressing (0-ULP,
     #    including non-multiple-of-64 total_kv_rows tail blocks and k_ext_swap Rank-0 <-> Rank-1 swap)
@@ -210,6 +218,7 @@ def test_p1_sparse_l2_window_and_logical_block_table_translation() -> None:
                 cnt += 1
         unwindowed_out[r] = (acc / max(cnt, 1)).to(torch.bfloat16)
 
+    win_m = 256
     windowed_out = torch.empty_like(unwindowed_out)
     ws = 0
     while ws < rows:
@@ -227,6 +236,128 @@ def test_p1_sparse_l2_window_and_logical_block_table_translation() -> None:
             windowed_out[r] = (acc / max(cnt, 1)).to(torch.bfloat16)
         ws = we
     assert torch.equal(unwindowed_out.view(torch.int16), windowed_out.view(torch.int16))
+
+    # 3. Verify dual persistent scratch caches (slot="uk" 6 MiB vs slot="uv" 8 MiB) never alias
+    #    and hoist_mla_uk_uv_dequant_bf16 executes dequant_fp8_rowscale_bf16 0x when MAX_M=0,
+    #    0x when total_rows <= MAX_M, and strictly 1x per layer (0-ULP across tail windows) when MAX_M > 0.
+    sm121_ops._MLA_DEQUANT_BUF_CACHE.clear()
+    sm121_ops._MLA_UK_DEQUANT_BUF_CACHE.clear()
+    uk_scratch = sm121_ops._get_mla_dequant_scratch(torch.device("cpu"), 32 * 512 * 192, slot="uk")
+    uv_scratch = sm121_ops._get_mla_dequant_scratch(torch.device("cpu"), 32 * 256 * 512, slot="uv")
+    assert uk_scratch.numel() == 32 * 512 * 192
+    assert uv_scratch.numel() == 32 * 256 * 512
+    assert uk_scratch.data_ptr() != uv_scratch.data_ptr()
+    uk_scratch.fill_(1.25)
+    uv_scratch.fill_(-3.5)
+    assert float(uk_scratch[0].item()) == 1.25 and float(uv_scratch[0].item()) == -3.5
+
+    # Mock CUDA guard & hy41_sm121 ops on CPU tensors to verify exact call counts & 0-ULP parity
+    heads = 4
+    w_uk_fp8 = (torch.randn((heads, 512, 192)) * 12.0).clamp(-448, 448).to(torch.float8_e4m3fn)
+    w_uk_sc = torch.rand((heads, 512), dtype=torch.float32) * 0.02 + 0.005
+    w_uv_fp8 = (torch.randn((heads, 256, 512)) * 12.0).clamp(-448, 448).to(torch.float8_e4m3fn)
+    w_uv_sc = torch.rand((heads, 256), dtype=torch.float32) * 0.02 + 0.005
+    # Default _MLA_BMM_W8A16_MAX_M == 0 must return (None, None) with zero scratch allocations
+    sm121_ops._MLA_DEQUANT_BUF_CACHE.clear()
+    sm121_ops._MLA_UK_DEQUANT_BUF_CACHE.clear()
+    assert sm121_ops._MLA_BMM_W8A16_MAX_M == 0
+    assert sm121_ops.hoist_mla_uk_uv_dequant_bf16(
+        4096, w_uk_fp8, w_uk_sc, w_uv_fp8, w_uv_sc
+    ) == (None, None)
+    assert not sm121_ops._MLA_DEQUANT_BUF_CACHE and not sm121_ops._MLA_UK_DEQUANT_BUF_CACHE
+
+    deq_calls = {"count": 0, "fused_uk": 0, "fused_uv": 0}
+    orig_max_m = sm121_ops._MLA_BMM_W8A16_MAX_M
+    orig_has_op = sm121_ops.has_sm121_op
+    orig_capturing = torch.cuda.is_current_stream_capturing
+    orig_is_cuda = torch.Tensor.is_cuda
+    had_ns = hasattr(torch.ops, "hy41_sm121")
+    orig_ns = getattr(torch.ops, "hy41_sm121", None)
+
+    def _mock_dequant(wf8: torch.Tensor, wsc: torch.Tensor, out_bf16: torch.Tensor) -> None:
+        deq_calls["count"] += 1
+        out_bf16.copy_((wf8.float() * wsc.unsqueeze(-1)).to(torch.bfloat16))
+
+    def _mock_fused_uk(*_args: Any) -> None:
+        deq_calls["fused_uk"] += 1
+
+    def _mock_fused_uv(*_args: Any) -> None:
+        deq_calls["fused_uv"] += 1
+
+    try:
+        sm121_ops._MLA_BMM_W8A16_MAX_M = 128
+        sm121_ops.has_sm121_op = lambda name: name in (
+            "dequant_fp8_rowscale_bf16",
+            "mla_uk_cat_w8a16_bf16",
+            "mla_uv_w8a16_bf16",
+        )
+        torch.cuda.is_current_stream_capturing = lambda: False
+        torch.Tensor.is_cuda = property(lambda self: True)  # type: ignore[assignment]
+        torch.ops.hy41_sm121 = types.SimpleNamespace(  # type: ignore[attr-defined]
+            dequant_fp8_rowscale_bf16=_mock_dequant,
+            mla_uk_cat_w8a16_bf16=_mock_fused_uk,
+            mla_uv_w8a16_bf16=_mock_fused_uv,
+        )
+        # Short prompt (total_rows <= 128) must NOT hoist dequant
+        assert sm121_ops.hoist_mla_uk_uv_dequant_bf16(
+            96, w_uk_fp8, w_uk_sc, w_uv_fp8, w_uv_sc
+        ) == (None, None)
+        assert deq_calls["count"] == 0
+
+        # Multi-window prompt (860 rows, win=256 -> windows [256, 256, 256, 92], note tail 92 <= 128!)
+        tot_m = 860
+        q_in = torch.randn((tot_m, heads, 256), dtype=torch.bfloat16)
+        mqa_mid = torch.randn((tot_m, heads, 512), dtype=torch.bfloat16)
+        h_uk, h_uv = sm121_ops.hoist_mla_uk_uv_dequant_bf16(
+            tot_m, w_uk_fp8, w_uk_sc, w_uv_fp8, w_uv_sc
+        )
+        assert h_uk is not None and h_uv is not None
+        assert h_uk.data_ptr() != h_uv.data_ptr()
+        assert deq_calls["count"] == 2  # Strictly 1x W_UK + 1x W_UV before window loop!
+
+        q_cat_full = torch.empty((tot_m, heads, 576), dtype=torch.bfloat16)
+        uv_full = torch.empty((tot_m, heads, 256), dtype=torch.bfloat16)
+        assert (
+            sm121_ops.try_mla_uk_cat_w8a16_bf16(
+                q_in, w_uk_fp8, w_uk_sc, out=q_cat_full, w_uk_bf16=h_uk
+            )
+            is not None
+        )
+        assert sm121_ops.try_mla_uv_w8a16_bf16(
+            mqa_mid, w_uv_fp8, w_uv_sc, uv_full, w_uv_bf16=h_uv
+        )
+        assert deq_calls["count"] == 2
+
+        q_cat_win = torch.empty_like(q_cat_full)
+        uv_win = torch.empty_like(uv_full)
+        for ws_i, we_i in ((0, 256), (256, 512), (512, 768), (768, 860)):
+            buf_q = torch.empty((we_i - ws_i, heads, 576), dtype=torch.bfloat16)
+            assert (
+                sm121_ops.try_mla_uk_cat_w8a16_bf16(
+                    q_in[ws_i:we_i], w_uk_fp8, w_uk_sc, out=buf_q, w_uk_bf16=h_uk
+                )
+                is not None
+            )
+            q_cat_win[ws_i:we_i].copy_(buf_q)
+            assert sm121_ops.try_mla_uv_w8a16_bf16(
+                mqa_mid[ws_i:we_i], w_uv_fp8, w_uv_sc, uv_win[ws_i:we_i], w_uv_bf16=h_uv
+            )
+        # Zero extra dequants across all 4 windows and zero fallback to fused kernel on 92-row tail!
+        assert deq_calls["count"] == 2
+        assert deq_calls["fused_uk"] == 0 and deq_calls["fused_uv"] == 0
+        assert torch.equal(q_cat_full.view(torch.int16), q_cat_win.view(torch.int16))
+        assert torch.equal(uv_full.view(torch.int16), uv_win.view(torch.int16))
+    finally:
+        sm121_ops._MLA_BMM_W8A16_MAX_M = orig_max_m
+        sm121_ops.has_sm121_op = orig_has_op
+        torch.cuda.is_current_stream_capturing = orig_capturing
+        torch.Tensor.is_cuda = orig_is_cuda  # type: ignore[assignment]
+        if had_ns:
+            torch.ops.hy41_sm121 = orig_ns  # type: ignore[attr-defined]
+        else:
+            delattr(torch.ops, "hy41_sm121")
+        sm121_ops._MLA_DEQUANT_BUF_CACHE.clear()
+        sm121_ops._MLA_UK_DEQUANT_BUF_CACHE.clear()
 
 
 def test_p2_ihc_fp8_swiglu_fp8_and_moe_l2_subchunk_tail() -> None:
@@ -268,6 +399,20 @@ def test_p2_ihc_fp8_swiglu_fp8_and_moe_l2_subchunk_tail() -> None:
     # Wrong pointer must NOT match and must clear stale entry on first attempt!
     assert sm121_ops.consume_ihc_fp8_prequant(other_h) is None
     assert sm121_ops._LAST_IHC_PREQUANT is None
+    # When need_bf16=False, a missed pointer/shape match must fail loud with RuntimeError
+    sm121_ops._LAST_IHC_PREQUANT = (
+        fake_h.data_ptr(),
+        16,
+        q_fused[:16],
+        s_fused[:16],
+        False,
+    )
+    raised_need_bf16 = False
+    try:
+        sm121_ops.consume_ihc_fp8_prequant(other_h)
+    except RuntimeError:
+        raised_need_bf16 = True
+    assert raised_need_bf16 and sm121_ops._LAST_IHC_PREQUANT is None
 
     # 2. P2b: Verify 0-ULP BF16-rounded SwiGLU + per-token FP8 for BOTH unclamped SiluAndMul
     #    (Layer-0 Dense MLP I=9216 & 41 MoE shared_experts I=768 strided dg_out[:, 1536:])
@@ -387,12 +532,14 @@ def test_p3_dense_mlp_sp_and_swa_incremental_sliding_kv_buffer() -> None:
     #    (94.5 MiB vs 478.6 MiB = -384.1 MiB/rank), AND preserves 0-ULP 64-row request tile alignment
     #    for BOTH single-request (num_reqs == 1) and multi-request (num_reqs == 3, Bug #5 fix)!
     win = 512
-    q_step = sm121_ops._SWA_SP_KV_WIN_M
-    assert q_step == 1024
-    max_kv_buf_rows = 576 + q_step + 128
-    assert max_kv_buf_rows == 1728
+    assert sm121_ops._SWA_SP_KV_WIN_M == 8192
 
-    for qsl_list in ([0, 16384], [0, 3100, 7777, 16414]):
+    for q_step, qsl_cases in (
+        (sm121_ops._SWA_SP_KV_WIN_M, ([0, 32768], [0, 6200, 19555, 32806], [0, 65566])),
+        (1024, ([0, 16384], [0, 3100, 7777, 16414])),
+    ):
+      max_kv_buf_rows = 576 + q_step + 128
+      for qsl_list in qsl_cases:
         full_num_tokens = qsl_list[-1]
         num_reqs = len(qsl_list) - 1
         m_half_swa = ((full_num_tokens + 1) // 2 + 63) & ~63
@@ -846,7 +993,9 @@ def test_dockerfile_tp2_env_and_korean_free_invariants() -> None:
     ):
         assert f'"{op}"' in df_text, f"Missing {op} in Dockerfile Stage-3 assertion"
 
+    _, startup_accel, _ = _load_hy41_modules()
     for var in (
+        "SPARK_HY41_HUMMING_NO_STREAM_K",
         "SPARK_HY41_DFLY_FUSED_OUT_PROJ_MAX_B",
         "SPARK_HY41_SPARSE_EXTEND_WIN_M",
         "SPARK_HY41_SPARSE_LOGICAL_EXTEND",
@@ -859,6 +1008,12 @@ def test_dockerfile_tp2_env_and_korean_free_invariants() -> None:
     ):
         assert f'-e "{var}=${{{var}}}"' in tp2_text, f"Missing -e {var} in scripts/tp2.sh"
         assert var in env_text, f"Missing {var} in .env.local.example"
+        assert var in startup_accel._AV_KEY_ENV_VARS, f"Missing {var} in startup_accel._AV_KEY_ENV_VARS"
+
+    # Verify Wave 16.1 silicon-calibrated defaults in scripts/tp2.sh
+    assert 'SPARK_HY41_SPARSE_EXTEND_WIN_M="${SPARK_HY41_SPARSE_EXTEND_WIN_M:-8448}"' in tp2_text
+    assert 'SPARK_HY41_MOE_L2_SUBCHUNK_TAIL="${SPARK_HY41_MOE_L2_SUBCHUNK_TAIL:-0}"' in tp2_text
+    assert 'SPARK_HY41_SWA_SP_KV_WIN_M="${SPARK_HY41_SWA_SP_KV_WIN_M:-8192}"' in tp2_text
 
     # Verify standing Wave 12A regressions remain OFF by default
     assert '_DEF_DFLY_SURVIVAL_GATE="0"' in tp2_text
@@ -869,11 +1024,11 @@ def test_dockerfile_tp2_env_and_korean_free_invariants() -> None:
 
 def main() -> None:
     test_p1_sparse_l2_window_and_logical_block_table_translation()
-    print("[PASS] Pillar 1: 12L Sparse 32h WIN_M=256 L2-windowed pipeline & in-kernel block_table translation (0-ULP)")
+    print("[PASS] Pillar 1: 12L Sparse 32h WIN_M=8448 exact-wave pipeline, 1x dual-scratch W_UK/W_UV hoist, & block_table translation (0-ULP)")
     test_p2_ihc_fp8_swiglu_fp8_and_moe_l2_subchunk_tail()
     print("[PASS] Pillar 2: Fused iHC+FP8, unclamped/clamped strided SwiGLU+FP8, & 1024-row L2 MoE 3-GEMM+Norm tail (0-ULP)")
     test_p3_dense_mlp_sp_and_swa_incremental_sliding_kv_buffer()
-    print("[PASS] Pillar 3: Layer-0 Dense MLP M/2 SP (84/84 100% SP) & SWA 64h 1024-row incremental sliding kv_b (0-ULP)")
+    print("[PASS] Pillar 3: Layer-0 Dense MLP M/2 SP (84/84 100% SP) & SWA 64h 8192-row incremental sliding kv_b (0-ULP)")
     test_p5a_tensor_core_dfly_out_proj_add_top2()
     print("[PASS] Pillar 5A: SM121 m16n8k16 Tensor-Core dfly_out_proj_add_top2 (B=2..64, 1x weight, float32 scratch, 0-ULP)")
     test_p5b_multi_request_ytree_hooks_and_compaction()
