@@ -93,7 +93,7 @@ _IHC_MIN_ROWS: int = max(1, _parse_int("SPARK_HY41_SM121_IHC_MIN_ROWS", 1))
 _ENABLE_MLA_BMM_FP8: bool = _parse_flag("SPARK_HY41_MLA_BMM_FP8", "1")
 _MLA_BMM_W8A16_MAX_M: int = max(0, _parse_int("SPARK_HY41_MLA_BMM_W8A16_MAX_M", 0))
 _ENABLE_SPARSE_MLA_BMM_W8A8: bool = _parse_flag(
-    "SPARK_HY41_SPARSE_MLA_BMM_W8A8", "1"
+    "SPARK_HY41_SPARSE_MLA_BMM_W8A8", "0"
 )
 _SPARSE_MLA_BMM_W8A8_MIN_M: int = max(
     1, _parse_int("SPARK_HY41_SPARSE_MLA_BMM_W8A8_MIN_M", 65)
@@ -233,11 +233,11 @@ _ENABLE_LATENT_UP_RS_OVERLAP: bool = _parse_flag(
 _LATENT_UP_DIRECT_W8A16_MAX_M: int = max(
     0, _parse_int("SPARK_HY41_LATENT_UP_DIRECT_W8A16_MAX_M", 0)
 )
-_ENABLE_LATENT_UP_W8A8: bool = _parse_flag("SPARK_HY41_LATENT_UP_W8A8", "1")
+_ENABLE_LATENT_UP_W8A8: bool = _parse_flag("SPARK_HY41_LATENT_UP_W8A8", "0")
 _ENABLE_W8A8_FUSED_RESIDUAL: bool = _parse_flag(
     "SPARK_HY41_W8A8_FUSED_RESIDUAL", "1"
 )
-_ENABLE_INDEXER_PROJ_FP8: bool = _parse_flag("SPARK_HY41_INDEXER_PROJ_FP8", "1")
+_ENABLE_INDEXER_PROJ_FP8: bool = _parse_flag("SPARK_HY41_INDEXER_PROJ_FP8", "0")
 _ARMED_IHC_FP8: tuple[bool, bool] | None = None
 _LAST_IHC_PREQUANT: (
     tuple[int, int, torch.Tensor, torch.Tensor, bool]

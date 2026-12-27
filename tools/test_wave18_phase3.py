@@ -1881,6 +1881,7 @@ int main() {
                 (torch.ops, "hy41_sm121", fake_ns),
                 (torch.cuda, "is_current_stream_capturing", lambda: False),
                 (sm121_ops, "has_sm121_op", lambda _n: True),
+                (sm121_ops, "_ENABLE_SPARSE_MLA_BMM_W8A8", True),
                 (sm121_ops, "_MLA_W8A8_SCRATCH_CACHE", scr_cache),
             ]
         ):
