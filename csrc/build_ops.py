@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 Seoul Information Evaluation Co., Ltd.
 """Offline AOT compiler and zero-spill verifier for spark-hy41 SM121 ops (`hy41_sm121_ops.so`)."""
 
 from __future__ import annotations

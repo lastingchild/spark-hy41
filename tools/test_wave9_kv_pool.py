@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 Seoul Information Evaluation Co., Ltd.
 """Unit & GPU parity tests for Wave 9 KV Pool & GB10 UMA Compaction.
 
 Verifies against the patched vLLM tree:

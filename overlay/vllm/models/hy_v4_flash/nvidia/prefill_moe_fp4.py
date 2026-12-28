@@ -1,4 +1,5 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 Seoul Information Evaluation Co., Ltd.
 """Zero-duplication Phase-Split Prefill (`M >= 129`) Packed-FP4 MoE & L2-Windowed Combine.
 
 Preserves `M <= 64` FULL CUDA Graph decode 100% on `HummingIndexedExperts` `W4A16`

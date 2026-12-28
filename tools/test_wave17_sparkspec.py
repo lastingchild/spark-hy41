@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 Seoul Information Evaluation Co., Ltd.
 """Wave 17 SparkSpec Phase 1 standalone verification & regression suite (CPU-executable).
 
 Executes 7 end-to-end verification gates directly against the real repository code:

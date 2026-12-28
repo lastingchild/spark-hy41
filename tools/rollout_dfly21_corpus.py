@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 Seoul Information Evaluation Co., Ltd.
 """Target-Aligned High-Think + Bilingual Prose + Code Replay Rollout Collector for DFly2.1 CPT.
 
 Supports three rollout backends at `Hy4.1-flash`'s production sampling point (`temperature=0.9`,

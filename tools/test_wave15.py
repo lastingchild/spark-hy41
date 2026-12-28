@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 Seoul Information Evaluation Co., Ltd.
 """Wave 15 standalone verification & multi-pass bug-hunt regression suite (CPU-executable).
 
 Verifies all 4 Wave 15 prefill overhaul pillars and all 6 bug-hunt edge cases:

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 Seoul Information Evaluation Co., Ltd.
 """2x DGX Spark (TP=2) DFly2.1 Sidecar Continual Pre-Training / Fine-Tuning Pipeline.
 
 Implements the validated Tencent AngelSpec (`arXiv:2607.25852v1`), DFly2 (`arXiv:2611.34776v1`),

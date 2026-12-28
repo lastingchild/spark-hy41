@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 Seoul Information Evaluation Co., Ltd.
 """Wave 18 Phase 4 standalone verification suite (CPU + C++20 host simulator).
 
 Covers the Wave 18.4 Zero-Quant-Launch prefill rearchitecture atop wave18.3:
@@ -220,7 +221,14 @@ def test_2_wiring_invariants() -> None:
             tmp_idx = tf.name
         os.unlink(tmp_idx)
         try:
-            env = {**os.environ, "GIT_INDEX_FILE": tmp_idx}
+            env = {
+                "GIT_AUTHOR_NAME": "spark-hy41-ci",
+                "GIT_AUTHOR_EMAIL": "ci@spark-hy41.local",
+                "GIT_COMMITTER_NAME": "spark-hy41-ci",
+                "GIT_COMMITTER_EMAIL": "ci@spark-hy41.local",
+                **os.environ,
+                "GIT_INDEX_FILE": tmp_idx,
+            }
             subprocess.check_call(["git", "read-tree", "HEAD"], cwd=str(REPO_ROOT), env=env)
             subprocess.check_call(["git", "add", "-A"], cwd=str(REPO_ROOT), env=env)
             tree = subprocess.check_output(
@@ -229,6 +237,7 @@ def test_2_wiring_invariants() -> None:
             c_sha = subprocess.check_output(
                 ["git", "commit-tree", tree, "-p", "HEAD", "-m", "verify-merge-tree-p4"],
                 cwd=str(REPO_ROOT),
+                env=env,
                 text=True,
             ).strip()
             mt = subprocess.run(

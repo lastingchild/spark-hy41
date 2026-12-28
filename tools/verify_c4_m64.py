@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 Seoul Information Evaluation Co., Ltd.
 """Verify M <= 64 batch invariance (Checks 1-4: C=1..4, seq > 128) for spark-hy41.
 
 Verifies that greedy (temperature=0) tokens and top-1 logprobs for identical prompts

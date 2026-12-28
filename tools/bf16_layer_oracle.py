@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 Seoul Information Evaluation Co., Ltd.
 """Tier-1 Exact BF16 Layer-Streaming Teacher-Forced NLL & Top-64 KLD Oracle for Hy4.1-flash.
 
 Why this exists:

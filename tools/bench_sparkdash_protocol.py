@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 Seoul Information Evaluation Co., Ltd.
 """Standalone benchmark reproducing the sparkDash PrefillBench & DecodeBench protocols for Hy4.1-flash.
 
 Adapted for Tencent Hy4.1-flash (`Xylolabs/Hy4.1-flash-NVFP4`):

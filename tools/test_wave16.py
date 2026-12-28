@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 Seoul Information Evaluation Co., Ltd.
 """Wave 16 standalone verification & multi-pass bug-hunt regression suite (CPU-executable).
 
 Verifies all 4 Wave 16 unified prefill + decode pillars and all 6 bug-hunt invariants:

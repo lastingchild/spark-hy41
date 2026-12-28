@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 Seoul Information Evaluation Co., Ltd.
 """Offline CUDA kernel register-spill and resource-usage checker for sm_121a.
 
 Inspects compiled `.cubin` artifacts (TileLang, Triton, or AOT `.so` cubins) using

@@ -1,5 +1,5 @@
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 Seoul Information Evaluation Co., Ltd.
 """TP-local Sparse Top-K probabilistic drafting and exact 0-KLD sparse residual
 rejection sampling for Hy4.1-flash DFly2.1 on NVIDIA DGX Spark (GB10, TP=2).
 

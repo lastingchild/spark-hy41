@@ -1,5 +1,5 @@
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 Seoul Information Evaluation Co., Ltd.
 """Worker ModelState for Hy4.1-flash: DeepseekV41ModelState + GLP row marking.
 
 Subclasses ``DeepseekV41ModelState`` so FlashEngram's ``lookback_token_ids``

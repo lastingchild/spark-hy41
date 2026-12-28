@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// SPDX-FileCopyrightText: Copyright (c) 2026 Seoul Information Evaluation Co., Ltd.
 // Zero-spill AOT SM121 native CUDA kernels for Tencent Hy4.1-flash on NVIDIA GB10.
 // Every kernel is verified at image build time by csrc/build_ops.py for
 // STACK=0, LOCAL=0 under -gencode=arch=compute_121a,code=sm_121a.

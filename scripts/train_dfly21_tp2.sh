@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 Seoul Information Evaluation Co., Ltd.
 # End-to-end 2x DGX Spark (GB10 SM121, 200GbE CX7 RoCE) TP=2 launcher for DFly2.1 Sidecar CPT:
 #   1. ./scripts/train_dfly21_tp2.sh rollout   # collect T=0.9, top_p=1.0 High-think + ko/en prose + code rollouts from live tp2.sh
 #   2. ./scripts/train_dfly21_tp2.sh train     # stop serving container, run TP=2 HeadwiseMuonAdamW + lk_hybrid(eta=3.0) + reach_worth + e2e_tv=0.5 CPT, sync sidecar

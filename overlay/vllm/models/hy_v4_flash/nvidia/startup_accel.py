@@ -1,4 +1,5 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 Seoul Information Evaluation Co., Ltd.
 """Wave 9c cold/warm startup accelerators for `spark-hy41` on GB10 UMA (`TP=2`).
 
 Targets the three non-inference bottlenecks that dominate `hy41-tp2` startup

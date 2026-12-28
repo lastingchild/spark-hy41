@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 Seoul Information Evaluation Co., Ltd.
 """Wave 17.3 SparkSpec T5 (`1+2+4+1` Depth-2 Binary Bush) & Zero-Byte Generalized
 `parent_pack` Ancestor Walk - End-to-End 7-Gate Verification & Regression Suite.
 """
@@ -143,7 +145,7 @@ def test_gate1_cpp_alt1_top2_and_triton_ssa_purity() -> None:
         shutil.rmtree(patched["swa"].parents[3], ignore_errors=True)
 
     print(
-        "[PASS] Gate 1: 68 SM121 ops, 0 C++ local arrays, 4/5-arg dfly_extract_alt1_top2_pack "
+        f"[PASS] Gate 1: {len(m_defs)} SM121 ops, 0 C++ local arrays, 4/5-arg dfly_extract_alt1_top2_pack "
         "parity & Triton 3.x SSA phi purity verified"
     )
 

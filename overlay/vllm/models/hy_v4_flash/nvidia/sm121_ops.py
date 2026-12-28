@@ -1,4 +1,5 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 Seoul Information Evaluation Co., Ltd.
 """Runtime dispatchers for zero-spill AOT SM121 native CUDA kernels (`hy41_sm121_ops.so`).
 
 Every custom path is opt-in via `SPARK_HY41_SM121_*` environment flags.

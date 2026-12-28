@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 Seoul Information Evaluation Co., Ltd.
 # Serve Tencent Hy4.1-flash (NVFP4 + FP8 Engram + BF16/FP8 DFly2.1) at TP2 on two DGX Sparks.
 #   scripts/tp2.sh up [image] [extra serve args...]
 #   scripts/tp2.sh down | logs [head|worker] | status | guard [steady|stop]

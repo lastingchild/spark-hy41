@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 Seoul Information Evaluation Co., Ltd.
 """Quantitative 3-stage quality gate for Tencent Hy4.1-flash (`Xylolabs/Hy4.1-flash-NVFP4`):
 - Stage 1: Greedy rollout text + logprobs + bounded KL / TVD / sqrt(JSD) / First-Flip Regret
 - Stage 2: Teacher-forced Prompt NLL fidelity gate + cancellation-free token |dNLL| (MAE/RMSE/p95/p99)

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 Seoul Information Evaluation Co., Ltd.
 """Wave 18 Phase 1 standalone verification & multi-pass bug-hunt regression suite (CPU-executable).
 
 Verifies all Wave 18 Phase 1 (`100% 0-ULP` Zero-Unpack & Full-Overlap Prefill) pillars:

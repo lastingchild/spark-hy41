@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 Seoul Information Evaluation Co., Ltd.
 """Tier-2 Opt-In Official OpenRouter `tencent/hy4.1-flash` Own-Answer & Greedy Agreement Tool.
 
 Live OpenRouter endpoint facts (`python3 tools/openrouter_reference.py probe`):

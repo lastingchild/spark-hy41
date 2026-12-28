@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Prepare a headless NVIDIA DGX Spark (GB10 UMA) host for spark-ernie55 TP2 serving.
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 Seoul Information Evaluation Co., Ltd.
+# Prepare a headless NVIDIA DGX Spark (GB10 UMA) host for spark-hy41 TP2 serving.
 #
 # Reclaims ~1.5+ GiB of host RAM headroom and prevents false-positive memguard kills:
 #   1. Switches systemd default target to multi-user.target (stops gdm/gnome-shell, ~0.6 GiB)

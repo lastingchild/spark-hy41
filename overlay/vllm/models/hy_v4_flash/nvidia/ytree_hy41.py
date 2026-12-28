@@ -1,5 +1,5 @@
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 Seoul Information Evaluation Co., Ltd.
 """Wave 17 SparkSpec Phase 1: Zero-CPU-sync Multi-Topology Dynamic Bush/Star Tree
 (`YTREE_STEP_STATE` `int32[64, 8]`, `1 <= C <= 4`, `2x2` Conditioned Bush, `3-Way`
 Root Star, `1-Split` Root/Deep Y-Tree, `AV_MIN_DRAFTS=0` deferred packing) &

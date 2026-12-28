@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 Seoul Information Evaluation Co., Ltd.
 # Build the standalone spark-hy41 Docker image locally or on a remote Spark node.
 #   scripts/build.sh [local|<ssh-node>] [--sync-to <ssh-peer>] [--allow-live]
 set -euo pipefail

@@ -1,5 +1,5 @@
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 Seoul Information Evaluation Co., Ltd.
 """Zero-spill AOT SM121 native CopyDrafter hybrid for Tencent Hy4.1-flash
 (`min_match=16, max_drafts=31, initial_drafts=8`).
 

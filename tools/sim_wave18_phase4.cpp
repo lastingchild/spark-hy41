@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// SPDX-FileCopyrightText: Copyright (c) 2026 Seoul Information Evaluation Co., Ltd.
 // Wave 18 Phase 4 CPU C++20 reference simulator and hardware-invariant harness.
 //
 // Verifies (with `g++ -std=c++20 -O2 -Wall -Wextra -Werror`):
