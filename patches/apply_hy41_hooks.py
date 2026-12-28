@@ -77,6 +77,10 @@ def patch_envs(vllm_root: Path) -> None:
         '    "SPARK_HY41_DFLY_OVERRIDE_STRICT": lambda: bool(',
         '        int(os.getenv("SPARK_HY41_DFLY_OVERRIDE_STRICT", "1"))',
         "    ),",
+        '    "SPARK_HY41_DFLY_ACI": lambda: os.getenv("SPARK_HY41_DFLY_ACI", "auto"),',
+        '    "SPARK_HY41_DFLY_ACI_SIDECAR": lambda: (',
+        '        os.getenv("SPARK_HY41_DFLY_ACI_SIDECAR") or None',
+        "    ),",
     ]
     if '"VLLM_ROCE_ALLREDUCE":' not in text:
         extra_entries.append(
@@ -806,7 +810,23 @@ def patch_dfly(vllm_root: Path) -> None:
         p_dfly,
         "def _quantize_dfly_linears_onload(",
         "def _flatten_config_groups(groups: Mapping[str, Any]) -> dict[str, Any]:",
-        "import hashlib\nimport os\nfrom vllm.logger import init_logger as _hy41_init_logger\n\n"
+        "import hashlib\nimport os\nimport sys\nfrom vllm.logger import init_logger as _hy41_init_logger\n\n"
+        "def _load_hy41_dfly_aci_module() -> Any:\n"
+        "    try:\n"
+        "        from vllm.models.hy_v4_flash.nvidia import dfly_aci as _aci_mod\n"
+        "        return _aci_mod\n"
+        "    except ModuleNotFoundError:\n"
+        "        import importlib.util as _ilu\n"
+        "        for _sp in sys.path:\n"
+        "            _cand = os.path.join(_sp, 'vllm', 'models', 'hy_v4_flash', 'nvidia', 'dfly_aci.py')\n"
+        "            if os.path.isfile(_cand):\n"
+        "                _spec = _ilu.spec_from_file_location('_hy41_dfly_aci_fallback', _cand)\n"
+        "                if _spec is not None and _spec.loader is not None:\n"
+        "                    _m = _ilu.module_from_spec(_spec)\n"
+        "                    sys.modules[_spec.name] = _m\n"
+        "                    _spec.loader.exec_module(_m)\n"
+        "                    return _m\n"
+        "        return None\n\n"
         "_dfly_logger = _hy41_init_logger(__name__)\n\n"
         "_DFLY_OVERRIDE_PREFIXES = (\n"
         "    'language_model.model.dfly_layers.',\n"
@@ -930,6 +950,8 @@ def patch_dfly(vllm_root: Path) -> None:
         "    inner = getattr(dfly_causal_lm, 'model', dfly_causal_lm)\n"
         "    params_dict: dict[str, Any] = dict(inner.named_buffers())\n"
         "    params_dict.update(dict(inner.named_parameters()))\n"
+        "    _aci_mod = _load_hy41_dfly_aci_module()\n"
+        "    aci_tensors: dict[str, torch.Tensor] = {}\n"
         "    updated_params: set[str] = set()\n"
         "    unmatched_keys: list[str] = []\n"
         "    loaded_tensors = 0\n"
@@ -937,6 +959,11 @@ def patch_dfly(vllm_root: Path) -> None:
         "    with safe_open(override_path, framework='pt', device='cpu') as f:\n"
         "        all_keys = sorted(f.keys())\n"
         "        for raw_key in all_keys:\n"
+        "            if _aci_mod is not None:\n"
+        "                _aci_key = _aci_mod.normalize_aci_sidecar_key(raw_key)\n"
+        "                if _aci_key is not None:\n"
+        "                    aci_tensors[_aci_key] = f.get_tensor(raw_key)\n"
+        "                    continue\n"
         "            cands = _candidate_dfly_param_names(raw_key)\n"
         "            if any(c in ('embed_tokens.weight', 'lm_head.weight') for c in cands):\n"
         "                continue\n"
@@ -967,7 +994,7 @@ def patch_dfly(vllm_root: Path) -> None:
         "                    break\n"
         "            if not matched:\n"
         "                unmatched_keys.append(raw_key)\n"
-        "    if loaded_tensors == 0:\n"
+        "    if loaded_tensors == 0 and not aci_tensors:\n"
         "        raise ValueError(\n"
         "            f'SPARK_HY41_DFLY_WEIGHTS_OVERRIDE={override_path!r} matched 0 DFly parameters! '\n"
         "            f'Sample keys: {unmatched_keys[:6]}'\n"
@@ -977,13 +1004,16 @@ def patch_dfly(vllm_root: Path) -> None:
         "            f'SPARK_HY41_DFLY_WEIGHTS_OVERRIDE={override_path!r} contains {len(unmatched_keys)} '\n"
         "            f'unmatched keys (set SPARK_HY41_DFLY_OVERRIDE_STRICT=0 to ignore): {unmatched_keys[:8]}'\n"
         "        )\n"
+        "    if aci_tensors:\n"
+        "        inner._pending_aci_tensors = aci_tensors\n"
         "    if touched_kv_b:\n"
         "        _refresh_dfly_mla_views_if_needed(inner)\n"
         "    digest = _dfly_override_sha256_prefix(override_path)\n"
         "    _dfly_logger.info(\n"
-        "        'HYV4 DFly2.1 sidecar override loaded %d tensors (%d params updated, unmatched=%d) from %s [sha256=%s].',\n"
+        "        'HYV4 DFly2.1 sidecar override loaded %d tensors (%d params updated, aci=%d, unmatched=%d) from %s [sha256=%s].',\n"
         "        loaded_tensors,\n"
         "        len(updated_params),\n"
+        "        len(aci_tensors),\n"
         "        len(unmatched_keys),\n"
         "        override_path,\n"
         "        digest,\n"
@@ -1072,7 +1102,25 @@ def patch_dfly(vllm_root: Path) -> None:
         "        if self.model.quant_config is None and os.environ.get('SPARK_HY41_DFLY_ONLOAD_FP8', '0') == '1':\n"
         "            with set_current_vllm_config(self.model._vllm_config):\n"
         "                _quantize_dfly_linears_onload(self.model)\n"
+        "        _aci_mod_onload = _load_hy41_dfly_aci_module()\n"
+        "        if _aci_mod_onload is not None:\n"
+        "            _aci_mod_onload.configure_dfly_model_aci_onload(self.model)\n"
         "        return loaded",
+    )
+    _patch_once(
+        p_dfly,
+        "aci_rt.apply_inplace(",
+        "        residual = None\n"
+        "        for layer in self.layers:\n"
+        "            hidden, residual = layer(positions, hidden, residual)\n"
+        "        return self.norm(hidden + residual)",
+        "        residual = None\n"
+        "        aci_rt = getattr(self, 'aci_runtime', None)\n"
+        "        for _aci_l_idx, layer in enumerate(self.layers):\n"
+        "            hidden, residual = layer(positions, hidden, residual)\n"
+        "            if aci_rt is not None and _aci_l_idx < aci_rt.num_active_layers:\n"
+        "                aci_rt.apply_inplace(_aci_l_idx, hidden, residual)\n"
+        "        return self.norm(hidden + residual)",
     )
     _patch_once(
         p_dfly,

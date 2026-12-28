@@ -38,7 +38,9 @@ if [ -z "${WEIGHTLESS_STEER_GENERATION_DEFAULTS+x}" ]; then
   WEIGHTLESS_STEER_GENERATION_DEFAULTS='{"temperature":0.6,"top_p":0.95}'
 fi
 DFLY_OVERRIDE_PATH="${DFLY_OVERRIDE_PATH:-${SPARK_HY41_DFLY_WEIGHTS_OVERRIDE:-}}"
+DFLY_ACI_SIDECAR_PATH="${DFLY_ACI_SIDECAR_PATH:-${SPARK_HY41_DFLY_ACI_SIDECAR:-}}"
 SPARK_HY41_DFLY_OVERRIDE_STRICT="${SPARK_HY41_DFLY_OVERRIDE_STRICT:-1}"
+SPARK_HY41_DFLY_ACI="${SPARK_HY41_DFLY_ACI:-auto}"
 MODEL="${MODEL:-$HOME/models/Xylolabs-Hy4.1-flash-NVFP4}"
 CACHE_DIR="${CACHE_DIR:-$HOME/.cache/spark-hy41-jit}"
 NAME="${CONTAINER_NAME:-hy41-tp2}"
@@ -46,6 +48,7 @@ MODEL="${MODEL/#\~/$HOME}"
 CACHE_DIR="${CACHE_DIR/#\~/$HOME}"
 WEIGHTLESS_STEER_PATH="${WEIGHTLESS_STEER_PATH/#\~/$HOME}"
 DFLY_OVERRIDE_PATH="${DFLY_OVERRIDE_PATH/#\~/$HOME}"
+DFLY_ACI_SIDECAR_PATH="${DFLY_ACI_SIDECAR_PATH/#\~/$HOME}"
 
 _QCFG_PTPC_DEFAULT='{"targets":{"language_model.model.layers.*.self_attn.fused_qkv_a_proj":"fp8_per_channel","language_model.model.layers.*.self_attn.q_b_proj":"fp8_per_channel","language_model.model.layers.*.self_attn.linear_gate":"fp8_per_channel","language_model.model.layers.*.self_attn.o_proj":"fp8_per_channel","language_model.model.layers.0.mlp.gate_up_proj":"fp8_per_channel","language_model.model.layers.0.mlp.down_proj":"fp8_per_channel","language_model.model.layers.*.mlp.routed_expert_down_proj":"fp8_per_channel","language_model.model.layers.*.mlp.routed_expert_up_proj":"fp8_per_channel","language_model.model.layers.*.mlp.shared_experts.gate_up_proj":"fp8_per_channel","language_model.model.layers.*.mlp.shared_experts.down_proj":"fp8_per_channel"}}'
 _KCFG_HUMMING_DEFAULT='{"linear_backend_per_quant":{"fp8_w8a8":"humming"}}'
@@ -370,6 +373,7 @@ env_args=(
   -e "SPARK_HY41_DFLY_SURVIVAL_MIN_KEEP=${SPARK_HY41_DFLY_SURVIVAL_MIN_KEEP}"
   -e "SPARK_HY41_DFLY_FUSED_OUT_PROJ_MAX_B=${SPARK_HY41_DFLY_FUSED_OUT_PROJ_MAX_B}"
   -e "SPARK_HY41_DFLY_L2_PERSIST=${SPARK_HY41_DFLY_L2_PERSIST}"
+  -e "SPARK_HY41_DFLY_ACI=${SPARK_HY41_DFLY_ACI}"
   -e "SPARK_HY41_LATENT_UP_COMMUTATIVE=${SPARK_HY41_LATENT_UP_COMMUTATIVE}"
   -e "SPARK_HY41_MLA_BMM_FP8=${SPARK_HY41_MLA_BMM_FP8}"
   -e "SPARK_HY41_MLA_BMM_W8A16_MAX_M=${SPARK_HY41_MLA_BMM_W8A16_MAX_M}"
@@ -555,6 +559,12 @@ if [ -n "${DFLY_OVERRIDE_PATH:-}" ]; then
   env_args+=(
     -e "SPARK_HY41_DFLY_WEIGHTS_OVERRIDE=/models/hy41-dfly-override.safetensors"
     -e "SPARK_HY41_DFLY_OVERRIDE_STRICT=${SPARK_HY41_DFLY_OVERRIDE_STRICT}"
+  )
+fi
+if [ -n "${DFLY_ACI_SIDECAR_PATH:-}" ]; then
+  run_args+=(-v "$DFLY_ACI_SIDECAR_PATH:/models/hy41-dfly-aci-sidecar.safetensors:ro")
+  env_args+=(
+    -e "SPARK_HY41_DFLY_ACI_SIDECAR=/models/hy41-dfly-aci-sidecar.safetensors"
   )
 fi
 for m in ${EXTRA_MOUNTS:-}; do run_args+=(-v "$m"); done

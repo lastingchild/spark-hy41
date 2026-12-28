@@ -164,6 +164,27 @@ class DFly21Config:
         shapes[p + "confidence_head.proj.bias"] = (1,)
         return shapes
 
+    def expected_aci_serving_shapes(
+        self, aci_r: int = 512, aci_a: int = 256
+    ) -> dict[str, tuple[int, ...]]:
+        """Canonical 12-tensor Wave 20 DFly2.1-ACI inference sidecar schema (`layers.4.R_proj` stripped)."""
+        num_active = max(1, self.num_hidden_layers - 1)
+        H = self.hidden_size
+        r_dim = int(aci_r)
+        a_dim = int(aci_a)
+        p = "model.dfly_layers."
+        shapes: dict[str, tuple[int, ...]] = {
+            p + "aci_shared.G_q.weight": (a_dim, r_dim),
+            p + "aci_shared.G_p.weight": (a_dim, r_dim),
+            p + "aci_shared.G_bias": (a_dim,),
+            p + "aci_shared.A.weight": (a_dim, r_dim),
+        }
+        for l_idx in range(num_active):
+            lp = f"{p}layers.{l_idx}.adj_inject."
+            shapes[lp + "R_proj.weight"] = (r_dim, H)
+            shapes[lp + "W_write.weight"] = (H, a_dim)
+        return shapes
+
     @classmethod
     def from_hf_config(cls, raw_cfg: dict[str, Any]) -> "DFly21Config":
         tc = raw_cfg.get("text_config") or raw_cfg
@@ -701,6 +722,252 @@ class DFly21ConfidenceHead(nn.Module):
         return self.proj(features).squeeze(-1)
 
 
+
+class _ZeroPreservingResidualAdd(torch.autograd.Function):
+    """Bit-exact Step-0 identity (preserving IEEE-754 `-0.0` `0x8000`) with unobstructed autograd."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        u_bt: torch.Tensor,
+        scaled_delta_f32: torch.Tensor,
+        slot_mask_f32: torch.Tensor,
+    ) -> torch.Tensor:
+        ctx.save_for_backward(slot_mask_f32)
+        ctx.u_dtype = u_bt.dtype
+        updated = (u_bt.float() + scaled_delta_f32).to(u_bt.dtype)
+        nonzero = (scaled_delta_f32 != 0.0) & (slot_mask_f32 > 0.5)
+        if u_bt.dtype == torch.bfloat16:
+            out_bits = torch.where(
+                nonzero, updated.view(torch.int16), u_bt.view(torch.int16)
+            )
+            return out_bits.view(torch.bfloat16)
+        return torch.where(nonzero, updated, u_bt)
+
+    @staticmethod
+    def backward(
+        ctx, grad_out: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, None]:
+        (slot_mask_f32,) = ctx.saved_tensors
+        return grad_out.to(ctx.u_dtype), grad_out.float() * slot_mask_f32, None
+
+
+def _init_orthogonal_fp32_cast(weight: torch.Tensor, seed: int) -> None:
+    """Deterministic FP32 QR orthogonal init (safe for BF16 & bitwise identical across TP ranks)."""
+    gen = torch.Generator(device="cpu")
+    gen.manual_seed(int(seed))
+    tmp = torch.empty(tuple(weight.shape), dtype=torch.float32, device="cpu")
+    nn.init.orthogonal_(tmp, generator=gen)
+    with torch.no_grad():
+        weight.copy_(tmp.to(device=weight.device, dtype=weight.dtype))
+
+
+def build_aci_whitened_pca_transfer_space(
+    lm_head_weight: torch.Tensor,
+    r: int = 512,
+) -> dict[str, torch.Tensor]:
+    """Compute whitened token direction table `C_table [V, r]` and projection `P_r [H, r]` in FP64."""
+    if lm_head_weight.ndim != 2:
+        raise ValueError(
+            f"Expected 2-D lm_head.weight [V, H], got shape={tuple(lm_head_weight.shape)}"
+        )
+    vocab_size, hidden_size = int(lm_head_weight.shape[0]), int(lm_head_weight.shape[1])
+    if r <= 0 or r > hidden_size:
+        raise ValueError(f"r must be in [1, {hidden_size}], got r={r}")
+
+    w64 = lm_head_weight.detach().to(device="cpu", dtype=torch.float64)
+    mu = w64.mean(dim=0, keepdim=True)
+    wc = w64 - mu
+
+    cov = (wc.T @ wc) / float(max(vocab_size - 1, 1))
+    cov = 0.5 * (cov + cov.T)
+    eigvals, eigvecs = torch.linalg.eigh(cov)
+
+    order = torch.argsort(eigvals, descending=True)
+    eigvals_desc = eigvals[order].clamp_min(1e-12)
+    top_vals = eigvals_desc[:r]
+    top_vecs = eigvecs[:, order[:r]]
+
+    # Deterministic sign canonicalization so eigenvectors match across platforms
+    max_abs_idx = top_vecs.abs().argmax(dim=0, keepdim=True)
+    signs = torch.sign(torch.gather(top_vecs, 0, max_abs_idx))
+    signs = torch.where(signs == 0, torch.ones_like(signs), signs)
+    top_vecs = top_vecs * signs
+
+    inv_rel_std = (top_vals / top_vals.mean()).rsqrt()
+    p_r_f64 = top_vecs * inv_rel_std.unsqueeze(0)
+
+    proj_vocab = wc @ p_r_f64
+    c_table = (
+        F.normalize(proj_vocab, p=2, dim=-1, eps=1e-12)
+        .to(torch.bfloat16)
+        .contiguous()
+    )
+    p_r = p_r_f64.to(torch.bfloat16).contiguous()
+
+    total_var = eigvals.clamp_min(0.0).sum().clamp_min(1e-12)
+    evr = (top_vals / total_var).to(torch.float32).contiguous()
+    return {
+        "C_table": c_table,
+        "P_r": p_r,
+        "lm_head_mean": mu.squeeze(0).to(torch.float32).contiguous(),
+        "explained_variance_ratio": evr,
+    }
+
+
+def load_target_lm_head_from_checkpoint(checkpoint_path: Path) -> torch.Tensor:
+    """Load full target `lm_head.weight [V, H]` on CPU without loading the full target model."""
+    from safetensors import safe_open
+
+    if checkpoint_path.is_file():
+        if checkpoint_path.suffix in (".pt", ".pth", ".bin"):
+            blob = torch.load(str(checkpoint_path), map_location="cpu", weights_only=True)
+            for k in (
+                "lm_head.weight",
+                "language_model.lm_head.weight",
+                "model.embed_tokens.weight",
+                "language_model.model.embed_tokens.weight",
+            ):
+                if k in blob:
+                    return blob[k]
+            if len(blob) == 1:
+                only_v = next(iter(blob.values()))
+                if isinstance(only_v, torch.Tensor) and only_v.ndim == 2:
+                    return only_v
+            raise KeyError(f"Could not locate lm_head.weight in {checkpoint_path}")
+        with safe_open(str(checkpoint_path), framework="pt", device="cpu") as f:
+            keys = set(f.keys())
+            for k in (
+                "lm_head.weight",
+                "language_model.lm_head.weight",
+                "model.embed_tokens.weight",
+                "language_model.model.embed_tokens.weight",
+            ):
+                if k in keys:
+                    return f.get_tensor(k)
+            if len(keys) == 1:
+                t = f.get_tensor(next(iter(keys)))
+                if t.ndim == 2:
+                    return t
+        raise KeyError(f"Could not locate lm_head.weight in {checkpoint_path}")
+
+    index_path = checkpoint_path / "model.safetensors.index.json"
+    single_file = checkpoint_path / "model.safetensors"
+    cands = (
+        "lm_head.weight",
+        "language_model.lm_head.weight",
+        "model.embed_tokens.weight",
+        "language_model.model.embed_tokens.weight",
+    )
+    if index_path.is_file():
+        wm: dict[str, str] = json.loads(index_path.read_text(encoding="utf-8"))["weight_map"]
+        for ck in cands:
+            if ck in wm:
+                sh_file = checkpoint_path / wm[ck]
+                with safe_open(str(sh_file), framework="pt", device="cpu") as f:
+                    return f.get_tensor(ck)
+    if single_file.is_file():
+        with safe_open(str(single_file), framework="pt", device="cpu") as f:
+            present = set(f.keys())
+            for ck in cands:
+                if ck in present:
+                    return f.get_tensor(ck)
+    raise FileNotFoundError(
+        f"Could not locate target lm_head.weight in {checkpoint_path}"
+    )
+
+
+class DFly21ACIShared(nn.Module):
+    """Shared cross-boundary gating & message projections (`Single-Factor Zero-Init`: only `G_p=0, G_bias=0`)."""
+
+    def __init__(
+        self,
+        r: int = 512,
+        a: int = 256,
+        *,
+        dtype: torch.dtype = torch.bfloat16,
+        init_seed: int = 202620,
+    ) -> None:
+        super().__init__()
+        self.r = int(r)
+        self.a = int(a)
+        self.G_q = nn.Linear(self.r, self.a, bias=False, dtype=dtype)
+        self.G_p = nn.Linear(self.r, self.a, bias=False, dtype=dtype)
+        self.G_bias = nn.Parameter(torch.zeros(self.a, dtype=dtype))
+        self.A = nn.Linear(self.r, self.a, bias=False, dtype=dtype)
+
+        _init_orthogonal_fp32_cast(self.G_q.weight, init_seed + 11)
+        nn.init.zeros_(self.G_p.weight)
+        _init_orthogonal_fp32_cast(self.A.weight, init_seed + 29)
+
+
+class DFly21LayerAdjInject(nn.Module):
+    """Per-layer whitened readout `R_proj = P_r^T` and zero-init residual writer `W_write = 0`."""
+
+    def __init__(
+        self,
+        hidden_size: int,
+        r: int = 512,
+        a: int = 256,
+        *,
+        has_write: bool = True,
+        p_r_init: torch.Tensor | None = None,
+        dtype: torch.dtype = torch.bfloat16,
+        init_seed: int = 202620,
+    ) -> None:
+        super().__init__()
+        self.hidden_size = int(hidden_size)
+        self.r = int(r)
+        self.a = int(a)
+        self.has_write = bool(has_write)
+        self.R_proj = nn.Linear(self.hidden_size, self.r, bias=False, dtype=dtype)
+        if p_r_init is not None:
+            if tuple(p_r_init.shape) != (self.hidden_size, self.r):
+                raise ValueError(
+                    f"Expected P_r shape ({self.hidden_size}, {self.r}), got {tuple(p_r_init.shape)}"
+                )
+            with torch.no_grad():
+                self.R_proj.weight.copy_(
+                    p_r_init.T.contiguous().to(
+                        device=self.R_proj.weight.device, dtype=dtype
+                    )
+                )
+        else:
+            _init_orthogonal_fp32_cast(self.R_proj.weight, init_seed + 53)
+
+        if self.has_write:
+            self.W_write: nn.Linear | None = nn.Linear(
+                self.a, self.hidden_size, bias=False, dtype=dtype
+            )
+            nn.init.zeros_(self.W_write.weight)
+        else:
+            self.W_write = None
+
+
+def compute_aci_cosine_emb_loss(
+    aci_unit_dirs: list[torch.Tensor],
+    target_token_ids: torch.Tensor,
+    c_table: torch.Tensor,
+    valid_mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Shallow-to-deep cosine alignment `L_emb = mean_{l, s} (1 - cos(e_{l, s}, C_{y_s}))` (no 120,832 CE)."""
+    if not aci_unit_dirs:
+        return torch.zeros((), dtype=torch.float32, device=target_token_ids.device)
+    target_c = F.embedding(target_token_ids, c_table).float()
+    target_c = F.normalize(target_c, p=2, dim=-1, eps=1e-12)
+    mask = (
+        torch.ones_like(target_token_ids, dtype=torch.float32)
+        if valid_mask is None
+        else valid_mask.float()
+    )
+    denom = mask.sum().clamp_min(1.0)
+    acc = torch.zeros((), dtype=torch.float32, device=target_token_ids.device)
+    for e_l in aci_unit_dirs:
+        cos_sim = (e_l.float() * target_c).sum(dim=-1)
+        acc = acc + ((1.0 - cos_sim) * mask).sum() / denom
+    return acc / float(len(aci_unit_dirs))
+
+
 class TrainableDFly21Model(nn.Module):
     """Complete 91-parameter differentiable `DFly2.1` drafter with frozen target embed & LM head."""
 
@@ -745,6 +1012,12 @@ class TrainableDFly21Model(nn.Module):
             config, tp_size=tp_size, tp_group=tp_group, dtype=dtype
         )
         self.confidence_head = DFly21ConfidenceHead(config.confidence_input_dim, dtype=dtype)
+        self.aci_enabled: bool = False
+        self.aci_r: int = 0
+        self.aci_a: int = 0
+        self.aci_shared: DFly21ACIShared | None = None
+        self.register_buffer("aci_c_table", None, persistent=False)
+        self._last_aci_unit_dirs: list[torch.Tensor] = []
 
         # Frozen target embed_tokens (full [V, H] or externally bound callback) & local lm_head shard [V_loc, H].
         # Store external embed callback inside a plain tuple via object.__setattr__ so nn.Module never
@@ -808,6 +1081,161 @@ class TrainableDFly21Model(nn.Module):
         total = sum(p.numel() for p in self.parameters())
         return trainable, total
 
+
+    def enable_aci(
+        self,
+        *,
+        r: int = 512,
+        a: int = 256,
+        p_r: torch.Tensor | None = None,
+        c_table: torch.Tensor | None = None,
+        init_seed: int = 202620,
+    ) -> None:
+        """Attach Wave 20 DFly2.1-ACI v2 (`l = 0..L-2` active writers + `l = L-1` readout supervision)."""
+        dev = next(self.parameters()).device
+        dt = self.final_norm.weight.dtype
+        self.aci_enabled = True
+        self.aci_r = int(r)
+        self.aci_a = int(a)
+        self.aci_shared = DFly21ACIShared(
+            r=self.aci_r, a=self.aci_a, dtype=dt, init_seed=init_seed
+        ).to(dev)
+        num_layers = len(self.layers)
+        for l_idx, layer in enumerate(self.layers):
+            layer.adj_inject = DFly21LayerAdjInject(
+                self.config.hidden_size,
+                r=self.aci_r,
+                a=self.aci_a,
+                has_write=(l_idx < num_layers - 1),
+                p_r_init=p_r,
+                dtype=dt,
+                init_seed=init_seed + l_idx * 97,
+            ).to(dev)
+        if c_table is not None:
+            if tuple(c_table.shape) != (self.config.vocab_size, self.aci_r):
+                raise ValueError(
+                    f"Expected C_table shape ({self.config.vocab_size}, {self.aci_r}), got {tuple(c_table.shape)}"
+                )
+            self.register_buffer(
+                "aci_c_table",
+                c_table.detach().to(device=dev, dtype=dt).contiguous(),
+                persistent=False,
+            )
+
+    def aci_named_parameters(self) -> list[tuple[str, nn.Parameter]]:
+        if not self.aci_enabled:
+            return []
+        out: list[tuple[str, nn.Parameter]] = []
+        for n, p in self.named_parameters():
+            if n.startswith("aci_shared.") or ".adj_inject." in n:
+                out.append((n, p))
+        return out
+
+    def configure_aci_stage(self, aci_stage: int) -> tuple[int, int]:
+        """Configure 3-stage Wave 20 CPT parameter trainability (`1`: ACI only, `2`: DFly+LC+ACI, `3`: conf BCE)."""
+        if not self.aci_enabled:
+            raise RuntimeError("Call model.enable_aci(...) before configure_aci_stage(...)")
+        if aci_stage not in (1, 2, 3):
+            raise ValueError(f"aci_stage must be 1, 2, or 3, got {aci_stage}")
+
+        if aci_stage == 1:
+            for p in self.parameters():
+                p.requires_grad = False
+            for _, p in self.aci_named_parameters():
+                p.requires_grad = True
+        elif aci_stage == 2:
+            for p in self.parameters():
+                p.requires_grad = True
+            for p in self.confidence_head.parameters():
+                p.requires_grad = False
+        else:
+            for p in self.parameters():
+                p.requires_grad = False
+            for p in self.confidence_head.parameters():
+                p.requires_grad = True
+
+        trainable = sum(p.numel() for p in self.parameters() if p.requires_grad)
+        total = sum(p.numel() for p in self.parameters())
+        return trainable, total
+
+    def _trunk_or_aci_requires_grad(self) -> bool:
+        for n, p in self.named_parameters():
+            if not n.startswith("confidence_head.") and p.requires_grad:
+                return True
+        return False
+
+    def _apply_aci_boundary(
+        self,
+        l_idx: int,
+        hidden: torch.Tensor,
+        *,
+        slot_offset: int,
+        num_slots: int,
+        target_token_ids: torch.Tensor | None = None,
+        p_sub: float = 0.0,
+        step_seed: int = 0,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Apply ACI v2 readout & adjacent causal injection at layer `l_idx` on `[B, block_size, H]`."""
+        assert self.aci_shared is not None
+        adj: DFly21LayerAdjInject = getattr(self.layers[l_idx], "adj_inject")
+        bsz, bw, _ = hidden.shape
+        raw_z = adj.R_proj(hidden)
+        inv_norm = torch.rsqrt(raw_z.float().pow(2).sum(dim=-1, keepdim=True) + 1e-12)
+        e_full = raw_z.float() * inv_norm
+        e_pred = e_full[:, slot_offset : slot_offset + num_slots, :]
+
+        if not adj.has_write or adj.W_write is None:
+            return hidden, e_pred
+
+        sqrt_r = math.sqrt(self.aci_r)
+        z_curr = (e_full * sqrt_r).to(hidden.dtype)
+
+        # Active receiver slots under sample_from_anchor=True (slot 0 sender, slots 1..num_slots-1 receivers, slot >=num_slots inactive)
+        recv_start = slot_offset + 1
+        recv_end = min(bw, slot_offset + num_slots)
+        n_recv = max(0, recv_end - recv_start)
+        if n_recv == 0:
+            return hidden, e_pred
+
+        z_prev_full = torch.zeros_like(z_curr)
+        z_model_prev = z_curr[:, recv_start - 1 : recv_end - 1, :]
+        if (
+            p_sub > 0.0
+            and self.training
+            and target_token_ids is not None
+            and self.aci_c_table is not None
+        ):
+            y_prev = target_token_ids[:, :n_recv]
+            z_teacher_prev = (
+                F.normalize(F.embedding(y_prev, self.aci_c_table).float(), p=2, dim=-1, eps=1e-12)
+                * sqrt_r
+            ).to(hidden.dtype)
+            gen = torch.Generator(device="cpu")
+            gen.manual_seed(int(step_seed) * 1009 + l_idx * 131 + 17)
+            sub_mask = (
+                torch.rand((bsz, n_recv, 1), generator=gen, dtype=torch.float32) < float(p_sub)
+            ).to(device=hidden.device)
+            z_prev_recv = torch.where(sub_mask, z_teacher_prev, z_model_prev)
+        else:
+            z_prev_recv = z_model_prev
+        z_prev_full[:, recv_start:recv_end, :] = z_prev_recv
+
+        slot_mask = hidden.new_zeros((1, bw, 1), dtype=torch.float32)
+        slot_mask[:, recv_start:recv_end, :] = 1.0
+
+        gq = self.aci_shared.G_q(z_curr).float()
+        gp = self.aci_shared.G_p(z_prev_full).float()
+        a_msg = self.aci_shared.A(z_prev_full).float()
+        gate = torch.sigmoid(gq + gp + self.aci_shared.G_bias.float().view(1, 1, -1))
+        gated_msg = (gate * a_msg * slot_mask).to(hidden.dtype)
+
+        raw_delta = adj.W_write(gated_msg).float()
+        rms_u = torch.sqrt(hidden.float().pow(2).mean(dim=-1, keepdim=True) + 1e-6)
+        hidden_out = _ZeroPreservingResidualAdd.apply(
+            hidden, rms_u * raw_delta, slot_mask
+        )
+        return hidden_out, e_pred
+
     def tp_shard_axis_map(self) -> dict[str, int]:
         """Map trainable parameter names to their global TP concat dim (0 or 1) if sharded."""
         if self.tp_size <= 1:
@@ -837,12 +1265,17 @@ class TrainableDFly21Model(nn.Module):
         teacher_previous_ids: torch.Tensor,  # [B, 7] int64 ([x_{a_i}, ..., x_{a_i + 6}])
         layer_ctx_ckv_kpe: list[torch.Tensor],  # 5 x [B, K_ctx, 576]
         layer_ctx_valid: list[torch.Tensor],  # 5 x [B, K_ctx] bool
+        *,
+        target_token_ids: torch.Tensor | None = None,
+        aci_p_sub: float = 0.0,
+        aci_step_seed: int = 0,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Returns `(student_logits_local [B, 7, V_loc], conf_logits [B, 7], step_hidden [B, 7, H])`."""
         assert self.frozen_lm_head_local is not None, "Call bind_frozen_target_heads first"
         bsz = int(anchor_tokens.shape[0])
         bw = self.config.block_size
         num_slots = self.config.logit_correction_num_slots
+        slot_offset = 0 if self.config.sample_from_anchor else 1
         dev = anchor_tokens.device
 
         # Construct block input tokens: [x_{a_i}, mask, mask, ..., mask] of width 8
@@ -857,34 +1290,48 @@ class TrainableDFly21Model(nn.Module):
             raw_embeds = self.embed_tokens(block_ids)  # [B, 8, H]
             prev_embeds = self.embed_tokens(teacher_previous_ids)  # [B, 7, H]
 
-        cos_blk, sin_blk = self.rotary_emb(block_pos, dev)
-        hidden = self.mtp_fusion(raw_embeds, prev_target_hidden)
+        need_trunk_grad = torch.is_grad_enabled() and self._trunk_or_aci_requires_grad()
+        aci_dirs: list[torch.Tensor] = []
+        with torch.set_grad_enabled(need_trunk_grad):
+            cos_blk, sin_blk = self.rotary_emb(block_pos, dev)
+            hidden = self.mtp_fusion(raw_embeds, prev_target_hidden)
 
-        for l_idx, layer in enumerate(self.layers):
-            ctx_kv = layer_ctx_ckv_kpe[l_idx]
-            ctx_m = layer_ctx_valid[l_idx]
-            if self.gradient_checkpointing and torch.is_grad_enabled() and hidden.requires_grad:
-                hidden = checkpoint(
-                    layer,
-                    hidden,
-                    cos_blk,
-                    sin_blk,
-                    ctx_kv,
-                    ctx_m,
-                    use_reentrant=False,
-                )
-            else:
-                hidden = layer(hidden, cos_blk, sin_blk, ctx_kv, ctx_m)
+            for l_idx, layer in enumerate(self.layers):
+                ctx_kv = layer_ctx_ckv_kpe[l_idx]
+                ctx_m = layer_ctx_valid[l_idx]
+                if self.gradient_checkpointing and torch.is_grad_enabled() and hidden.requires_grad:
+                    hidden = checkpoint(
+                        layer,
+                        hidden,
+                        cos_blk,
+                        sin_blk,
+                        ctx_kv,
+                        ctx_m,
+                        use_reentrant=False,
+                    )
+                else:
+                    hidden = layer(hidden, cos_blk, sin_blk, ctx_kv, ctx_m)
+                if self.aci_enabled:
+                    hidden, e_pred = self._apply_aci_boundary(
+                        l_idx,
+                        hidden,
+                        slot_offset=slot_offset,
+                        num_slots=num_slots,
+                        target_token_ids=target_token_ids,
+                        p_sub=aci_p_sub,
+                        step_seed=aci_step_seed,
+                    )
+                    aci_dirs.append(e_pred)
 
-        slot_offset = 0 if self.config.sample_from_anchor else 1
-        step_hidden = self.final_norm(hidden[:, slot_offset : slot_offset + num_slots, :])  # [B, 7, H]
+            step_hidden = self.final_norm(hidden[:, slot_offset : slot_offset + num_slots, :])  # [B, 7, H]
 
-        # Base shared-head local logits + predecessor-conditioned LogitCorrection local delta
-        step_h_par = tp_copy_to_parallel(step_hidden, self.tp_group, self.tp_size)
-        base_logits_local = F.linear(step_h_par, self.frozen_lm_head_local)
-        lc_low = self.logit_correction.forward_low(step_hidden, prev_embeds)  # [B, 7, 128]
-        lc_delta_local = self.logit_correction.project_vocab_local(lc_low)
-        student_logits_local = base_logits_local + lc_delta_local
+            # Base shared-head local logits + predecessor-conditioned LogitCorrection local delta
+            step_h_par = tp_copy_to_parallel(step_hidden, self.tp_group, self.tp_size)
+            base_logits_local = F.linear(step_h_par, self.frozen_lm_head_local)
+            lc_low = self.logit_correction.forward_low(step_hidden, prev_embeds)  # [B, 7, 128]
+            lc_delta_local = self.logit_correction.project_vocab_local(lc_low)
+            student_logits_local = base_logits_local + lc_delta_local
+        self._last_aci_unit_dirs = aci_dirs
 
         # Detached features into confidence_head so BCE calibrates acceptance without perturbing trunk
         if self.config.confidence_head_with_lc:
@@ -939,6 +1386,8 @@ def is_dfly21_muon_param(name: str, param: torch.Tensor) -> bool:
         "lm_head",
         "logit_correction.out_proj",
         "confidence_head",
+        "aci_shared",
+        ".adj_inject.",
     ):
         if excluded in low:
             return False
@@ -969,6 +1418,7 @@ class HeadwiseMuonAdamW:
         norm_1d_lr_mult: float = 1.0,
         head_lr_mult: float = 1.0,
         conf_lr_mult: float = 1.0,
+        aci_lr_mult: float = 1.0,
     ) -> None:
         self.model = model
         self.optimizer_type = optimizer_type.lower()
@@ -988,6 +1438,7 @@ class HeadwiseMuonAdamW:
         self.norm_1d_lr_mult = float(norm_1d_lr_mult)
         self.head_lr_mult = float(head_lr_mult)
         self.conf_lr_mult = float(conf_lr_mult)
+        self.aci_lr_mult = float(aci_lr_mult)
         self.step_count = 0
 
         named = [(n, p) for n, p in model.named_parameters() if p.requires_grad]
@@ -1028,6 +1479,9 @@ class HeadwiseMuonAdamW:
             mp = self.fp32_params[i]
             if pname.startswith("confidence_head."):
                 lr_m = self.conf_lr_mult
+                wd = 0.0
+            elif pname.startswith("aci_shared.") or ".adj_inject." in pname:
+                lr_m = self.aci_lr_mult
                 wd = 0.0
             elif pname in ("mtp_fusion.gate1", "mtp_fusion.gate2"):
                 lr_m = self.gate12_lr_mult
@@ -1773,6 +2227,8 @@ class DFly21AcceptanceLoss(nn.Module):
 
 
 def _internal_to_serving_key(internal_name: str) -> str:
+    if internal_name.startswith("layers.") and ".adj_inject." in internal_name:
+        return "model.dfly_layers." + internal_name
     if internal_name.startswith("layers."):
         return "model.dfly_layers." + internal_name[len("layers.") :]
     return "model.dfly_layers." + internal_name
@@ -1932,26 +2388,69 @@ def gather_consolidated_dfly21_state_dict(
     return consolidated
 
 
+@torch.no_grad()
+def gather_consolidated_aci_state_dict(
+    model: TrainableDFly21Model,
+    *,
+    out_dtype: torch.dtype = torch.bfloat16,
+) -> dict[str, torch.Tensor]:
+    """Gather inference-only Wave 20 ACI tensors (`12` keys for 5L DFly2.1; strips `layers.{L-1}.R_proj`)."""
+    if not model.aci_enabled:
+        return {}
+    expected_aci = model.config.expected_aci_serving_shapes(model.aci_r, model.aci_a)
+    aci_state: dict[str, torch.Tensor] = {}
+    for iname, param in model.named_parameters():
+        skey = _internal_to_serving_key(iname)
+        if skey not in expected_aci:
+            continue
+        full_t = param.detach().to(dtype=out_dtype).cpu().clone().contiguous()
+        if tuple(full_t.shape) != expected_aci[skey]:
+            raise ValueError(
+                f"ACI export shape mismatch for {skey}: got {tuple(full_t.shape)}, expected {expected_aci[skey]}"
+            )
+        aci_state[skey] = full_t
+    if len(aci_state) != len(expected_aci):
+        missing = sorted(set(expected_aci) - set(aci_state))
+        raise RuntimeError(f"ACI sidecar export missing {len(missing)} keys: {missing}")
+    return aci_state
+
+
 def export_dfly21_sidecar_safetensors(
     model: TrainableDFly21Model,
     output_path: Path,
     *,
     only_trainable: bool = False,
+    include_aci: bool = True,
+    aci_sidecar_out: Path | None = None,
     metadata: dict[str, str] | None = None,
 ) -> dict[str, torch.Tensor]:
-    """All ranks participate in TP gather; Rank 0 writes atomic `dfly21_override.safetensors`."""
+    """All ranks participate in TP gather; Rank 0 writes atomic `dfly21_override.safetensors` (+ optional ACI sidecar)."""
     from safetensors.torch import save_file
 
     state = gather_consolidated_dfly21_state_dict(model, only_trainable=only_trainable)
+    aci_state = gather_consolidated_aci_state_dict(model) if model.aci_enabled else {}
+    if aci_state and include_aci:
+        state.update(aci_state)
     is_rank0 = (not dist.is_initialized()) or dist.get_rank() == 0
     if is_rank0:
         output_path.parent.mkdir(parents=True, exist_ok=True)
         tmp_path = output_path.with_suffix(output_path.suffix + ".tmp")
-        meta = {"format": "pt", "schema": "hy41_dfly21_sidecar_v1"}
+        schema_name = (
+            "hy41_dfly21_aci_unified_v2" if (aci_state and include_aci) else "hy41_dfly21_sidecar_v1"
+        )
+        meta = {"format": "pt", "schema": schema_name}
         if metadata:
             meta.update({str(k): str(v) for k, v in metadata.items()})
         save_file(state, str(tmp_path), metadata=meta)
         tmp_path.replace(output_path)
+        if aci_sidecar_out is not None and aci_state:
+            aci_sidecar_out.parent.mkdir(parents=True, exist_ok=True)
+            aci_tmp = aci_sidecar_out.with_suffix(aci_sidecar_out.suffix + ".tmp")
+            aci_meta = {"format": "pt", "schema": "hy41_dfly21_aci_sidecar_v2"}
+            if metadata:
+                aci_meta.update({str(k): str(v) for k, v in metadata.items()})
+            save_file(aci_state, str(aci_tmp), metadata=aci_meta)
+            aci_tmp.replace(aci_sidecar_out)
     if dist.is_initialized():
         dist.barrier()
     return state
@@ -2050,6 +2549,7 @@ def build_anchor_batch_tensors(
     # post-`self.norm` hidden states into `mtp_fusion`, NOT pre-norm.
     prev_target_hidden = target_postnorm[a_t - 1]  # [Nb, H]
     teacher_prev_ids = token_ids[pos_grid]  # [Nb, 7] ([x_a, ..., x_{a+6}])
+    target_token_ids = token_ids[pos_grid + 1]  # [Nb, 7] ([x_{a+1}, ..., x_{a+7}])
     teacher_post_h = target_postnorm[pos_grid]  # [Nb, 7, H]
 
     layer_ctx_kv: list[torch.Tensor] = []
@@ -2069,6 +2569,7 @@ def build_anchor_batch_tensors(
         "anchor_positions": a_t,
         "prev_target_hidden": prev_target_hidden,
         "teacher_prev_ids": teacher_prev_ids,
+        "target_token_ids": target_token_ids,
         "teacher_post_h": teacher_post_h,
         "layer_ctx_kv": layer_ctx_kv,
         "layer_ctx_valid": layer_ctx_valid,
@@ -2501,6 +3002,7 @@ def build_compact_holdout_entry(
         "anchor_positions": a_t.cpu(),
         "prev_target_hidden": t_post[a_t - 1].cpu(),
         "teacher_prev_ids": toks[pos_grid].cpu(),
+        "target_token_ids": toks[pos_grid + 1].cpu(),
         "teacher_post_h": t_post[pos_grid].cpu(),
         "paired_ckv_kpe": [x.cpu() for x in feats["paired_ckv_kpe"]],
         "anchor_topk_idx": [idx_t[a_t - 1].cpu() for idx_t in feats["paired_topk_idx"]],
@@ -2529,6 +3031,11 @@ def materialize_holdout_entry_on_device(
         "anchor_positions": a_t,
         "prev_target_hidden": entry["prev_target_hidden"].to(device, non_blocking=True),
         "teacher_prev_ids": entry["teacher_prev_ids"].to(device, non_blocking=True),
+        "target_token_ids": (
+            entry["target_token_ids"].to(device, non_blocking=True)
+            if "target_token_ids" in entry
+            else None
+        ),
         "teacher_post_h": entry["teacher_post_h"].to(device, non_blocking=True),
         "layer_ctx_kv": layer_ctx_kv,
         "layer_ctx_valid": layer_ctx_valid,
@@ -2679,6 +3186,31 @@ def evaluate_holdout_set(
             model.train()
 
 
+@torch.no_grad()
+def _teacher_global_argmax_ids(
+    teacher_logits_local: torch.Tensor,
+    tp_group: Any,
+    tp_size: int,
+) -> torch.Tensor:
+    if tp_size <= 1:
+        return teacher_logits_local.argmax(dim=-1)
+    v_loc = int(teacher_logits_local.shape[-1])
+    rank = dist.get_rank(tp_group)
+    loc_v, loc_i = teacher_logits_local.float().max(dim=-1, keepdim=True)
+    loc_g = loc_i + rank * v_loc
+    v_parts = [torch.empty_like(loc_v) for _ in range(tp_size)]
+    g_parts = [torch.empty_like(loc_g) for _ in range(tp_size)]
+    dist.all_gather(v_parts, loc_v.contiguous(), group=tp_group)
+    dist.all_gather(g_parts, loc_g.contiguous(), group=tp_group)
+    all_v = torch.cat(v_parts, dim=-1)
+    all_g = torch.cat(g_parts, dim=-1)
+    order = torch.argsort(all_g, dim=-1)
+    s_g = all_g.gather(-1, order)
+    s_v = all_v.gather(-1, order)
+    best_pos = s_v.argmax(dim=-1, keepdim=True)
+    return s_g.gather(-1, best_pos).squeeze(-1)
+
+
 def train_step_on_sequence_features(
     model: TrainableDFly21Model,
     loss_fn: DFly21AcceptanceLoss,
@@ -2687,6 +3219,8 @@ def train_step_on_sequence_features(
     anchor_chunk: int,
     grad_accum_scale: float,
     global_step: int,
+    aci_p_sub: float = 0.0,
+    aci_emb_loss_weight: float = 0.0,
 ) -> dict[str, float]:
     """Chunked forward+backward across `Nb` anchor blocks to bound peak activation memory."""
     assert model.frozen_lm_head_local is not None
@@ -2696,6 +3230,7 @@ def train_step_on_sequence_features(
     weighted_metrics: dict[str, float] = defaultdict(float)
     total_w = 0.0
     last_slot_alphas: list[float] = []
+    raw_target_ids = batch_pack.get("target_token_ids")
 
     for start in range(0, nb, chunk):
         end = min(start + chunk, nb)
@@ -2705,6 +3240,14 @@ def train_step_on_sequence_features(
             teacher_logits_local = F.linear(
                 batch_pack["teacher_post_h"][sl], model.frozen_lm_head_local
             )
+            chunk_target_ids: torch.Tensor | None = None
+            if model.aci_enabled:
+                if isinstance(raw_target_ids, torch.Tensor):
+                    chunk_target_ids = raw_target_ids[sl]
+                else:
+                    chunk_target_ids = _teacher_global_argmax_ids(
+                        teacher_logits_local, model.tp_group, model.tp_size
+                    )
         student_logits_local, conf_logits, _ = model.forward_blocks(
             anchor_tokens=batch_pack["anchor_tokens"][sl],
             anchor_positions=batch_pack["anchor_positions"][sl],
@@ -2712,6 +3255,9 @@ def train_step_on_sequence_features(
             teacher_previous_ids=batch_pack["teacher_prev_ids"][sl],
             layer_ctx_ckv_kpe=[x[sl] for x in batch_pack["layer_ctx_kv"]],
             layer_ctx_valid=[x[sl] for x in batch_pack["layer_ctx_valid"]],
+            target_token_ids=chunk_target_ids,
+            aci_p_sub=aci_p_sub,
+            aci_step_seed=global_step * 97 + start,
         )
         loss, m = loss_fn(
             student_logits_local,
@@ -2719,6 +3265,22 @@ def train_step_on_sequence_features(
             conf_logits=conf_logits,
             step=global_step,
         )
+        if (
+            model.aci_enabled
+            and aci_emb_loss_weight > 0.0
+            and model.aci_c_table is not None
+            and chunk_target_ids is not None
+            and model._trunk_or_aci_requires_grad()
+        ):
+            emb_loss = compute_aci_cosine_emb_loss(
+                model._last_aci_unit_dirs, chunk_target_ids, model.aci_c_table
+            )
+            loss = loss + float(aci_emb_loss_weight) * emb_loss
+            m["aci_emb_loss"] = float(emb_loss.detach().item())
+            m["loss"] = float(loss.detach().item())
+        else:
+            m["aci_emb_loss"] = 0.0
+        m["aci_p_sub"] = float(aci_p_sub)
         (loss * (w * grad_accum_scale)).backward()
         for k, v in m.items():
             if isinstance(v, (int, float)):
@@ -2733,12 +3295,387 @@ def train_step_on_sequence_features(
     return out
 
 
+
+def compute_aci_stage1_p_sub(
+    step_in_stage1: int,
+    total_stage1_steps: int,
+    p_sub_init: float = 0.5,
+) -> float:
+    """Linearly anneal teacher predecessor substitution `p_sub` from `p_sub_init` to `0.0` over Stage 1."""
+    if p_sub_init <= 0.0 or total_stage1_steps <= 1:
+        return 0.0
+    decay_horizon = max(1, (total_stage1_steps + 1) // 2)
+    if step_in_stage1 >= decay_horizon:
+        return 0.0
+    return float(p_sub_init) * (1.0 - float(step_in_stage1) / float(decay_horizon))
+
+
+def subsample_rollouts_by_token_budget(
+    records: list[dict[str, Any]],
+    max_train_tokens: int,
+    seed: int = 42,
+) -> list[dict[str, Any]]:
+    """Stratified round-robin subsample across domains capped at `max_train_tokens` response tokens."""
+    if max_train_tokens <= 0 or not records:
+        return records
+    by_dom: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for rec in records:
+        by_dom[str(rec.get("domain", "general"))].append(rec)
+    rng = random.Random(seed)
+    for dom in sorted(by_dom):
+        rng.shuffle(by_dom[dom])
+    dom_keys = sorted(by_dom)
+    cursors = {d: 0 for d in dom_keys}
+    selected: list[dict[str, Any]] = []
+    acc_tokens = 0
+    while acc_tokens < max_train_tokens:
+        progressed = False
+        for d in dom_keys:
+            c = cursors[d]
+            bucket = by_dom[d]
+            if c >= len(bucket):
+                continue
+            rec = bucket[c]
+            cursors[d] = c + 1
+            progressed = True
+            resp_toks = max(1, len(rec["token_ids"]) - int(rec["prompt_len"]))
+            selected.append(rec)
+            acc_tokens += resp_toks
+            if acc_tokens >= max_train_tokens:
+                break
+        if not progressed:
+            break
+    return selected
+
+
+def build_and_save_aci_pca_safetensors(
+    lm_head_weight: torch.Tensor,
+    output_path: Path,
+    *,
+    r: int = 512,
+) -> dict[str, torch.Tensor]:
+    """Run FP64 centered Gram PCA whitening on `lm_head_weight` and atomically write `.safetensors`."""
+    from safetensors.torch import save_file
+
+    pca = build_aci_whitened_pca_transfer_space(lm_head_weight, r=r)
+    is_rank0 = (not dist.is_initialized()) or dist.get_rank() == 0
+    if is_rank0:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = output_path.with_suffix(output_path.suffix + ".tmp")
+        save_file(
+            pca,
+            str(tmp),
+            metadata={
+                "format": "pt",
+                "schema": "hy41_dfly21_aci_pca_v2",
+                "r": str(r),
+            },
+        )
+        tmp.replace(output_path)
+    if dist.is_initialized():
+        dist.barrier()
+    return pca
+
+
+@torch.no_grad()
+def _gather_full_lm_head_across_tp(
+    local_lm_head: torch.Tensor,
+    tp_group: Any,
+    tp_size: int,
+) -> torch.Tensor:
+    if tp_size <= 1:
+        return local_lm_head.detach().cpu()
+    parts = [torch.empty_like(local_lm_head) for _ in range(tp_size)]
+    dist.all_gather(parts, local_lm_head.contiguous(), group=tp_group)
+    return torch.cat(parts, dim=0).cpu()
+
+
+def run_aci_three_stage_training(
+    *,
+    model: TrainableDFly21Model,
+    base_loss_kwargs: dict[str, Any],
+    pack_supplier: Any,
+    num_items: int,
+    grad_accum: int,
+    anchor_chunk: int,
+    mean_anchor_norm: float,
+    scale_anchors_by_len: bool,
+    stage1_epochs: int,
+    stage2_epochs: int,
+    stage3_epochs: int,
+    stage1_lr: float,
+    stage2_backbone_lr: float,
+    stage2_min_lr: float,
+    stage2_aci_lr: float,
+    stage2_optimizer: str,
+    stage3_lr: float,
+    warmup_ratio: float,
+    max_grad_norm: float,
+    muon_weight_decay: float,
+    adamw_weight_decay: float,
+    gate12_lr_mult: float,
+    norm_1d_lr_mult: float,
+    head_lr_mult: float,
+    aci_emb_loss_weight: float,
+    aci_p_sub_init: float,
+    conf_stage3_loss_weight: float = 1.0,
+    max_steps_per_stage: int = 0,
+    seed: int = 42,
+    rank: int = 0,
+    holdout_entries: list[dict[str, Any]] | None = None,
+    eval_every: int = 0,
+    device: torch.device | None = None,
+) -> dict[str, Any]:
+    """Execute Wave 20 DFly2.1-ACI 3-Stage CPT:
+      - Stage 1: ACI warmup (`p_sub` teacher->student annealing + `L_emb` + `DFly21AcceptanceLoss`).
+      - Stage 2: Joint ACI + DFly2.1 5L trunk + `logit_correction` (`HeadwiseMuonAdamW` + `L_emb`).
+      - Stage 3: Mandatory `DFly21ConfidenceHead` BCE recalibration on frozen post-Stage-2 model.
+    """
+    if stage3_epochs <= 0:
+        raise ValueError(
+            "Wave 20 guardrail violation: Stage 3 confidence_head BCE recalibration is mandatory (--aci-stage3-epochs >= 1)."
+        )
+    dev = device if device is not None else next(model.parameters()).device
+    stage_summaries: dict[str, Any] = {}
+    global_step = 0
+
+    best_trunk_state: dict[str, torch.Tensor] | None = None
+    best_val_tok_step = -1.0
+    eval_loss_fn = DFly21AcceptanceLoss(
+        **{**base_loss_kwargs, "conf_loss_weight": float(conf_stage3_loss_weight)}
+    )
+    if holdout_entries:
+        val_init = evaluate_holdout_set(
+            model, eval_loss_fn, holdout_entries, anchor_chunk=anchor_chunk, device=dev
+        )
+        best_val_tok_step = float(val_init["serve_tok_per_step"])
+        best_trunk_state = {
+            k: v.detach().cpu().clone() for k, v in model.state_dict().items()
+        }
+        stage_summaries["val_step0"] = val_init
+
+    stage_specs = [
+        (1, int(stage1_epochs)),
+        (2, int(stage2_epochs)),
+        (3, int(stage3_epochs)),
+    ]
+
+    for aci_stage, n_epochs in stage_specs:
+        if n_epochs <= 0:
+            continue
+        if aci_stage == 3 and best_trunk_state is not None:
+            model.load_state_dict(
+                {k: v.to(dev) for k, v in best_trunk_state.items()}, strict=True
+            )
+
+        trainable_n, total_n = model.configure_aci_stage(aci_stage)
+        micro_total = max(1, n_epochs * max(1, num_items))
+        est_steps = max(1, (micro_total + grad_accum - 1) // grad_accum)
+        if max_steps_per_stage > 0:
+            est_steps = min(est_steps, int(max_steps_per_stage))
+
+        if aci_stage == 1:
+            opt = HeadwiseMuonAdamW(
+                model,
+                lr=stage1_lr,
+                min_lr=stage1_lr * 0.1,
+                total_steps=est_steps,
+                warmup_ratio=warmup_ratio,
+                optimizer_type="adamw",
+                adamw_weight_decay=0.0,
+                max_grad_norm=max_grad_norm,
+                aci_lr_mult=1.0,
+            )
+            stage_loss_fn = DFly21AcceptanceLoss(
+                **{**base_loss_kwargs, "conf_loss_weight": 0.0}
+            )
+            emb_w = float(aci_emb_loss_weight)
+        elif aci_stage == 2:
+            aci_mult = float(stage2_aci_lr) / max(1e-12, float(stage2_backbone_lr))
+            opt = HeadwiseMuonAdamW(
+                model,
+                lr=stage2_backbone_lr,
+                min_lr=stage2_min_lr,
+                total_steps=est_steps,
+                warmup_ratio=warmup_ratio,
+                optimizer_type=stage2_optimizer,
+                adamw_weight_decay=adamw_weight_decay,
+                muon_weight_decay=muon_weight_decay,
+                max_grad_norm=max_grad_norm,
+                gate12_lr_mult=gate12_lr_mult,
+                norm_1d_lr_mult=norm_1d_lr_mult,
+                head_lr_mult=head_lr_mult,
+                aci_lr_mult=aci_mult,
+            )
+            stage_loss_fn = DFly21AcceptanceLoss(
+                **{**base_loss_kwargs, "conf_loss_weight": 0.0}
+            )
+            emb_w = float(aci_emb_loss_weight)
+        else:
+            opt = HeadwiseMuonAdamW(
+                model,
+                lr=stage3_lr,
+                min_lr=stage3_lr * 0.1,
+                total_steps=est_steps,
+                warmup_ratio=0.0,
+                optimizer_type="adamw",
+                adamw_weight_decay=0.0,
+                max_grad_norm=max_grad_norm,
+                conf_lr_mult=1.0,
+            )
+            stage_loss_fn = DFly21AcceptanceLoss(
+                **{**base_loss_kwargs, "conf_loss_weight": float(conf_stage3_loss_weight)}
+            )
+            emb_w = 0.0
+
+        if rank == 0:
+            print(
+                f"[ACI Stage {aci_stage}/3] epochs={n_epochs} steps={est_steps} "
+                f"trainable={trainable_n:,}/{total_n:,} opt={opt.optimizer_type} lr={opt.base_lr:g}",
+                flush=True,
+            )
+
+        opt.zero_grad()
+        stage_step = 0
+        micro_in_accum = 0
+        accum_w_sum = 0.0
+        accum_log: dict[str, float] = defaultdict(float)
+        first_metric: dict[str, float] | None = None
+        last_metric: dict[str, float] = {}
+        t_st = time.monotonic()
+
+        for ep in range(n_epochs):
+            rng = random.Random(seed + aci_stage * 10007 + ep * 1009)
+            order = list(range(num_items))
+            rng.shuffle(order)
+            for item_idx in order:
+                pack = pack_supplier(item_idx, rng)
+                if pack is None or int(pack["num_blocks"]) <= 0:
+                    continue
+                seq_rel_w = (
+                    (float(pack["num_blocks"]) / max(1.0, mean_anchor_norm))
+                    if scale_anchors_by_len
+                    else 1.0
+                )
+                cur_p_sub = (
+                    compute_aci_stage1_p_sub(stage_step, est_steps, aci_p_sub_init)
+                    if aci_stage == 1
+                    else 0.0
+                )
+                m = train_step_on_sequence_features(
+                    model,
+                    stage_loss_fn,
+                    pack,
+                    anchor_chunk=anchor_chunk,
+                    grad_accum_scale=seq_rel_w / float(grad_accum),
+                    global_step=global_step,
+                    aci_p_sub=cur_p_sub,
+                    aci_emb_loss_weight=emb_w,
+                )
+                for k, v in m.items():
+                    accum_log[k] += v * seq_rel_w
+                accum_w_sum += seq_rel_w
+                micro_in_accum += 1
+
+                if micro_in_accum >= grad_accum:
+                    ost = opt.step()
+                    opt.zero_grad()
+                    stage_step += 1
+                    global_step += 1
+                    denom = max(1e-6, accum_w_sum)
+                    step_rec = {k: v / denom for k, v in accum_log.items()}
+                    step_rec["grad_norm"] = float(ost["grad_norm"])
+                    step_rec["lr"] = float(ost["lr"])
+                    if first_metric is None:
+                        first_metric = dict(step_rec)
+                    last_metric = dict(step_rec)
+                    micro_in_accum = 0
+                    accum_w_sum = 0.0
+                    accum_log.clear()
+
+                    if rank == 0:
+                        print(
+                            f"[ACI S{aci_stage} step {stage_step:04d}/{est_steps:04d}] "
+                            f"loss={step_rec['loss']:.4f} dist={step_rec['distill_loss']:.4f} "
+                            f"emb={step_rec.get('aci_emb_loss', 0.0):.4f} conf={step_rec['conf_bce']:.4f} "
+                            f"psub={step_rec.get('aci_p_sub', 0.0):.2f} "
+                            f"serve_E[tok/step]={step_rec['serve_tok_per_step']:.3f} "
+                            f"gnorm={step_rec['grad_norm']:.3f} ({time.monotonic() - t_st:.1f}s)",
+                            flush=True,
+                        )
+
+                    if (
+                        holdout_entries
+                        and aci_stage in (1, 2)
+                        and eval_every > 0
+                        and stage_step % eval_every == 0
+                    ):
+                        val_m = evaluate_holdout_set(
+                            model,
+                            eval_loss_fn,
+                            holdout_entries,
+                            anchor_chunk=anchor_chunk,
+                            device=dev,
+                        )
+                        if float(val_m["serve_tok_per_step"]) > best_val_tok_step + 1e-6:
+                            best_val_tok_step = float(val_m["serve_tok_per_step"])
+                            best_trunk_state = {
+                                k: v.detach().cpu().clone()
+                                for k, v in model.state_dict().items()
+                            }
+
+                    if 0 < max_steps_per_stage <= stage_step:
+                        break
+            if 0 < max_steps_per_stage <= stage_step:
+                break
+
+        if micro_in_accum > 0 and (max_steps_per_stage <= 0 or stage_step < max_steps_per_stage):
+            ost = opt.step()
+            opt.zero_grad()
+            stage_step += 1
+            global_step += 1
+            denom = max(1e-6, accum_w_sum)
+            step_rec = {k: v / denom for k, v in accum_log.items()}
+            step_rec["grad_norm"] = float(ost["grad_norm"])
+            step_rec["lr"] = float(ost["lr"])
+            if first_metric is None:
+                first_metric = dict(step_rec)
+            last_metric = dict(step_rec)
+
+        if holdout_entries:
+            val_end = evaluate_holdout_set(
+                model, eval_loss_fn, holdout_entries, anchor_chunk=anchor_chunk, device=dev
+            )
+            stage_summaries[f"stage{aci_stage}_val"] = val_end
+            if aci_stage in (1, 2) and float(val_end["serve_tok_per_step"]) > best_val_tok_step + 1e-6:
+                best_val_tok_step = float(val_end["serve_tok_per_step"])
+                best_trunk_state = {
+                    k: v.detach().cpu().clone() for k, v in model.state_dict().items()
+                }
+
+        stage_summaries[f"stage{aci_stage}"] = {
+            "steps": stage_step,
+            "trainable_params": trainable_n,
+            "first": first_metric or {},
+            "last": last_metric,
+        }
+
+    stage_summaries["total_steps"] = global_step
+    stage_summaries["best_val_tok_per_step"] = best_val_tok_step
+    return stage_summaries
+
+
 def run_training_cli(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument(
         "--mode",
-        choices=("online-vllm", "extract-cache", "train-cache", "synthetic-smoke"),
+        choices=("online-vllm", "extract-cache", "train-cache", "synthetic-smoke", "build-aci-pca"),
         default="online-vllm",
+    )
+    ap.add_argument(
+        "--build-aci-pca",
+        action="store_true",
+        help="Build FP64 whitened transfer space (dfly21_transfer_space_r512.safetensors) from target lm_head.weight and exit",
     )
     ap.add_argument("--model", type=Path, default=Path("/models/hy41"))
     ap.add_argument("--rollouts", type=Path, default=None, help="Rollouts JSONL from tools/rollout_dfly21_corpus.py")
@@ -2767,7 +3704,22 @@ def run_training_cli(argv: list[str] | None = None) -> int:
     )
     ap.add_argument("--cache-dir", type=Path, default=None, help="Feature cache directory for extract-cache / train-cache")
     ap.add_argument("--resume-override", type=Path, default=None, help="Optional existing dfly21_override.safetensors to resume from")
-    ap.add_argument("--output", type=Path, required=True, help="Output consolidated BF16 sidecar (.safetensors)")
+    ap.add_argument("--output", type=Path, default=None, help="Output consolidated BF16 sidecar (.safetensors)")
+    ap.add_argument("--enable-aci", action="store_true", help="Enable Wave 20 DFly2.1-ACI v2 3-stage CPT")
+    ap.add_argument("--aci-r", type=int, default=512, help="Whitened transfer subspace rank r (default: 512)")
+    ap.add_argument("--aci-a", type=int, default=256, help="Gated causal message bottleneck rank a (default: 256)")
+    ap.add_argument("--aci-pca-path", type=Path, default=None, help="Path to dfly21_transfer_space_r512.safetensors")
+    ap.add_argument("--aci-sidecar-out", type=Path, default=None, help="Optional standalone 12-key ACI sidecar output (.safetensors)")
+    ap.add_argument("--no-embed-aci-in-override", action="store_true", help="Keep --output strictly 91 keys when --aci-sidecar-out is set")
+    ap.add_argument("--aci-stage1-epochs", type=int, default=2, help="Stage 1 ACI-only warmup epochs (default: 2)")
+    ap.add_argument("--aci-stage2-epochs", type=int, default=1, help="Stage 2 joint DFly+LC+ACI fine-tuning epochs (default: 1)")
+    ap.add_argument("--aci-stage3-epochs", type=int, default=1, help="Stage 3 mandatory confidence_head BCE recalibration epochs (default: 1)")
+    ap.add_argument("--aci-stage1-lr", type=float, default=6.0e-4, help="Stage 1 ACI warmup learning rate")
+    ap.add_argument("--aci-stage2-aci-lr", type=float, default=1.0e-4, help="Stage 2 ACI parameter learning rate")
+    ap.add_argument("--aci-stage3-lr", type=float, default=3.0e-4, help="Stage 3 confidence_head BCE recalibration learning rate")
+    ap.add_argument("--aci-emb-loss-weight", type=float, default=0.25, help="Cosine alignment L_emb weight across l=0..4")
+    ap.add_argument("--aci-p-sub-init", type=float, default=0.50, help="Initial teacher substitution probability p_sub in Stage 1")
+    ap.add_argument("--max-train-tokens", type=int, default=0, help="Optional response token cap for fast-track CPT (e.g. 2000000)")
     ap.add_argument("--stage", type=int, choices=(1, 2), default=2, help="1=heads only (~65M), 2=full 5L+heads (~0.85B)")
     ap.add_argument("--objective", choices=("serving-greedy", "lk-tv"), default="serving-greedy")
     ap.add_argument("--optimizer", choices=("muon", "adamw"), default="adamw")
@@ -2849,6 +3801,20 @@ def run_training_cli(argv: list[str] | None = None) -> int:
     tp_group = dist.group.WORLD if dist.is_initialized() else None
     torch.manual_seed(args.seed)
 
+    if args.build_aci_pca or args.mode == "build-aci-pca":
+        pca_dst = args.aci_pca_path or args.output
+        if pca_dst is None:
+            raise ValueError("Pass --aci-pca-path or --output when running --build-aci-pca")
+        lm_w_cpu = load_target_lm_head_from_checkpoint(args.model)
+        pca_res = build_and_save_aci_pca_safetensors(lm_w_cpu, pca_dst, r=args.aci_r)
+        if rank == 0:
+            evr_sum = float(pca_res["explained_variance_ratio"].sum().item())
+            print(f"[aci-pca ok] Saved C_table={tuple(pca_res['C_table'].shape)} P_r={tuple(pca_res['P_r'].shape)} EVR={evr_sum:.4f} -> {pca_dst}")
+        return 0
+
+    if args.output is None:
+        raise ValueError("--output is required for training / extract-cache / synthetic-smoke")
+
     if args.mode == "synthetic-smoke":
         cfg = DFly21Config(
             vocab_size=1024,
@@ -2876,6 +3842,11 @@ def run_training_cli(argv: list[str] | None = None) -> int:
             embed_weight=emb_w,
             lm_head_local_weight=lm_w[model.vocab_start : model.vocab_end].contiguous(),
         )
+        if args.enable_aci:
+            eff_r = min(args.aci_r, cfg.hidden_size)
+            eff_a = min(args.aci_a, eff_r)
+            pca_smoke = build_aci_whitened_pca_transfer_space(lm_w, r=eff_r)
+            model.enable_aci(r=eff_r, a=eff_a, p_r=pca_smoke["P_r"], c_table=pca_smoke["C_table"], init_seed=args.seed)
         trainable_n, total_n = model.configure_stage(
             args.stage, freeze_confidence_head=args.freeze_confidence_head
         )
@@ -2924,23 +3895,73 @@ def run_training_cli(argv: list[str] | None = None) -> int:
             paired_topk_idx=p_idx,
             num_slots=cfg.logit_correction_num_slots,
         )
-        for st in range(steps):
-            opt.zero_grad()
-            m = train_step_on_sequence_features(
-                model, loss_fn, pack, anchor_chunk=4, grad_accum_scale=1.0, global_step=st
+        if args.enable_aci:
+            base_lkw = {
+                "objective": args.objective,
+                "temperature": args.temperature,
+                "kl_temperature": args.kl_temperature,
+                "reverse_kl_weight": args.reverse_kl_weight,
+                "topk": min(args.topk, 256),
+                "topk_tail_bucket": not args.no_topk_tail_bucket,
+                "lk_eta": args.lk_eta,
+                "dpace_alpha": args.dpace_alpha,
+                "e2e_tv_weight": args.e2e_tv_weight,
+                "loss_blend": args.loss_blend,
+                "tp_size": world_size,
+                "tp_group": tp_group,
+            }
+            run_aci_three_stage_training(
+                model=model,
+                base_loss_kwargs=base_lkw,
+                pack_supplier=lambda _idx, _rng: pack,
+                num_items=max(2, steps),
+                grad_accum=1,
+                anchor_chunk=4,
+                mean_anchor_norm=4.0,
+                scale_anchors_by_len=False,
+                stage1_epochs=args.aci_stage1_epochs,
+                stage2_epochs=args.aci_stage2_epochs,
+                stage3_epochs=args.aci_stage3_epochs,
+                stage1_lr=args.aci_stage1_lr,
+                stage2_backbone_lr=1e-3,
+                stage2_min_lr=1e-4,
+                stage2_aci_lr=args.aci_stage2_aci_lr,
+                stage2_optimizer=args.optimizer,
+                stage3_lr=args.aci_stage3_lr,
+                warmup_ratio=0.0,
+                max_grad_norm=args.max_grad_norm,
+                muon_weight_decay=args.muon_weight_decay,
+                adamw_weight_decay=args.adamw_weight_decay,
+                gate12_lr_mult=args.gate12_lr_mult,
+                norm_1d_lr_mult=args.norm_1d_lr_mult,
+                head_lr_mult=args.head_lr_mult,
+                aci_emb_loss_weight=args.aci_emb_loss_weight,
+                aci_p_sub_init=args.aci_p_sub_init,
+                max_steps_per_stage=args.max_steps,
+                seed=args.seed,
+                rank=rank,
+                device=device,
             )
-            ost = opt.step()
-            if rank == 0:
-                print(
-                    f"[smoke step {st+1}/{steps}] loss={m['loss']:.4f} "
-                    f"E[tok/step]={m['expected_tok_per_step']:.3f} slot0_a={m['slot0_alpha']:.3f} "
-                    f"gnorm={ost['grad_norm']:.3f}"
+        else:
+            for st in range(steps):
+                opt.zero_grad()
+                m = train_step_on_sequence_features(
+                    model, loss_fn, pack, anchor_chunk=4, grad_accum_scale=1.0, global_step=st
                 )
+                ost = opt.step()
+                if rank == 0:
+                    print(
+                        f"[smoke step {st+1}/{steps}] loss={m['loss']:.4f} "
+                        f"E[tok/step]={m['expected_tok_per_step']:.3f} slot0_a={m['slot0_alpha']:.3f} "
+                        f"gnorm={ost['grad_norm']:.3f}"
+                    )
         export_dfly21_sidecar_safetensors(
             model,
             args.output,
             only_trainable=args.export_only_trainable,
-            metadata={"stage": str(args.stage), "trainable_params": str(trainable_n), "total_params": str(total_n)},
+            include_aci=not (args.no_embed_aci_in_override and args.aci_sidecar_out is not None),
+            aci_sidecar_out=args.aci_sidecar_out,
+            metadata={"stage": str(args.stage), "trainable_params": str(trainable_n), "total_params": str(total_n), "aci_enabled": str(args.enable_aci)},
         )
         if rank == 0:
             print(f"[smoke ok] Exported sidecar -> {args.output}")
@@ -3041,6 +4062,32 @@ def run_training_cli(argv: list[str] | None = None) -> int:
             model, args.model, load_frozen_heads=True, resume_override=args.resume_override
         )
 
+    if args.enable_aci:
+        from safetensors.torch import load_file as _st_load_file
+
+        if args.aci_pca_path is not None and args.aci_pca_path.is_file():
+            pca_dict = _st_load_file(str(args.aci_pca_path))
+        else:
+            assert model.frozen_lm_head_local is not None
+            full_lm_w = _gather_full_lm_head_across_tp(
+                model.frozen_lm_head_local, tp_group, world_size
+            )
+            if args.aci_pca_path is not None:
+                pca_dict = build_and_save_aci_pca_safetensors(
+                    full_lm_w, args.aci_pca_path, r=args.aci_r
+                )
+            else:
+                pca_dict = build_aci_whitened_pca_transfer_space(full_lm_w, r=args.aci_r)
+        model.enable_aci(
+            r=args.aci_r,
+            a=args.aci_a,
+            p_r=pca_dict["P_r"],
+            c_table=pca_dict["C_table"],
+            init_seed=args.seed,
+        )
+        if args.resume_override is not None and args.resume_override.is_file():
+            apply_consolidated_dict_to_trainable_dfly(model, _st_load_file(str(args.resume_override)))
+
     trainable_n, total_n = model.configure_stage(
         args.stage, freeze_confidence_head=args.freeze_confidence_head
     )
@@ -3053,6 +4100,10 @@ def run_training_cli(argv: list[str] | None = None) -> int:
     else:
         assert args.rollouts is not None
         dataset_items = load_rollouts_jsonl(args.rollouts, args.max_seq_len, tokenizer_dir=args.model)
+        if args.max_train_tokens > 0:
+            dataset_items = subsample_rollouts_by_token_budget(
+                dataset_items, args.max_train_tokens, seed=args.seed
+            )
 
     if not dataset_items:
         raise RuntimeError("0 valid training trajectories found")
@@ -3271,6 +4322,116 @@ def run_training_cli(argv: list[str] | None = None) -> int:
                 only_trainable=args.export_only_trainable,
                 metadata=_build_meta(step_num, val_m),
             )
+
+    if args.enable_aci:
+        def _real_pack_supplier(idx_item: int, rng_ep: random.Random) -> dict[str, Any] | None:
+            item_cur = dataset_items[idx_item]
+            if args.mode == "train-cache":
+                raw_p = torch.load(item_cur, map_location=device, weights_only=True)
+                return {
+                    k: ([t.to(device) for t in v] if isinstance(v, list) else (v.to(device) if isinstance(v, torch.Tensor) else v))
+                    for k, v in raw_p.items()
+                }
+            assert extractor is not None
+            eff_na_cur = compute_effective_num_anchors(
+                item_cur["prompt_len"],
+                len(item_cur["token_ids"]),
+                dfly_cfg.block_size,
+                args.num_anchors,
+                scale_by_len=args.scale_anchors_by_len,
+                min_anchors=args.min_anchors,
+                ref_response_tokens=args.anchor_ref_tokens,
+            )
+            anchors_cur = sample_response_anchors(
+                item_cur["prompt_len"],
+                len(item_cur["token_ids"]),
+                dfly_cfg.block_size,
+                eff_na_cur,
+                rng_ep,
+                think_end_pos=int(item_cur.get("think_end_pos", -1)),
+                stratify_think_answer=not args.no_stratify_think_answer,
+            )
+            if not anchors_cur:
+                return None
+            toks_cur = torch.tensor(item_cur["token_ids"], dtype=torch.long, device=device)
+            feats_cur = extractor.extract_sequence_features(toks_cur)
+            return build_anchor_batch_tensors(
+                token_ids=toks_cur,
+                anchors=anchors_cur,
+                target_prenorm=feats_cur["target_prenorm"],
+                target_postnorm=feats_cur["target_postnorm"],
+                paired_ckv_kpe=feats_cur["paired_ckv_kpe"],
+                paired_topk_idx=feats_cur["paired_topk_idx"],
+                num_slots=dfly_cfg.logit_correction_num_slots,
+            )
+
+        base_loss_kw = {
+            "objective": args.objective,
+            "temperature": args.temperature,
+            "kl_temperature": args.kl_temperature,
+            "reverse_kl_weight": args.reverse_kl_weight,
+            "topk": args.topk,
+            "topk_tail_bucket": not args.no_topk_tail_bucket,
+            "lk_eta": args.lk_eta,
+            "dpace_alpha": args.dpace_alpha,
+            "e2e_tv_weight": args.e2e_tv_weight,
+            "loss_blend": args.loss_blend,
+            "e2e_warmup_steps": args.e2e_warmup_steps,
+            "vocab_chunk": args.vocab_chunk,
+            "tp_size": world_size,
+            "tp_group": tp_group,
+        }
+        aci_sum = run_aci_three_stage_training(
+            model=model,
+            base_loss_kwargs=base_loss_kw,
+            pack_supplier=_real_pack_supplier,
+            num_items=len(dataset_items),
+            grad_accum=args.grad_accum,
+            anchor_chunk=args.anchor_chunk,
+            mean_anchor_norm=mean_anchor_norm,
+            scale_anchors_by_len=args.scale_anchors_by_len,
+            stage1_epochs=args.aci_stage1_epochs,
+            stage2_epochs=args.aci_stage2_epochs,
+            stage3_epochs=args.aci_stage3_epochs,
+            stage1_lr=args.aci_stage1_lr,
+            stage2_backbone_lr=args.lr,
+            stage2_min_lr=args.min_lr,
+            stage2_aci_lr=args.aci_stage2_aci_lr,
+            stage2_optimizer=args.optimizer,
+            stage3_lr=args.aci_stage3_lr,
+            warmup_ratio=args.warmup_ratio,
+            max_grad_norm=args.max_grad_norm,
+            muon_weight_decay=args.muon_weight_decay,
+            adamw_weight_decay=args.adamw_weight_decay,
+            gate12_lr_mult=args.gate12_lr_mult,
+            norm_1d_lr_mult=args.norm_1d_lr_mult,
+            head_lr_mult=args.head_lr_mult,
+            aci_emb_loss_weight=args.aci_emb_loss_weight,
+            aci_p_sub_init=args.aci_p_sub_init,
+            conf_stage3_loss_weight=max(0.15, args.conf_loss_weight),
+            max_steps_per_stage=args.max_steps,
+            seed=args.seed,
+            rank=rank,
+            holdout_entries=holdout_entries,
+            eval_every=args.eval_every,
+            device=device,
+        )
+        final_val = aci_sum.get("stage3_val") or aci_sum.get("stage2_val")
+        aci_meta = _build_meta(int(aci_sum["total_steps"]), final_val)
+        aci_meta["aci_enabled"] = "True"
+        aci_meta["aci_r"] = str(args.aci_r)
+        aci_meta["aci_a"] = str(args.aci_a)
+        export_dfly21_sidecar_safetensors(
+            model,
+            args.output,
+            only_trainable=False,
+            include_aci=not (args.no_embed_aci_in_override and args.aci_sidecar_out is not None),
+            aci_sidecar_out=args.aci_sidecar_out,
+            metadata=aci_meta,
+        )
+        if rank == 0:
+            print(f"[done] Wave 20 DFly2.1-ACI 3-stage CPT complete ({aci_sum['total_steps']} steps) -> {args.output}", flush=True)
+        return 0
 
     optimizer.zero_grad()
     micro_in_accum = 0

@@ -411,6 +411,8 @@ _AV_KEY_ENV_VARS: tuple[str, ...] = (
     "SPARK_HY41_COPY_INITIAL_DRAFTS",
     "SPARK_HY41_DFLY_WEIGHTS_OVERRIDE",
     "SPARK_HY41_DFLY_OVERRIDE_STRICT",
+    "SPARK_HY41_DFLY_ACI",
+    "SPARK_HY41_DFLY_ACI_SIDECAR",
     "WEIGHTLESS_STEER_PATH",
     "WEIGHTLESS_STEER_MODEL",
     "WEIGHTLESS_STEER_ALPHA",
@@ -574,6 +576,12 @@ def _dfly_override_digest() -> str:
     )
 
 
+def _dfly_aci_sidecar_digest() -> str:
+    return _file_edge_digest(
+        os.environ.get("SPARK_HY41_DFLY_ACI_SIDECAR", ""), empty_tag="none"
+    )
+
+
 def _glp_steer_digest() -> str:
     return _file_edge_digest(
         os.environ.get("WEIGHTLESS_STEER_PATH", ""), empty_tag="none"
@@ -616,6 +624,7 @@ def _compute_av_cache_file(
         "sm_count": sm_count,
         "native_ops_sha256": _native_ops_digest(),
         "dfly_override_sha256": _dfly_override_digest(),
+        "dfly_aci_sidecar_sha256": _dfly_aci_sidecar_digest(),
         "glp_steer_sha256": _glp_steer_digest(),
         "env": {k: os.environ.get(k, "") for k in _AV_KEY_ENV_VARS},
     }

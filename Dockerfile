@@ -423,6 +423,7 @@ import vllm.models.hy_v4_flash.nvidia.ytree_hy41 as hy_ytree
 import vllm.models.hy_v4_flash.nvidia.copy_hy41 as hy_copy
 import vllm.models.hy_v4_flash.nvidia.sparse_prob_draft as hy_sp_draft
 import vllm.models.hy_v4_flash.nvidia.startup_accel as hy_startup
+import vllm.models.hy_v4_flash.nvidia.dfly_aci as hy_dfly_aci
 from vllm.models.deepseek_v41.nvidia.model_state import DeepseekV41ModelState
 from vllm.models.hy_v4_flash.nvidia.model_state import HYV4FlashModelState
 assert issubclass(HYV4FlashModelState, DeepseekV41ModelState)

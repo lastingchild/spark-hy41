@@ -72,6 +72,20 @@ HIGH_THINK_RATIO="${DFLY21_HIGH_THINK_RATIO:-0.61}"
 USE_HF_PROMPTS="${DFLY21_USE_HF_PROMPTS:-1}"
 ROLLOUT_CONCURRENCY="${DFLY21_ROLLOUT_CONCURRENCY:-8}"
 TRAIN_KV_BYTES="${DFLY21_TRAIN_KV_BYTES:-4294967296}" # 4 GiB/rank frozen-target prefill KV pool -> ~40 GiB/rank free UMA for autograd
+ENABLE_ACI="${DFLY21_ENABLE_ACI:-0}"
+ACI_PCA_PATH="${DFLY21_ACI_PCA_PATH:-$RUN_DIR/dfly21_transfer_space_r512.safetensors}"
+ACI_SIDECAR_OUT="${DFLY21_ACI_SIDECAR_OUT:-}"
+ACI_R="${DFLY21_ACI_R:-512}"
+ACI_A="${DFLY21_ACI_A:-256}"
+ACI_STAGE1_EPOCHS="${DFLY21_ACI_STAGE1_EPOCHS:-2}"
+ACI_STAGE2_EPOCHS="${DFLY21_ACI_STAGE2_EPOCHS:-1}"
+ACI_STAGE3_EPOCHS="${DFLY21_ACI_STAGE3_EPOCHS:-1}"
+ACI_STAGE1_LR="${DFLY21_ACI_STAGE1_LR:-6.0e-4}"
+ACI_STAGE2_ACI_LR="${DFLY21_ACI_STAGE2_ACI_LR:-1.0e-4}"
+ACI_STAGE3_LR="${DFLY21_ACI_STAGE3_LR:-3.0e-4}"
+ACI_EMB_WEIGHT="${DFLY21_ACI_EMB_WEIGHT:-0.25}"
+ACI_PSUB_INIT="${DFLY21_ACI_PSUB_INIT:-0.50}"
+MAX_TRAIN_TOKENS="${DFLY21_MAX_TRAIN_TOKENS:-0}"
 
 sync_file_to_nodes() {
   local src="$1" dst="$2"
@@ -96,6 +110,17 @@ cmd="${1:-help}"
 shift || true
 
 case "$cmd" in
+  pca)
+    mkdir -p "$RUN_DIR"
+    python3 "$ROOT/tools/train_dfly21_cpt.py" \
+      --build-aci-pca \
+      --model "$MODEL" \
+      --aci-r "$ACI_R" \
+      --aci-pca-path "$ACI_PCA_PATH" \
+      "$@"
+    sync_file_to_nodes "$ACI_PCA_PATH" "$ACI_PCA_PATH"
+    ;;
+
   prompts)
     mkdir -p "$RUN_DIR"
     python3 "$ROOT/tools/build_dfly21_prompts_8k.py" \
@@ -183,6 +208,32 @@ case "$cmd" in
       sync_file_to_nodes "$RESUME_OVERRIDE" "$_resume_dst"
       _resume_args=(--resume-override "/workspace/dfly21/$(basename "$RESUME_OVERRIDE")")
     fi
+    _aci_args=()
+    if [ "$ENABLE_ACI" = "1" ]; then
+      if [ -s "$ACI_PCA_PATH" ]; then
+        sync_file_to_nodes "$ACI_PCA_PATH" "$ACI_PCA_PATH"
+      fi
+      _aci_args+=(
+        --enable-aci
+        --aci-r "$ACI_R"
+        --aci-a "$ACI_A"
+        --aci-pca-path "/workspace/dfly21/$(basename "$ACI_PCA_PATH")"
+        --aci-stage1-epochs "$ACI_STAGE1_EPOCHS"
+        --aci-stage2-epochs "$ACI_STAGE2_EPOCHS"
+        --aci-stage3-epochs "$ACI_STAGE3_EPOCHS"
+        --aci-stage1-lr "$ACI_STAGE1_LR"
+        --aci-stage2-aci-lr "$ACI_STAGE2_ACI_LR"
+        --aci-stage3-lr "$ACI_STAGE3_LR"
+        --aci-emb-loss-weight "$ACI_EMB_WEIGHT"
+        --aci-p-sub-init "$ACI_PSUB_INIT"
+      )
+      if [ -n "$ACI_SIDECAR_OUT" ]; then
+        _aci_args+=(--aci-sidecar-out "/workspace/dfly21/$(basename "$ACI_SIDECAR_OUT")")
+      fi
+    fi
+    if [ "$MAX_TRAIN_TOKENS" -gt 0 ] 2>/dev/null; then
+      _aci_args+=(--max-train-tokens "$MAX_TRAIN_TOKENS")
+    fi
     for node in "$HEAD" "$WORKER"; do
       ssh "$node" "mkdir -p $(printf '%q' "$RUN_DIR/work")"
       rsync -az --checksum "$ROOT/tools/train_dfly21_cpt.py" "${node}:${RUN_DIR}/work/train_dfly21_cpt.py"
@@ -265,6 +316,7 @@ case "$cmd" in
       "${_resume_args[@]}"
       "${_conf_args[@]}"
       "${_anchor_args[@]}"
+      "${_aci_args[@]}"
       --output "/workspace/dfly21/$(basename "$SIDECAR_OUT")"
       --stage "$STAGE"
       --objective "$OBJECTIVE"
@@ -324,6 +376,13 @@ case "$cmd" in
     mkdir -p "$(dirname "$SIDECAR_OUT")"
     rsync -az --checksum "${HEAD}:${SIDECAR_OUT}" "$SIDECAR_OUT"
     rsync -az --checksum "$SIDECAR_OUT" "${WORKER}:${SIDECAR_OUT}"
+    if [ -n "$ACI_SIDECAR_OUT" ]; then
+      _aci_remote="$RUN_DIR/$(basename "$ACI_SIDECAR_OUT")"
+      ssh "$HEAD" "sudo -n chown \$(id -u):\$(id -g) $(printf '%q' "$_aci_remote") && chmod 644 $(printf '%q' "$_aci_remote")" || true
+      mkdir -p "$(dirname "$ACI_SIDECAR_OUT")"
+      rsync -az --checksum "${HEAD}:${_aci_remote}" "$ACI_SIDECAR_OUT"
+      rsync -az --checksum "$ACI_SIDECAR_OUT" "${WORKER}:${ACI_SIDECAR_OUT}"
+    fi
     echo "[ok] Fine-tuned DFly2.1 sidecar ready on both nodes: $SIDECAR_OUT"
     echo "     Serve with: DFLY_OVERRIDE_PATH=$SIDECAR_OUT ./scripts/tp2.sh up $IMAGE"
     ;;
@@ -347,14 +406,20 @@ case "$cmd" in
         exit 1
       fi
     fi
-    DFLY_OVERRIDE_PATH="$SIDECAR_OUT" "$ROOT/scripts/tp2.sh" up "${1:-$IMAGE}"
+    if [ -n "$ACI_SIDECAR_OUT" ]; then
+      if [ -f "$ACI_SIDECAR_OUT" ]; then
+        sync_file_to_nodes "$ACI_SIDECAR_OUT" "$ACI_SIDECAR_OUT"
+      fi
+    fi
+    DFLY_OVERRIDE_PATH="$SIDECAR_OUT" DFLY_ACI_SIDECAR_PATH="${ACI_SIDECAR_OUT}" SPARK_HY41_DFLY_ACI="${SPARK_HY41_DFLY_ACI:-auto}" "$ROOT/scripts/tp2.sh" up "${1:-$IMAGE}"
     ;;
 
   *)
     cat <<USAGE
-Usage: $0 <prompts|rollout|train|sync|serve> [extra args...]
+Usage: $0 <pca|prompts|rollout|train|sync|serve> [extra args...]
 
 Commands:
+  pca       Build FP64 whitened transfer space (dfly21_transfer_space_r512.safetensors) from target lm_head
   prompts   Build deduplicated 8,000-prompt 35:25:20:20 JSONL from public HuggingFace datasets
   rollout   Collect T=0.9, top_p=1.0 High-think + ko/en prose + code rollouts from live tp2.sh
   train     Run 2x DGX Spark TP=2 DFly2.1 CPT (HeadwiseMuonAdamW + lk_hybrid + reach_worth + e2e_tv=0.5)

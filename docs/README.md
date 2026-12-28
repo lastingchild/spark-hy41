@@ -16,6 +16,7 @@ Architecture references, roofline models, kernel maps, quality standards, and wa
 
 | Wave | Session Log | Summary |
 | :--- | :--- | :--- |
+| **Wave 20** | [2026-12-28-wave20-dfly21-aci.md](sessions/2026-12-28-wave20-dfly21-aci.md) | Zero-init `DFly2.1-ACI` (`r=512, a=256`, `9.83 MB` replicated PTPC FP8 across `l=0..3` via `try_linear_w8a16_ptpc_bf16`, zero-clone in-place `HYV4DFlyModel.forward`, `STRICT=1` 103-key/12-key loader, and 3-stage `HeadwiseMuonAdamW` CPT + Stage 3 BCE recalibration) |
 | **Wave 19** | [2026-12-28-wave19-integration-and-benchmarks.md](sessions/2026-12-28-wave19-integration-and-benchmarks.md) | Full `wave17.3` + `wave18.4` integration, 4-way pre-silicon audit fixes, `212/212` zero-spill & `34/34` GPU parity, locked-clock `PROFILE=fast`/`reference` prefill + KLD & Official 12-Cell `T=0.9` DecodeBench (`6/12` all-time records) |
 | **Wave 18.4** | [2026-12-27-wave18-phase4-zero-quant-sm121.md](sessions/2026-12-27-wave18-phase4-zero-quant-sm121.md) | Zero-quant-launch SM121 prefill rearchitecture (`MROPE_NORM_PTPC_FP8`, opt-in SMEM W8A8 Sparse MLA, slab-merged Indexer, fused RS+FP8 LatentUp) |
 | **Wave 18.3** | [2026-12-27-wave18-phase3-fp8-alignment.md](sessions/2026-12-27-wave18-phase3-fp8-alignment.md) | `PROFILE=reference` (`INT4 + fp8 option ON`) precision alignment, fused `beta=1` residual `linear_w8a8_ptpc_res_bf16_hy41`, isolated GB10 microbenchmarks |
