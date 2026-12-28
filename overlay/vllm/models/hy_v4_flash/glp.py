@@ -1189,17 +1189,53 @@ class GLPActivationCapture:
         self._vecs = vecs
         return True
 
+    def resolve_capture_row(self, num_in_tokens: int) -> int:
+        actual = int(num_in_tokens)
+        try:
+            from vllm.forward_context import (
+                get_forward_context,
+                is_forward_context_available,
+            )
+
+            if is_forward_context_available():
+                am = get_forward_context().attn_metadata
+                if isinstance(am, dict):
+                    for meta in am.values():
+                        na = getattr(meta, "num_actual_tokens", None)
+                        if na is not None and 0 < int(na) <= actual:
+                            actual = int(na)
+                            break
+                elif am is not None:
+                    na = getattr(am, "num_actual_tokens", None)
+                    if na is not None and 0 < int(na) <= actual:
+                        actual = int(na)
+        except Exception:
+            pass
+        return max(0, actual - 1)
+
     def check_armed_slot(self, num_in_tokens: int) -> int:
         if num_in_tokens < 2 or (
             torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
         ):
             return -1
-        if not self._open_if_ready():
-            return -1
-        assert self._ctrl is not None
-        slot = int(self._ctrl[0])
-        if slot < 0 or slot >= int(self._ctrl[2]):
-            return -1
+        slot = -1
+        if self.is_rank0:
+            try:
+                if self._open_if_ready():
+                    assert self._ctrl is not None
+                    raw_slot = int(self._ctrl[0])
+                    if 0 <= raw_slot < int(self._ctrl[2]):
+                        slot = raw_slot
+            except Exception:
+                slot = -1
+        try:
+            from vllm.distributed.parallel_state import get_tp_group
+
+            tp_grp = get_tp_group()
+            if tp_grp.world_size > 1:
+                slot = int(tp_grp.broadcast_object(slot, src=0))
+        except Exception:
+            pass
         return slot
 
     def commit_slot(

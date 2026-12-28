@@ -301,12 +301,16 @@ def _exact_bf16_layer_forward(
     else:
         layer_rope = rope_params
 
-    num_heads = int(text_cfg["num_attention_heads"])
+    num_heads = (
+        int(text_cfg.get("swa_num_attention_heads", text_cfg["num_attention_heads"]))
+        if is_window
+        else int(text_cfg["num_attention_heads"])
+    )
     qk_nope = int(text_cfg["qk_nope_head_dim"])
     qk_rope = int(text_cfg["qk_rope_head_dim"])
     v_dim = int(text_cfg["v_head_dim"])
     kv_rank = int(text_cfg["kv_lora_rank"])
-    sm_scale = float(text_cfg.get(" attention_scale", (qk_nope + qk_rope) ** -0.5))
+    sm_scale = float(text_cfg.get("attention_scale", (qk_nope + qk_rope) ** -0.5))
     if "mscale" in layer_rope and "mscale_all_dim" in layer_rope:
         ms = float(layer_rope["mscale"]) / max(float(layer_rope["mscale_all_dim"]), 1e-6)
         if ms != 1.0:
@@ -382,9 +386,12 @@ def _exact_bf16_layer_forward(
             attn_out[qs:qe] = out_chunk.transpose(0, 1).to(torch.bfloat16)
 
         attn_flat = attn_out.reshape(T, num_heads * v_dim)
-        if (ap + "post_proj_norm.weight") in tensors:
-            attn_flat = rms_norm(attn_flat, tensors[ap + "post_proj_norm.weight"])
+        if (ap + "o_gate_proj.weight") in tensors:
+            o_gate = torch.sigmoid(F.linear(x_norm, tensors[ap + "o_gate_proj.weight"]).float())
+            attn_flat = (attn_flat.float() * o_gate).to(attn_flat.dtype)
         attn_proj = F.linear(attn_flat, tensors[ap + "o_proj.weight"])
+        if (ap + "post_proj_norm.weight") in tensors:
+            attn_proj = rms_norm(attn_proj, tensors[ap + "post_proj_norm.weight"])
         h4 = ihc_post(attn_proj, res_attn, post_attn)
 
         # 3. MLP iHC pre + post_attention_layernorm

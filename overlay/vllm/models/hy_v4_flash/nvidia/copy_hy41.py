@@ -127,8 +127,9 @@ class Hy41CopyDrafter:
             for _ in range(self._ring_size)
         ]
         self._ring_events = [
-            torch.cuda.Event(blocking=True) for _ in range(self._ring_size)
+            torch.cuda.Event(blocking=False) for _ in range(self._ring_size)
         ]
+        self._ring_event_armed = [False] * self._ring_size
         self.alloc = self._alloc_buffers[0].gpu
 
         self.chosen = torch.zeros(
@@ -166,6 +167,11 @@ class Hy41CopyDrafter:
         allow_skip_dfly: bool = True,
     ) -> None:
         self._ring_idx = (self._ring_idx + 1) % self._ring_size
+        if self._ring_event_armed[self._ring_idx]:
+            torch.cuda.current_stream(self.device).wait_event(
+                self._ring_events[self._ring_idx]
+            )
+            self._ring_event_armed[self._ring_idx] = False
         self.alloc = self._alloc_buffers[self._ring_idx].gpu
         num_reqs = int(idx_mapping.shape[0])
         if num_reqs <= 0:
@@ -255,6 +261,7 @@ class Hy41CopyDrafter:
                 num_reqs=num_reqs,
                 alloc_event=self._ring_events[idx],
             )
+            self._ring_event_armed[idx] = True
 
     def propose(
         self,
@@ -297,4 +304,13 @@ class Hy41CopyDrafter:
             planned,
             bool(force_copy),
         )
+        from vllm.models.hy_v4_flash.nvidia.sparse_prob_draft import (
+            get_active_sparse_prob_draft_state,
+        )
+        _sp_state = get_active_sparse_prob_draft_state()
+        if _sp_state is not None and _sp_state.enabled:
+            if force_copy or dfly_drafts is None:
+                _sp_state.clear_batch_slots(idx_mapping)
+            else:
+                _sp_state.mask_copy_overrides(idx_mapping, self.int_state)
         return drafts, confidences, planned

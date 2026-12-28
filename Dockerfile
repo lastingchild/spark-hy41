@@ -336,12 +336,19 @@ for op_name in (
     "fused_sigmoid_gate_mul_bf16",
     "engram_lookup_norm_bf16",
     "engram_gated_update_bf16",
+    "engram_gated_update_carry_bf16",
     "ihc_boundary_h3072_hc4_bf16",
     "dfly_local_add_top2_bf16",
     "dfly_combine_top2_pack",
+    "dfly_local_add_top8_bf16",
+    "dfly_combine_top8_sample_pack",
     "mla_uk_cat_w8a16_bf16",
     "mla_uv_w8a16_bf16",
     "linear_w8a16_ue8m0_bf16",
+    "linear_w8a16_ptpc_bf16",
+    "linear_w8a16_ptpc_f32",
+    "linear_w8a16_ptpc_gated_bf16",
+    "linear_w8a16_ptpc_pair_bf16",
     "dequant_fp8_rowscale_bf16",
     "local_argmax_bf16",
     "copy_match_hy41",
@@ -354,8 +361,53 @@ for op_name in (
     "fused_sigmoid_gate_mul_fp8_quant_bf16",
     "unpack_swa_prefix_fp8_ds_mla_bf16",
     "swa_sink_mha_prefill_bf16",
+    "swa_sink_mha_prefill_bf16_offset",
+    "pack_moe_sp_latent_route_hy41",
+    "unpack_moe_sp_latent_route_hy41",
     "roce_split_allgather_bf16",
+    "roce_split_ag_begin_bf16",
+    "roce_split_ag_finish_bf16",
     "roce_split_reducescatter_rmsnorm_bf16",
+    "roce_split_rs_begin_bf16",
+    "roce_split_rs_finish_plain_bf16",
+    "build_moe_window_tiles_hy41",
+    "nvfp4_quant_bf16_hy41",
+    "clamped_swiglu_nvfp4_quant_bf16_hy41",
+    "unswizzle_humming_active_experts_fp4_hy41",
+    "moe_l2_combine_cast_zero_f32_bf16_hy41",
+    "moe_prefill_w4a4_hy41",
+    "moe_prefill_w4a8_hy41",
+    "sink_mla_extend_logical_bf16",
+    "ihc_boundary_h3072_hc4_fp8_bf16",
+    "clamped_swiglu_fp8_quant_bf16",
+    "add_rmsnorm_h3072_bf16",
+    "unpack_quant_swa_prefix_fp8_ds_mla_hy41",
+    "unpack_moe_sp_route_hy41",
+    "fused_mrope_norm_kv_fp8_ds_mla_hy41",
+    "scatter_fp8_ds_mla_2half_slots_hy41",
+    "per_token_fp8_quant_cat2_bf16_hy41",
+    "linear_w8a16_bf16round_res_hy41",
+    "moe_prefill_w4a4_fp8buf_hy41",
+    "moe_prefill_w4a8_fp8buf_hy41",
+    "linear_w8a8_ptpc_res_bf16_hy41",
+    "mla_uk_cat_w8a8_bf16_hy41",
+    "mla_uv_w8a8_bf16_hy41",
+    "mla_uv_w8a8_smem_bm32_bn256_hy41",
+    "mla_uk_w8a8_smem_bm32_bn256_hy41",
+    "fused_mrope_norm_kv_fp8_ds_mla_ptpc_hy41",
+    "roce_add_sys_fp8_quant_bf16_hy41",
+    "roce_split_rs_finish_fp8_quant_hy41",
+    "roce_oneshot_allreduce_rmsnorm_ihc_boundary_h3072_hc4_bf16",
+    "router_gemm_topk16_512_bf16",
+    "dfly_lc_dual_rmsnorm_cat_bf16",
+    "dfly_conf_survival_gate_f32",
+    "dfly_out_proj_add_top2_ptpc_bf16",
+    "dfly_out_proj_add_top8_ptpc_bf16",
+    "dfly_combine_top8_bush_step0_pack",
+    "dfly_extract_alt1_top2_pack",
+    "dfly_update_step1_phase_gate",
+    "dfly_combine_top8_prob_bush_pack",
+    "set_stream_l2_persisting_hy41",
 ):
     assert hasattr(torch.ops.hy41_sm121, op_name), f"missing op {op_name}"
 
@@ -365,8 +417,12 @@ import vllm.models.hy_v4_flash.glp as hy_glp
 import vllm.models.hy_v4_flash.tilelang_glp as hy_tl_glp
 import vllm.models.hy_v4_flash.nvidia.l2_discard as hy_l2
 import vllm.models.hy_v4_flash.nvidia.sm121_ops as hy_sm121
+import vllm.models.hy_v4_flash.nvidia.prefill_moe_fp4 as hy_pf_moe
+import vllm.models.hy_v4_flash.nvidia.sparkspec_core as hy_sparkspec
 import vllm.models.hy_v4_flash.nvidia.ytree_hy41 as hy_ytree
 import vllm.models.hy_v4_flash.nvidia.copy_hy41 as hy_copy
+import vllm.models.hy_v4_flash.nvidia.sparse_prob_draft as hy_sp_draft
+import vllm.models.hy_v4_flash.nvidia.startup_accel as hy_startup
 from vllm.models.deepseek_v41.nvidia.model_state import DeepseekV41ModelState
 from vllm.models.hy_v4_flash.nvidia.model_state import HYV4FlashModelState
 assert issubclass(HYV4FlashModelState, DeepseekV41ModelState)
