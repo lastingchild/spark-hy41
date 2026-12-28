@@ -211,7 +211,7 @@ case "$cmd" in
     _aci_args=()
     if [ "$ENABLE_ACI" = "1" ]; then
       if [ -s "$ACI_PCA_PATH" ]; then
-        sync_file_to_nodes "$ACI_PCA_PATH" "$ACI_PCA_PATH"
+        sync_file_to_nodes "$ACI_PCA_PATH" "$RUN_DIR/$(basename "$ACI_PCA_PATH")"
       fi
       _aci_args+=(
         --enable-aci
